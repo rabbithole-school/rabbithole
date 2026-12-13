@@ -97,7 +97,7 @@ async function seedMastery(
 }
 
 describe("keyMoments.forActivity", () => {
-  test("rolls up real-session moments, excludes test-drive sessions, sorts by score", async () => {
+  test("rolls up real-session moments, excludes test-drive sessions, sorts by kind", async () => {
     const t = convexTest(schema, modules);
     const teacher = await seedUser(t, "teacher");
     const kai = await seedUser(t, "scholar", "Kai");
@@ -106,7 +106,7 @@ describe("keyMoments.forActivity", () => {
     const realSession = await seedSession(t, kai, activityId);
     const driveSession = await seedSession(t, teacher, activityId, true);
 
-    // Real session: a misconception (high score) + a breakthrough.
+    // Real session: a misconception + a breakthrough.
     await seedMastery(t, kai, realSession, "misconception_signal", 1);
     await seedMastery(t, kai, realSession, "direct_demonstration", 5);
     // Test-drive session: should NOT surface.
@@ -117,7 +117,7 @@ describe("keyMoments.forActivity", () => {
 
     expect(deck.sessionCount).toBe(1); // test-drive excluded
     expect(deck.pending.length).toBe(2); // the two real moments
-    expect(deck.pending[0].kind).toBe("misconception"); // highest score first
+    expect(deck.pending[0].kind).toBe("misconception"); // first kind in the order
     expect(deck.pending.every((m) => m.scholarName === "Kai")).toBe(true);
   });
 

@@ -4,7 +4,7 @@
  * The substantive half of Debrief — the curriculum (cohort-AGNOSTIC) design
  * read. After cohorts run an activity this surfaces the most interesting
  * real moments across EVERY run (mastery breakthroughs, flagged
- * misconceptions, strong signals, cross-domain insights), scored and triaged
+ * misconceptions, strong signals, cross-domain insights), ordered by kind and triaged
  * keep / dismiss. Saved moments are where the teacher acts on the DESIGN:
  * log a private observation, steer a tutor, or hand the moment to the
  * Curriculum Bot to talk through a fix.
@@ -85,7 +85,6 @@ type Moment = {
   source: Source;
   sourceId: string;
   kind: Kind;
-  score: number;
   scholarId: Id<"users">;
   scholarName: string;
   // Null for a curriculum:run holder (no transcript link).

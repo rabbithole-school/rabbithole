@@ -45,7 +45,7 @@ import {
 import { deleteCacheOwnedEdge } from "./lib/knowledgeNodeEdges";
 import { resolveInstitutionLens, scholarIdsInLens } from "./lib/institutionLens";
 import { ROLES, isPlatformAdminRole } from "./lib/roles";
-import { isEnrolledScholar, isWithdrawn } from "./lib/enrollmentStanding";
+import { isProgramGuest, isWithdrawn } from "./lib/enrollmentStanding";
 import {
   accessibleScholarIds,
   canUserAccessScholar,
@@ -1420,7 +1420,7 @@ export const allScholars = teacherQuery({
           allowedIds.has(u._id) &&
           u.username !== "guest" &&
           !isWithdrawn(u) &&
-          (args.includeProgramGuests === true || isEnrolledScholar(u)),
+          (args.includeProgramGuests === true || !isProgramGuest(u)),
       )
       .map((u) => ({ id: u._id as Id<"users">, name: u.name ?? u.username ?? "Scholar" }))
       .sort((a, b) => a.name.localeCompare(b.name));

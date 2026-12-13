@@ -24,7 +24,7 @@ import { useQuery } from "convex/react";
 import { api } from "@/convex/_generated/api";
 import type { Id } from "@/convex/_generated/dataModel";
 import { Box, Button, Flex, Text } from "@chakra-ui/react";
-import { CaretDown, CaretRight, Compass, MapTrifold, Play, Target, Warning } from "@phosphor-icons/react";
+import { CaretDown, CaretRight, Compass, MapTrifold, Play, Warning } from "@phosphor-icons/react";
 import NextLink from "next/link";
 import { NodeItemPool } from "@/components/practice/NodeItemPool";
 import { DontKnowStripForNode, RecentMissesForNode } from "@/components/practice/RecentMisses";
@@ -421,27 +421,6 @@ export function NodeDrawer({
   );
   const openMisconceptions = misconceptionData?.misconceptions ?? [];
 
-  // Teacher-only: recurring practice-error pattern(s) on this node (C3, §7 —
-  // ≥3 of the same buggy-algorithm miss in 14d). Same redaction as the
-  // misconception detail: skipped for scholar/parent, so the query never runs.
-  const errorFlagData = useQuery(
-    api.practiceSkills.practiceErrorFlagsForNode,
-    audience === "teacher" && nodeKey && scholarId
-      ? { scholarId: scholarId as Id<"users">, nodeKey }
-      : "skip",
-  );
-  const openErrorPatterns = errorFlagData?.patterns ?? [];
-
-  // Teacher-only: the prerequisite the engine has auto-queued for this node
-  // (§5). Same teacher-only redaction as the error flags — scholars never see
-  // it, so the query never runs for them.
-  const autoRemediation = useQuery(
-    api.practiceSkills.autoRemediationTargetForNode,
-    audience === "teacher" && nodeKey && scholarId
-      ? { scholarId: scholarId as Id<"users">, nodeKey }
-      : "skip",
-  );
-
   // On-demand REFERENCE placement (§4.3 "See the move"): a pure pull, no
   // governor, available whenever node-grain content exists (or its strand's,
   // node-first) is PASSED. Skipped without a scholar in view (nothing to
@@ -734,36 +713,6 @@ export function NodeDrawer({
               )}
             </Box>
           ))}
-        </Box>
-      )}
-
-      {/* ── Teacher-only: recurring practice-error pattern(s) (C3, §7) ─────── */}
-      {audience === "teacher" && openErrorPatterns.length > 0 && (
-        <Box mb={4} bg="#fbf1de" border="1px solid #e3c766" borderRadius="10px" p={3}>
-          <Flex align="center" gap={1.5} mb={2} color="#8a6d16">
-            <Warning weight="fill" size={16} />
-            <Text fontSize="xs" fontWeight="700" textTransform="uppercase" letterSpacing="0.04em">
-              Practice pattern{openErrorPatterns.length > 1 ? "s" : ""}
-            </Text>
-          </Flex>
-          {openErrorPatterns.map((p) => (
-            <Box key={p.pattern} _notLast={{ mb: 3, pb: 3, borderBottom: "1px solid #ecdcae" }}>
-              <Text fontSize="sm" fontWeight="600" color="#5a3e0f" lineHeight="1.4">
-                {p.phrasing}
-              </Text>
-              <Text fontSize="xs" color="#7a5f1c" mt={1.5} lineHeight="1.5">
-                Seen {p.count} times in practice over the last 14 days.
-              </Text>
-            </Box>
-          ))}
-          {autoRemediation && (
-            <Flex align="center" gap={1.5} mb={2} color="#5a3e0f">
-              <Target weight="bold" size={13} />
-              <Text fontSize="xs" fontWeight="600" lineHeight="1.4">
-                Auto-practice queued: {autoRemediation.label}
-              </Text>
-            </Flex>
-          )}
         </Box>
       )}
 

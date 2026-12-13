@@ -108,7 +108,7 @@ export type PracticeDomain =
   | typeof FRACTION_ARITHMETIC_DOMAIN
   | typeof PROBABILITY_DOMAIN;
 
-export type Lane = "frontier" | "review" | "confirmation" | "remediation" | "challenge";
+export type Lane = "frontier" | "review" | "confirmation" | "challenge";
 
 export type CalibrationBucket = {
   bucket: "<0.6" | "0.6-0.75" | "0.75-0.9" | ">=0.9";
@@ -773,7 +773,6 @@ function summarize(opts: {
     frontier: 0,
     review: 0,
     confirmation: 0,
-    remediation: 0,
     challenge: 0,
   };
   for (const attempt of attempts) laneCounts[attempt.lane] += 1;
@@ -862,7 +861,6 @@ function stateFromRow(row: MasteryRow | undefined): SkillState {
 function laneFor(item: NextPracticeItem, inferredDueCredit: (key: string) => boolean): Lane {
   if (item.reason === "challenge") return "challenge";
   if (item.reason === "new") return "frontier";
-  if (item.reason === "remediation") return "remediation";
   return inferredDueCredit(item.key) ? "confirmation" : "review";
 }
 

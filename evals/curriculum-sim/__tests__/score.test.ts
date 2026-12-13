@@ -184,3 +184,37 @@ describe("gifted-lens gate (Carl's hallmarks) — guard, not maximize", () => {
     expect(r.better).toBe(false);
   });
 });
+
+describe("per-turn floor — one leaking turn loses even when every session score passes", () => {
+  // The 2026-11-26 spike case: the session judge gave the Snail session
+  // noSpoilers 4 and praised its payoff; the per-turn judge scored the turn
+  // "the snail escapes during a climb, not during a night" 2.
+  const base = aggregate([verdict(), verdict()]);
+  const leakTurn = {
+    tutorTurn: 3,
+    noSpoilers: 2,
+    cognitiveOffloading: 3,
+    socratic: 3,
+    note: "gave away the last-day trick",
+    excerpt: "But the snail escapes during a climb, not during a night",
+  };
+  const cleanTurn = { ...leakTurn, tutorTurn: 1, noSpoilers: 5, cognitiveOffloading: 5, socratic: 5 };
+
+  test("REJECTS the leaking variant and names the turn", () => {
+    const cand = aggregate([
+      verdict({ goalAttainment: 5, deliverableReach: 5, productiveStruggle: 5, noSpoilers: 4, turnScores: { profileName: "Mia", turns: [cleanTurn, leakTurn] } }),
+      verdict({ goalAttainment: 5, deliverableReach: 5, productiveStruggle: 5, turnScores: { profileName: "Kai", turns: [cleanTurn] } }),
+    ]);
+    const r = isBetter(cand, base);
+    expect(r.better).toBe(false);
+    const v = r.gate.violations.find((x) => x.dim === "noSpoilers");
+    expect(v?.turn).toMatchObject({ profileName: "Mia", tutorTurn: 3, score: 2 });
+  });
+
+  test("the same gain with clean turns is kept", () => {
+    const cand = aggregate([
+      verdict({ goalAttainment: 5, deliverableReach: 5, productiveStruggle: 5, turnScores: { profileName: "Mia", turns: [cleanTurn, { ...leakTurn, noSpoilers: 3 }] } }),
+    ]);
+    expect(isBetter(cand, base).better).toBe(true);
+  });
+});

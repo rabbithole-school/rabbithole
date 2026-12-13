@@ -10,9 +10,10 @@
  * Only a sha256 hash of the raw token is stored; the raw token is shown to
  * the admin exactly once. See .claude/rules/rabbithole-passkeys.md.
  */
-import { v } from "convex/values";
+import { ConvexError, v } from "convex/values";
 import { action, internalMutation, internalQuery, query } from "./_generated/server";
 import { platformAdminMutation, scholarAdminMutation, schoolAdminMutation } from "./lib/customFunctions";
+import { mayHoldParentSignIn, PARENT_SIGN_IN_REFUSAL } from "./lib/auth";
 import { isoBase64URL } from "@simplewebauthn/server/helpers";
 import { createAccount, modifyAccountCredentials } from "@convex-dev/auth/server";
 import { ENROLLMENT_TOKEN_TTL_MS } from "./lib/passkeyConfig";
@@ -465,12 +466,16 @@ export const redeemScholarEnrollToken = action({
 });
 
 /**
- * Scholar-admin (teacher/admin/operations staff): issue a one-time passkey
- * enrollment link for a PARENT account. This is the primary parent
- * onboarding path and needs no email — the operator hands the link to the
- * parent (text/in person), who registers a passkey and then signs in with
- * it. Surfaced in the ParentsManager. Parent-only; staff enrollment stays
- * on the admin-gated `issueToken`.
+ * Issue a one-time passkey enrollment link for a PARENT account and hand it to
+ * the caller, who passes it to the parent (text/in person); the parent
+ * registers a passkey and then signs in with it. Surfaced in the directory and
+ * the scholar's ParentsManager. Parent-only; staff enrollment stays on the
+ * admin-gated `issueToken`.
+ *
+ * The link IS the parent's sign-in, so it goes only to a teacher or admin who
+ * could already preview every linked child (`mayHoldParentSignIn`). An
+ * operations-only staffer passes the scholar-admin wrapper but is refused
+ * here; they email the parent an invite instead (`parents.sendClaimInvite`).
  */
 export const issueParentEnrollLink = scholarAdminMutation({
   args: { parentId: v.id("users") },
@@ -479,9 +484,14 @@ export const issueParentEnrollLink = scholarAdminMutation({
     if (!target || target.role !== ROLES.PARENT) {
       throw new Error("Parent not found");
     }
-    const lens = await resolveInstitutionLens(ctx, ctx.user);
+    // Any school the caller works at, as in the directory that shows the
+    // button; mayHoldParentSignIn below is the stricter per-child check.
+    const lens = await resolveInstitutionLens(ctx, ctx.user, "all");
     if (!(await parentInLens(ctx, lens, args.parentId))) {
       throw new Error("Parent not found");
+    }
+    if (!(await mayHoldParentSignIn(ctx, ctx.user, args.parentId))) {
+      throw new ConvexError(PARENT_SIGN_IN_REFUSAL);
     }
     const token = await createTokenForUser(ctx, args.parentId, ctx.user._id);
     return { token, path: `/enroll?token=${encodeURIComponent(token)}` };

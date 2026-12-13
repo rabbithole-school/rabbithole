@@ -221,6 +221,30 @@ export async function isBuiltAppSession(
   );
 }
 
+/**
+ * Would this session, once its activity is complete, be an app the scholar
+ * built and sent to their teacher? Assigned work in an app activity, not
+ * archived (a scholar's own archive, or a teacher's, keeps it in Archived),
+ * holding a built app. Sending changes no rules (2026-11-23), so Home keeps
+ * such an app under Apps, never in Archived as "Completed": the plate gives
+ * it an Apps-only row (scholarPlate.ts) and sessions.finishedForScholar
+ * leaves it out. Callers check completion and assignment liveness themselves.
+ */
+export async function sessionSentApp(
+  ctx: Pick<QueryCtx, "db">,
+  session: Pick<
+    Doc<"sessions">,
+    "_id" | "activityId" | "assignmentId" | "isArchived"
+  >,
+): Promise<boolean> {
+  if (session.isArchived || !session.assignmentId || !session.activityId) {
+    return false;
+  }
+  const activity = await ctx.db.get(session.activityId);
+  if (!isAppActivity(activity)) return false;
+  return await sessionHasCodeArtifact(ctx, session._id);
+}
+
 /** The no-read half of isBuiltAppSession: could this session hold an app the
  *  scholar built? A caller that reads the artifact itself (the teacher Apps
  *  page) asks this first, so it never reads one twice. */

@@ -34,6 +34,7 @@ import {
   type ReactNode,
 } from "react";
 import { Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
+import type { ScrollViewInstance } from "react-native";
 import { useConvexAuth, useMutation, useQuery } from "convex/react";
 import { useLocalSearchParams, useRouter } from "expo-router";
 import * as Haptics from "expo-haptics";
@@ -60,6 +61,7 @@ import {
 import { MASTERY_DOT_COLOR } from "../../../vendor/shared/masteryDialPalette";
 import {
   deriveStartCta,
+  domainSwitcherPick,
   expandMoreLabel,
   nextTileSelection,
   playlistTileIconName,
@@ -304,13 +306,16 @@ export function PracticePlaylistCard({
         : { dayKey: institutionDay.dayKey, includeMapping: true, platform: "native" }
       : "skip",
   );
-  // Up to 3 bounded frontier picks plus the not-yet-started domain cards in one
-  // server-composed subscription. The backend derives new-territory exclusions
-  // from this same choiceSet, so the carousel no longer waits through a second
-  // choiceSet → newTerritory round trip.
+  // Bounded frontier picks (every frontier strand once a domain is selected)
+  // plus the not-yet-started domain cards in one server-composed subscription.
+  // The backend derives new-territory exclusions from this same choiceSet, so
+  // the carousel no longer waits through a second choiceSet → newTerritory
+  // round trip. Mirrors the web twin in `app/scholar/page.tsx`.
   const choiceCards = useQuery(
     api.practiceSkills.choiceCardsForSelf,
-    isAuthenticated ? {} : "skip",
+    isAuthenticated
+      ? { ...(selectedDomain ? { domains: [selectedDomain] } : {}) }
+      : "skip",
   );
   const choiceSet = choiceCards?.choiceSet;
   const newTerritoryCards = choiceCards?.newTerritory;
@@ -446,7 +451,7 @@ export function PracticePlaylistCard({
   // (width via `onLayout`, current offset via `onScroll`) and computes the
   // minimal scroll needed to bring the active tile fully into view — the
   // native equivalent of `inline: "nearest"`.
-  const scrollViewRef = useRef<ScrollView>(null);
+  const scrollViewRef = useRef<ScrollViewInstance>(null);
   const tileOffsets = useRef<Map<string, { x: number; width: number }>>(new Map());
   const scrollX = useRef(0);
   const viewportWidth = useRef(0);
@@ -535,9 +540,13 @@ export function PracticePlaylistCard({
   // A BLOCKED playlist is empty for a reason the scholar is owed: hiding the
   // card would make a teacher-drawn boundary silently indistinguishable from
   // having no math at all. So it stays visible to render the boundary line.
+  // A domain the scholar picked in the switcher keeps the card too: the
+  // switcher lives in this card, so hiding it left no way back until the app
+  // restarted (web never hides its card; this matches it).
   const nothingToServe =
     !loadingPresence &&
     !scopeBlocked &&
+    selectedDomain === null &&
     playlist!.set.length === 0 &&
     !playlist!.nextUp &&
     !playlist!.firstPostPlacementBlock &&
@@ -970,10 +979,21 @@ export function PracticePlaylistCard({
         practiceScope={mathPlan?.practiceScope}
         onSelect={(domain) => {
           disarmPendingHighlight();
-          setSelectedDomain(domain);
-          setStoredChoice(null);
           setStretchSelected(false);
           setDomainSwitcherOpen(false);
+          // A domain not started yet opens through its tile (its check-in);
+          // see domainSwitcherPick. Mirrors web PlaylistCard.
+          const pick = domainSwitcherPick(domain, {
+            cards: availableChoiceCards,
+            startedDomains,
+            tileRowShown: showTileRow,
+          });
+          if (pick.kind === "tile") {
+            setStoredChoice(pick.card);
+            return;
+          }
+          setSelectedDomain(domain);
+          setStoredChoice(null);
         }}
       />
 

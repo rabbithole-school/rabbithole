@@ -78,7 +78,7 @@ describe("normalizeDocumentHeading", () => {
 describe("normalizeSegments", () => {
   test("empty / null input → one whole-file segment", () => {
     expect(normalizeSegments(null, 5)).toEqual([
-      { startPage: 1, endPage: 5, detectedName: null, documentHeading: "", caption: "", extractedText: "", rotationDegreesByPage: [0, 0, 0, 0, 0], rotationDegrees: 0, assignmentGuess: null },
+      { startPage: 1, endPage: 5, detectedName: null, documentHeading: "", caption: "", extractedText: "", rotationDegreesByPage: [0, 0, 0, 0, 0], rotationDegrees: 0, assignmentGuess: null, subjectGuess: null, writtenDate: null },
     ]);
     expect(normalizeSegments([], 3)[0]).toMatchObject({ startPage: 1, endPage: 3 });
   });
@@ -130,7 +130,7 @@ describe("normalizeSegments", () => {
       6
     );
     expect(out).toEqual([
-      { startPage: 1, endPage: 6, detectedName: null, documentHeading: "", caption: "", extractedText: "", rotationDegreesByPage: [0, 0, 0, 0, 0, 0], rotationDegrees: 0, assignmentGuess: null },
+      { startPage: 1, endPage: 6, detectedName: null, documentHeading: "", caption: "", extractedText: "", rotationDegreesByPage: [0, 0, 0, 0, 0, 0], rotationDegrees: 0, assignmentGuess: null, subjectGuess: null, writtenDate: null },
     ]);
   });
 

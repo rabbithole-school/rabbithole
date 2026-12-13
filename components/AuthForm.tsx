@@ -46,6 +46,20 @@ export interface AuthBrand {
   logoAlt: string;
   /** Where a signed-in visitor lands when the URL carries no `?next=`. */
   defaultDestination: string;
+  /**
+   * Where to write when no sign-in link arrives. A family can be on file
+   * without a sign-in, and the confirmation never says which (no account
+   * enumeration), so it names a person to ask instead.
+   */
+  helpEmail?: string;
+}
+
+/** The confirmation under a branded card once a sign-in link is requested. */
+export function brandedLinkSentMessage(brand: Pick<AuthBrand, "helpEmail">): string {
+  const sent = "If we have a sign-in for that email, a link is on its way. It expires in 15 minutes.";
+  return brand.helpEmail
+    ? `${sent} If it hasn't arrived in a few minutes, write to ${brand.helpEmail}.`
+    : sent;
 }
 
 // Magic-link email is wired (Resend, sending from messages.rabbithole.school)
@@ -577,7 +591,7 @@ export function AuthCard({
             error={error}
             sentMessage={
               brand
-                ? "If that email is on file with us, a sign-in link is on its way. The link expires in 15 minutes."
+                ? brandedLinkSentMessage(brand)
                 : undefined
             }
           />

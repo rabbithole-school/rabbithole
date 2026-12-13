@@ -585,8 +585,9 @@ export default function ScholarsLayout({
   const roundsScholars = useMemo(() => {
     if (roundsAgenda === undefined) return [];
     const base = !roundsAgenda.entries.length
-      ? scopedScholars.filter(
-          (scholar) => scholar.enrollmentStanding !== "program_guest",
+      ? // Enrolled only, as the server's Rounds roster is (rounds.ts).
+        scopedScholars.filter(
+          (scholar) => scholar.enrollmentStanding === "enrolled",
         )
       : (() => {
           const byId = new Map(scopedScholars.map((s) => [s.id, s]));

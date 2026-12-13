@@ -34,9 +34,6 @@ function scholar(
     skillsAdvanced: 0,
     frontierLabels: [],
     dueReviews: 0,
-    misconceptionFlags: 0,
-    frictionSkillLabel: null,
-    frictionMisses: 0,
     topStrand: null,
     ...over,
   };
@@ -67,7 +64,7 @@ describe("classifyScholarState", () => {
     ).toBe("flying");
     expect(
       classifyScholarState(scholar({ name: "A", practicedDays: 3 })),
-    ).toBe("stuck");
+    ).toBe("steady");
     expect(
       classifyScholarState(
         scholar({ name: "A", practicedDays: 2, skillsTurnedFluent: 1 }),
@@ -119,23 +116,19 @@ describe("renderScholarNote", () => {
     expect(note).not.toMatch(BANNED_FRAMING);
   });
 
-  it("flags the friction skill for a stuck scholar", () => {
+  it("keeps a week with no wins steady, with no check-in prompt", () => {
     const note = renderScholarNote(
       scholar({
         name: "Cleo Marsh",
         practicedDays: 4,
         frontierLabels: ["regroup in subtraction"],
-        frictionSkillLabel: "regroup in subtraction",
-        frictionMisses: 6,
       }),
       NOW,
     );
 
-    expect(note).toContain("🌀 **Cleo Marsh**");
-    expect(note).toContain("nothing has crossed into fluent yet");
-    expect(note).toContain("friction is on **regroup in subtraction**");
-    expect(note).toContain("6 missed attempts");
-    expect(note).toContain("Worth a check-in");
+    expect(note).toContain("🔵 **Cleo Marsh** kept at it");
+    expect(note).not.toContain("🌀");
+    expect(note).not.toMatch(/check-in|circling|nothing has crossed/i);
     expect(note).not.toMatch(BANNED_FRAMING);
   });
 
@@ -167,7 +160,6 @@ describe("computePracticeDigest", () => {
             skillsAdvanced: 1,
             frontierLabels: ["subtract within 20"],
             dueReviews: 1,
-            misconceptionFlags: 1,
           }),
           scholar({
             name: "Kai Kahale",
@@ -244,9 +236,6 @@ describe("computePracticeDigest", () => {
                     label: "Order of operations & grouping",
                     tier: "persistent",
                     recurred: true,
-                    pattern: "REVERSED_OPERANDS",
-                    patternDescription:
-                      "Order of the operation isn't yet anchored.",
                     attemptCount: 7,
                     missCount: 5,
                     correctCount: 2,

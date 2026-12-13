@@ -5,7 +5,6 @@ import { internalAction } from "./_generated/server";
 import { internal } from "./_generated/api";
 import type { Id } from "./_generated/dataModel";
 import { buildObserverSystemPrompt } from "./prompts";
-import { computePromptVersion } from "./lib/promptVersion";
 import { OBSERVER_MODEL } from "./lib/models";
 import { cleanSeedLabel } from "./lib/seedLabel";
 import { siteUrl, sessionPath, withBase } from "./lib/channels";
@@ -14,16 +13,19 @@ import {
   alertEvidenceWatermark,
   buildObserverRequest,
   buildObserverUserMessageBlocks,
+  comeOverSilencesChatAlerts,
   createObserverMessage,
   groundAlertExcerpt,
   groundSessionSignalEvidence,
+  observerHasUnreadScholarTurn,
+  observerReadWatermark,
   observerTranscriptWindow,
   parseObserverResponse,
   resolveChatAlertRecency,
   resolveChatAlerts,
+  resolveComeOver,
   resolveObservationEvidenceTime,
   scholarWordCount,
-  typedScholarWordCount,
   type ObserverHistoryMessage,
   type ParsedObserverResponse,
 } from "./lib/observerShared";
@@ -31,11 +33,14 @@ import { imageUrlToContentPart, type ImageContentPart } from "./lib/imageBytes";
 import { recordAnthropicUsage } from "./usage";
 import { ROLES } from "./lib/roles";
 import { SESSION_SIGNAL_TYPES } from "../shared/learningSignals";
+import { isAppActivity } from "../shared/appSurface";
 import { resolveObserverOrigin } from "./lib/observerOrigin";
 import {
   cleanSpottedFlairText,
   spottedFlairCorroborated,
+  observerHiddenTruths,
   spottedFlairListedGoals,
+  unfoundTruthIndex,
 } from "./lib/spottedFlair";
 
 const sessionSignalTypes = new Set<string>(SESSION_SIGNAL_TYPES);
@@ -94,7 +99,13 @@ function alertExcerptLines(
  * seeds, and cross-domain connections.
  */
 export const analyzeSession = internalAction({
-  args: { sessionId: v.id("sessions") },
+  args: {
+    sessionId: v.id("sessions"),
+    // Read even when no scholar turn is newer than the last completed read.
+    // Only the scholar's own Wrap up (requestRecap) asks for this: it re-reads
+    // to try for growth lines the last read did not produce.
+    force: v.optional(v.boolean()),
+  },
   handler: async (ctx, args) => {
     console.log(`[Observer] Starting analysis for project ${args.sessionId}`);
 
@@ -126,6 +137,21 @@ export const analyzeSession = internalAction({
       console.log(`[Observer] Skipping — project is a test drive`);
       return null;
     }
+    // One read per quiet stretch: a run that would only re-read scholar turns
+    // a completed pass already read spends a model call on nothing new (a
+    // flush right after the quiet run, a trailing tutor-only turn). Judged on
+    // the same window the model would read (`observerTranscriptWindow`);
+    // ambiguity reads as new, see the helper.
+    if (
+      !args.force &&
+      !observerHasUnreadScholarTurn(
+        observerTranscriptWindow(context.chatHistory),
+        context.observerReadThrough,
+      )
+    ) {
+      console.log(`[Observer] Skipping — no scholar turn since the last read`);
+      return null;
+    }
     const origin = resolveObserverOrigin(context);
     // Spotted flair (convex/lib/spottedFlair.ts): tell the model what is
     // already listed and whether the caps leave room, so a spent session
@@ -134,6 +160,17 @@ export const analyzeSession = internalAction({
       internal.spottedFlair.canAward,
       { sessionId: args.sessionId },
     );
+    // Found truths: a world app's hidden truths this session has not found
+    // yet. Null for every other session, whose prompt stays as it was.
+    const hiddenTruths = observerHiddenTruths(
+      context.lessonActivityContext?.buildContract,
+      new Set(
+        await ctx.runQuery(internal.spottedFlair.foundTruths, {
+          sessionId: args.sessionId,
+        }),
+      ),
+    );
+    const foundTruthsOpen = (hiddenTruths?.unfound.length ?? 0) > 0;
     const observerContext = {
       ...context,
       origin,
@@ -142,17 +179,18 @@ export const analyzeSession = internalAction({
         buildContract: context.lessonActivityContext?.buildContract,
       }),
       spottedFlairOpen,
+      hiddenTruths,
+      // An app activity with nothing to play or change is a come-over yes
+      // (prompts.ts section 1e); the transcript alone can't show it.
+      appMissing:
+        isAppActivity(context.lessonActivityContext) &&
+        !context.appContext.hasApp,
     };
     const institutionId = await ctx.runQuery(
       internal.usage.resolveInstitution,
       { userId: context.scholarId, principal: "scholar" },
     );
     console.log(`[Observer] Scholar: ${context.scholarName}, Project: "${context.title}", Messages: ${context.chatHistory.length}`);
-
-    // Stamp every analyses row this run writes with the version of the tutor
-    // prompt that's live in code (so the Quality Pulse can key signals to it).
-    // Computed once per invocation — a pure hash, cheap, awaited here.
-    const promptVersion = await computePromptVersion();
 
     // 2. Get scholar's current mastery observations (for supersession)
     const currentObservations = await ctx.runQuery(
@@ -246,11 +284,17 @@ export const analyzeSession = internalAction({
               system: [
                 {
                   type: "text" as const,
-                  text: buildObserverSystemPrompt(context.institutionProfile),
+                  // lessonActivityContext.kind is the effective kind, so an
+                  // app activity reads "vibecode" in either stored shape.
+                  text: buildObserverSystemPrompt(context.institutionProfile, {
+                    appSession: isAppActivity(context.lessonActivityContext),
+                    foundTruths: foundTruthsOpen,
+                  }),
                   cache_control: { type: "ephemeral" as const },
                 },
               ],
               userContent: userBlocks,
+              foundTruths: foundTruthsOpen,
             }),
           ),
         async (response) => {
@@ -286,6 +330,23 @@ export const analyzeSession = internalAction({
       console.error(`[Observer] Observer API FAILED: ${message}`);
       console.error(`[Observer] Error details:`, JSON.stringify(err, null, 2).slice(0, 1000));
       return null;
+    }
+
+    // The model answered: these scholar turns are read. Recorded before the
+    // alert and record writes, like the alerts themselves, so the next run's
+    // "anything new?" check describes what was read, not what was written.
+    // Non-fatal: a failure only means the next run re-reads.
+    const readThrough = observerReadWatermark(recentHistory);
+    if (readThrough !== null) {
+      try {
+        await ctx.runMutation(internal.analysisHelpers.recordObserverReadThrough, {
+          sessionId: args.sessionId,
+          through: readThrough,
+        });
+      } catch (readErr: unknown) {
+        const msg = readErr instanceof Error ? readErr.message : String(readErr);
+        console.error(`[Observer] Read watermark update failed (non-fatal): ${msg}`);
+      }
     }
 
     if (result.pulse) {
@@ -392,6 +453,48 @@ export const analyzeSession = internalAction({
       }
     }
 
+    // 6.65 Does an adult need to come over? Every pass answers it (prompts.ts
+    // section 1e), and only a yes pages: the institution's alert channel,
+    // @-mentioning the owning teacher (convex/comeOverAlert.ts). It replaced
+    // the on-task score's off-mission and app-stuck pages (Dec 2026).
+    //
+    // No quote, no page: the quote must appear verbatim in a scholar turn the
+    // model read this pass, newer than the last alerting pass
+    // (`resolveComeOver`, the same watermark §6.7a uses). Raised BEFORE the
+    // stuck and overwhelm notes so that when one of them fires on the same
+    // pass, the teacher gets one message: those two are then recorded for the
+    // scholar's record without a Slack post.
+    const comeOver = resolveComeOver(
+      result.comeOver,
+      recentHistory,
+      context.alertEvidenceThrough,
+    );
+    let comeOverPage: string | null = null;
+    if (comeOver.raise) {
+      try {
+        comeOverPage = await ctx.runMutation(internal.comeOverAlert.raise, {
+          sessionId: args.sessionId,
+          why: comeOver.why,
+          quote: comeOver.quote.excerpt,
+          ...(comeOver.quote.inputModality === "spoken" ? { spoken: true } : {}),
+          ...(comeOver.quote.turnAt !== undefined ? { turnAt: comeOver.quote.turnAt } : {}),
+        });
+        console.log(`[Observer] 🙋 Come-over: ${comeOverPage}`);
+      } catch (alertErr: unknown) {
+        const msg = alertErr instanceof Error ? alertErr.message : String(alertErr);
+        console.error(`[Observer] Come-over page failed (non-fatal): ${msg}`);
+      }
+    } else if (comeOver.reason !== "no" && comeOver.reason !== "absent") {
+      // Never logs the quote: unverified text about a real child.
+      console.log(`[Observer] 🙋 Come-over yes dropped — ${comeOver.reason}`);
+    }
+    // A come-over page that went out on THIS pass covers the stuck and
+    // overwhelm notes below, which are then recorded without a Slack post. A
+    // deduped (`already_posted`) page told the teacher nothing new, and an
+    // off-hours (`recorded`) page told them nothing at all, so those notes
+    // post as usual.
+    const comeOverCovers = comeOverSilencesChatAlerts(comeOverPage);
+
     // 6.7 Stuck / going in circles — a THIRD, low-urgency producer on the same
     // alert fabric. The observer flags this ONLY when a scholar is genuinely
     // spinning (no progress across several turns), NEVER for healthy productive
@@ -447,9 +550,12 @@ export const analyzeSession = internalAction({
     } else if (result.overwhelmAlert && !raiseOverwhelm) {
       console.log(`[Observer] 😫 Overwhelm note dropped — its quote is from a turn a previous run already read`);
     }
-    // Whether either conversational alert actually REACHED the alert fabric
-    // this pass — the condition the watermark (§6.9) records on.
-    let conversationalAlertFired = false;
+    // Whether a conversational alert (come-over, stuck, overwhelm) actually
+    // REACHED the alert fabric this pass — the condition the watermark (§6.9)
+    // records on. An off-hours come-over (`recorded`) reached it too, so the
+    // next school morning can't page about last night's words.
+    let conversationalAlertFired =
+      comeOverPage === "posted" || comeOverPage === "recorded";
     if (result.stuckAlert && raiseStuck) {
       const st = result.stuckAlert;
       const deepLink = withBase(
@@ -475,6 +581,7 @@ export const analyzeSession = internalAction({
           sessionId: args.sessionId,
           deepLink,
           dedupKey: `chat_stuck:${context.scholarId}:${args.sessionId}`,
+          ...(comeOverCovers ? { postToSlack: false } : {}),
         });
         conversationalAlertFired = true;
         console.log(`[Observer] 🌀 Stuck note raised (${st.severity}) for ${context.scholarName ?? context.scholarId}`);
@@ -525,6 +632,7 @@ export const analyzeSession = internalAction({
           // sessionHelpers.finalizeStream), and the escalation is exactly what
           // should re-post.
           dedupKey: `chat_overwhelm:${context.scholarId}:${args.sessionId}:${ov.severity}`,
+          ...(comeOverCovers ? { postToSlack: false } : {}),
         });
         conversationalAlertFired = true;
         console.log(`[Observer] 😫 Overwhelm note raised (${ov.severity}) for ${context.scholarName ?? context.scholarId}`);
@@ -578,21 +686,17 @@ export const analyzeSession = internalAction({
     // 7–11. Write all results to DB
     try {
       // 7. Pulse — skipped when degraded (null): a neutral 0.5 fallback would
-      // supersede the prior good analysis and skew the roster trend. Every
-      // other observer output below is still written.
+      // supersede the prior good analysis. Every other observer output below
+      // is still written.
       if (result.pulse) {
         console.log(`[Observer] Writing pulse...`);
         await ctx.runMutation(internal.analysisHelpers.saveAnalysis, {
           sessionId: args.sessionId,
-          engagementScore: result.pulse.engagementScore,
-          complexityLevel: result.pulse.complexityLevel,
-          onTaskScore: result.pulse.onTaskScore,
           topics: result.pulse.topics,
           learningIndicators: result.pulse.learningIndicators,
           concernFlags: result.pulse.concernFlags,
           summary: result.pulse.summary,
           pulseScore: result.pulse.pulseScore,
-          promptVersion,
           // Talk judgment (TRA-515): the grade of the language used, spoken turns
           // included, counted over the window the model actually read.
           // saveAnalysis drops it below the word floor or if it isn't a grade.
@@ -630,7 +734,6 @@ export const analyzeSession = internalAction({
           evidenceType: obs.evidenceType || "direct_demonstration",
           attemptContext: obs.attemptContext || "conversation",
           studentInitiated: obs.studentInitiated ?? false,
-          standardNotations: obs.standardNotations ?? undefined,
           supersedesObservationId: obs.supersedesObservationId ?? undefined,
           observedAt: evidenceAt ?? undefined,
           // Automaticity — only if the observer rated it (it omits for most);
@@ -639,7 +742,6 @@ export const analyzeSession = internalAction({
             obs.fluencyLevel && obs.fluencyLevel >= 1 && obs.fluencyLevel <= 3
               ? obs.fluencyLevel
               : undefined,
-          pcmDimension: obs.pcmDimension ?? undefined,
         });
         newObservationIds.push(obsId);
       }
@@ -686,7 +788,6 @@ export const analyzeSession = internalAction({
           description: conn.description,
           studentInitiated: conn.studentInitiated ?? false,
           transcriptExcerpt: conn.transcriptExcerpt ?? undefined,
-          pcmDimension: conn.pcmDimension ?? undefined,
         });
       }
 
@@ -706,8 +807,12 @@ export const analyzeSession = internalAction({
           ? context.chatHistory.find((m) => m.id === grounded.sourceMessageId)
           : undefined;
         const text = cleanSpottedFlairText(proposal);
+        // A found truth must name a truth still unfound in this session.
+        const truthIndex = unfoundTruthIndex(hiddenTruths, proposal.truth);
         if (!grounded || !source) {
           console.log(`[Observer] ✨ Spotted flair dropped — sourceMessageId is not a scholar line`);
+        } else if (proposal.truth !== undefined && truthIndex === null) {
+          console.log(`[Observer] ✨ Spotted flair dropped — truth ${proposal.truth} is not an unfound truth of this session`);
         } else if (!text) {
           console.log(`[Observer] ✨ Spotted flair dropped — label or note unusable`);
         } else if (!spottedFlairCorroborated(result, source.content)) {
@@ -719,8 +824,9 @@ export const analyzeSession = internalAction({
             excerpt: grounded.transcriptExcerpt,
             label: text.label,
             note: text.note,
+            ...(truthIndex !== null ? { truthIndex } : {}),
           });
-          console.log(`[Observer] ✨ Spotted flair "${text.label}": ${outcome}`);
+          console.log(`[Observer] ✨ Spotted flair "${text.label}"${truthIndex !== null ? ` (found truth ${truthIndex + 1})` : ""}: ${outcome}`);
         }
       }
 
@@ -847,34 +953,6 @@ export const analyzeSession = internalAction({
           written++;
         }
         console.log(`[Observer] ${written} granule attributions written${phase ? ` (phase: ${phase})` : ""}`);
-      }
-
-      // 12. Writing-derived grade-level estimate — INFO-ONLY (TRA-513).
-      //
-      // Shown under the Write row of the scholar profile; nothing promotes it
-      // into the talk level. It may only be drawn from what the scholar TYPED:
-      // dictated turns arrive as fluent, punctuated adult prose and would grade
-      // the speech-to-text engine, not the child. So the typed word count comes
-      // from the same `isTypedScholarText` filter the teacher-run estimator and
-      // the Flesch-Kincaid trend use, over the window the model actually read;
-      // `setReadingLevelSuggestion` refuses a sample under the floor and
-      // validates the model's grade before storing it. Its freshness guard keeps
-      // this hot path (after every tutor session) from thrashing the user doc.
-      if (result.inferredReadingLevel) {
-        const typedWords = typedScholarWordCount(recentHistory);
-        const outcome = await ctx.runMutation(
-          internal.scholars.setReadingLevelSuggestion,
-          {
-            scholarId: context.scholarId,
-            suggestion: result.inferredReadingLevel,
-            typedWords,
-          },
-        );
-        if (outcome !== "skipped") {
-          console.log(
-            `[Observer] 📝 Writing-derived level estimate ${result.inferredReadingLevel} (${typedWords} typed words) → ${outcome}`,
-          );
-        }
       }
 
       // 13. Standards mapping (second pass — maps observations to curriculum standards)

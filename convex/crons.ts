@@ -46,6 +46,15 @@ crons.hourly(
   {},
 );
 
+// Each scholar's "new words" record (convex/scholarNewWords.ts): read the
+// messages since yesterday's pass, overnight. The first run is the backfill.
+crons.daily(
+  "ingest scholar new words",
+  { hourUTC: 12, minuteUTC: 25 }, // ~02:25 HST
+  internal.scholarNewWords.ingestAllScholars,
+  {},
+);
+
 crons.daily(
   "renew drive watch",
   { hourUTC: 9, minuteUTC: 0 }, // ~23:00 HST
@@ -98,9 +107,11 @@ crons.interval(
 );
 
 /**
- * Post queued activity into each channel's institution-local, current-day EOD
- * thread. Runs ten minutes after the EOD cron's minute so initial finalization
- * wins cleanly; empty intervals and channels without a completed thread no-op.
+ * Post queued activity into the thread of each channel's end-of-day post for
+ * the day the activity happened (the builds post, or Friday's screen-time
+ * roundup). Runs ten minutes after the end-of-day cron's minute so that post
+ * lands first. A day with neither post creates no thread: its lines drop once
+ * the day is over.
  */
 crons.hourly(
   "flush slack activity updates",
@@ -110,11 +121,10 @@ crons.hourly(
 );
 
 /**
- * End-of-day Slack check-in — one generated hook per group-linked channel,
- * with the AI wrap-up + record-completing questions in its thread. Teacher
- * replies route through slackThreads into the aide tool loop, so answers are
- * recorded, not just read. 00:05 UTC = 2:05 PM HST, the end of the school day.
- * Weekends + zero-activity days skip inside.
+ * End-of-day Slack posts for each group-linked channel: "Today's builds" (a
+ * screenshot of each app a scholar built that day) and, on Fridays, "Screen
+ * time this week". A day with neither posts nothing. 00:05 UTC = 2:05 PM HST,
+ * the end of the school day. Weekends skip inside.
  */
 crons.daily(
   "end of day slack check-in",
@@ -123,9 +133,10 @@ crons.daily(
   {}
 );
 
-// Reconcile and retry prior EOD writes independently of today's date key. Slack
-// can accept a post while its response is lost, so this worker is deliberately
-// paced and lets each check-in's persisted retryAt control the next attempt.
+// Reconcile and retry prior end-of-day posts independently of today's date key.
+// Slack can accept a post while its response is lost, so this worker is
+// deliberately paced and lets each row's persisted retryAt control the next
+// attempt.
 crons.interval(
   "retry end of day slack check-ins",
   { minutes: 5 },
@@ -250,6 +261,7 @@ crons.hourly(
 
 
 
+
 /**
  * Weekly AI usage & cost report — a deterministic $ + token roll-up (by source
  * bucket and model, with week-over-week deltas) posted as a Slack canvas to
@@ -260,7 +272,7 @@ crons.hourly(
 /**
  * Weekly Practice Portrait digest — a deterministic teacher-facing roll-up of
  * standing-practice cohorts (skills confirmed fluent, frontier moves, due/rusty
- * reviews, misconception flags, practice days, and not-yet-placed scholars)
+ * reviews, practice days, and not-yet-placed scholars)
  * posted to #rabbithole-alerts. Zero model calls. Offset 30 min after the usage
  * report (Sat 03:10 UTC = Fri 17:10 HST) so the weekly notes don't post at once.
  */
@@ -352,6 +364,7 @@ crons.daily(
   internal.guestTutor.purgeGuestRateLimits,
   {},
 );
+
 
 
 

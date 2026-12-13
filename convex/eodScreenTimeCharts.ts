@@ -23,7 +23,7 @@ import { rasterizeChartSvg } from "./lib/chartRaster";
 import { buildRoundupCharts } from "./lib/screenTimeRoundupCharts";
 
 // Slack processes an upload for about two seconds before an image block may
-// name it (the same wait the check-in's build screenshots use).
+// name it (the same wait the builds post uses).
 const POST_ATTEMPTS = 5;
 const POST_WAIT_MS = 2_000;
 

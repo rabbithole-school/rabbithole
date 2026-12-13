@@ -238,6 +238,15 @@ describe("gameObserver.applyGameObservations", () => {
     expect(known?.nodeKey).toBe("proper_factors");
     expect(offList?.nodeKey).toBeUndefined();
     expect(unknown?.nodeKey).toBeUndefined();
+
+    // All three go to the science tagger in one job.
+    const scheduled = await t.run((ctx) => ctx.db.system.query("_scheduled_functions").collect());
+    const tagging = scheduled.filter((job) => job.name.includes("standardsMapper"));
+    expect(tagging).toHaveLength(1);
+    expect(tagging[0].args[0]).toEqual({
+      scholarId,
+      observationIds: expect.arrayContaining(rows.map((r) => r._id)),
+    });
   });
 
   test("dedupe: a second apply on an already-observed session writes nothing", async () => {

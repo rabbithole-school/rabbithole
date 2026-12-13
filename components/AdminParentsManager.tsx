@@ -36,6 +36,7 @@ import { useActiveInstitution } from "@/hooks/useActiveInstitution";
 import { useCurrentUser } from "@/hooks/useCurrentUser";
 import { hasHealthAccessForInstitution } from "@/hooks/useSchoolOperationsAccess";
 import { scholarSlug } from "@/convex/lib/channels";
+import { isTeacherRole } from "@/convex/lib/roles";
 import { usernameError } from "@/convex/lib/username";
 import { serverErrorMessage } from "@/lib/serverErrorMessage";
 import {
@@ -43,7 +44,10 @@ import {
   scholarMatchesParticipation,
   type ScholarParticipationSelection,
 } from "@/shared/scholarParticipation";
-import { EXTENDED_EDUCATION_LABEL } from "@/shared/scholarGroupRouting";
+import {
+  EXTENDED_EDUCATION_LABEL,
+  VISITOR_LABEL,
+} from "@/shared/scholarGroupRouting";
 import { formatWithdrawalDate } from "@/shared/scholarWithdrawal";
 import type { EnrollmentStanding } from "@/convex/lib/enrollmentStanding";
 import {
@@ -106,7 +110,7 @@ type LegacyParentRow = {
     gradeLevel?: string | null;
     image?: string | null;
     username?: string | null;
-    enrollmentStanding?: "enrolled" | "program_guest";
+    enrollmentStanding?: EnrollmentStanding;
   }[];
 };
 
@@ -187,6 +191,12 @@ export function AdminParentsManager({ view }: { view: FamiliesDirectoryView }) {
     null,
   );
   const { user } = useCurrentUser();
+  // A parent's sign-in link signs whoever opens it in as that parent, and a
+  // newly linked guardian sees the child's records, so only teachers and
+  // admins copy sign-in links or add guardians (server:
+  // lib/auth.mayHoldParentSignIn, parents.createParent). Operations staff get
+  // a parent signed in with Invite, which emails the address on file.
+  const canGrantParentAccess = isTeacherRole(user?.role);
   const canUploadDocuments = canUploadDirectoryDocuments(
     user?.role,
     hasHealthAccessForInstitution(
@@ -283,7 +293,7 @@ export function AdminParentsManager({ view }: { view: FamiliesDirectoryView }) {
         <Text fontFamily="body" fontSize="sm" color="charcoal.400" flex={1} minW="240px">
           {view === "scholars"
             ? "Scholars and their linked guardians — print an emergency one-pager for any scholar."
-            : "Guardian accounts — contact info and linked children. Guardians sign in passwordless; generate a sign-in link from a scholar's profile."}
+            : "Guardian accounts — contact info and linked children. Guardians sign in passwordless; Invite emails them a sign-in."}
         </Text>
         <HStack gap={2} flexShrink={0}>
           {view === "guardians" && (
@@ -356,7 +366,7 @@ export function AdminParentsManager({ view }: { view: FamiliesDirectoryView }) {
               {`Export CSV${query.trim() ? ` (${guardianExportRowCount})` : ""}`}
             </Button>
           )}
-          {view === "guardians" && (
+          {view === "guardians" && canGrantParentAccess && (
             <Button
               size="sm"
               bg="violet.500"
@@ -513,6 +523,15 @@ export function AdminParentsManager({ view }: { view: FamiliesDirectoryView }) {
                                   color="violet.600"
                                 >
                                   {EXTENDED_EDUCATION_LABEL}
+                                </Text>
+                              )}
+                              {scholar.enrollmentStanding === "visitor" && (
+                                <Text
+                                  fontFamily="body"
+                                  fontSize="xs"
+                                  color="charcoal.400"
+                                >
+                                  {VISITOR_LABEL}
                                 </Text>
                               )}
                               {scholar.withdrawnOn && (
@@ -685,14 +704,17 @@ export function AdminParentsManager({ view }: { view: FamiliesDirectoryView }) {
                                   image={c.image}
                                   colorKey={c._id}
                                 />
-                                {c.enrollmentStanding === "program_guest" && (
+                                {(c.enrollmentStanding === "program_guest" ||
+                                  c.enrollmentStanding === "visitor") && (
                                   <Text
                                     fontFamily="body"
                                     fontSize="xs"
                                     color="charcoal.400"
                                     pl={7}
                                   >
-                                    {EXTENDED_EDUCATION_LABEL}
+                                    {c.enrollmentStanding === "visitor"
+                                      ? VISITOR_LABEL
+                                      : EXTENDED_EDUCATION_LABEL}
                                   </Text>
                                 )}
                               </VStack>
@@ -726,7 +748,9 @@ export function AdminParentsManager({ view }: { view: FamiliesDirectoryView }) {
                           >
                             <PencilSimple style={{ marginRight: "4px" }} /> Edit
                           </Button>
-                          <ParentLinkButton parentId={p._id} parentName={p.name} />
+                          {canGrantParentAccess && (
+                            <ParentLinkButton parentId={p._id} parentName={p.name} />
+                          )}
                           <InviteParentButton parentId={p._id} email={p.email} />
                         </HStack>
                       </Table.Cell>
@@ -985,6 +1009,12 @@ function ParentDialog({
   const updateParent = useMutation(api.parents.updateParent);
   const linkGuardian = useMutation(api.parents.linkGuardian);
   const unlinkGuardian = useMutation(api.parents.unlinkGuardian);
+  const { user } = useCurrentUser();
+  // The email is how the parent signs in, and a linked parent sees the child's
+  // records, so only teachers and admins change the email or the children
+  // (server: parents.updateParent, parents.linkGuardian).
+  const emailLocked = mode === "edit" && !isTeacherRole(user?.role);
+  const childrenLocked = emailLocked;
 
   const initialName = guardianNameParts(parent ?? { name: null });
   const initialAddress = guardianAddressParts(parent ?? { address: null });
@@ -1008,12 +1038,21 @@ function ParentDialog({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
 
+  // When the email and children are locked, this form only edits contact
+  // details, so a guardian with no email on file (they can clear their own)
+  // must still be savable.
+  const emailRequired = !emailLocked;
+  const childRequired = !childrenLocked;
   const handleSave = async () => {
-    if (!firstName.trim() || !lastName.trim() || !email.trim()) {
-      setError("First name, last name, and email are required");
+    if (!firstName.trim() || !lastName.trim() || (emailRequired && !email.trim())) {
+      setError(
+        emailRequired
+          ? "First name, last name, and email are required"
+          : "First name and last name are required",
+      );
       return;
     }
-    if (checked.size === 0) {
+    if (childRequired && checked.size === 0) {
       setError("Choose at least one child");
       return;
     }
@@ -1040,7 +1079,9 @@ function ParentDialog({
           name: displayName,
           firstName: firstName.trim(),
           lastName: lastName.trim(),
-          email: email.trim(),
+          // A locked email is never sent, so the server's email rule is
+          // never in play for a contact-only edit.
+          ...(emailLocked ? {} : { email: email.trim() }),
           phone: phone.trim(),
           streetAddress: streetAddress.trim(),
           city: city.trim(),
@@ -1065,7 +1106,7 @@ function ParentDialog({
       }
       onClose();
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      setError(serverErrorMessage(e, "Couldn't save. Try again."));
       setBusy(false);
     }
   };
@@ -1126,9 +1167,16 @@ function ParentDialog({
                     placeholder="parent@example.com"
                     value={email}
                     onChange={(e) => setEmail(e.target.value)}
+                    readOnly={emailLocked}
                     bg="gray.50"
                     fontFamily="body"
                   />
+                  {emailLocked && (
+                    <Text fontFamily="body" fontSize="xs" color="charcoal.400" mt={1}>
+                      This is the address the parent signs in with. Ask a
+                      teacher or school admin to change it.
+                    </Text>
+                  )}
                 </Box>
                 <Box>
                   <Text fontSize="xs" color="charcoal.500" mb={1} fontFamily="heading">
@@ -1218,8 +1266,15 @@ function ParentDialog({
                       // staff can tell them apart from enrolled scholars.
                       includeProgramGuests
                       showEnrollmentStanding
+                      disabled={childrenLocked}
                     />
                   </Box>
+                  {childrenLocked && (
+                    <Text fontFamily="body" fontSize="xs" color="charcoal.400" mt={1}>
+                      Ask a teacher or school admin to link this parent to
+                      another child.
+                    </Text>
+                  )}
                   {checked.size === 0 && (
                     <Text
                       fontSize="xs"
@@ -1260,8 +1315,8 @@ function ParentDialog({
                   busy ||
                   !firstName.trim() ||
                   !lastName.trim() ||
-                  !email.trim() ||
-                  checked.size === 0
+                  (emailRequired && !email.trim()) ||
+                  (childRequired && checked.size === 0)
                 }
                 loading={busy}
               >
@@ -1306,7 +1361,7 @@ function InviteParentButton({
     } catch (e) {
       setResult({
         ok: false,
-        msg: e instanceof Error ? e.message : "Failed to send invite",
+        msg: serverErrorMessage(e, "Couldn't send the invite. Try again."),
       });
     } finally {
       setBusy(false);
@@ -1387,9 +1442,8 @@ function InviteParentButton({
 
 /**
  * Issue a one-time passkey enrollment link for a parent and surface it to copy.
- * Backend gate: enrollment.issueParentEnrollLink (scholar-admin — operations staff +
- * school_admin), so this is how an operations staffer/school_admin gets a parent signed in
- * to the parent portal without a password.
+ * Backend gate: enrollment.issueParentEnrollLink (teachers and admins who can
+ * preview every linked child). Operations staff use InviteParentButton instead.
  */
 function ParentLinkButton({
   parentId,
@@ -1415,7 +1469,7 @@ function ParentLinkButton({
         (typeof window !== "undefined" ? window.location.origin : "") + res.path,
       );
     } catch (e) {
-      setError(e instanceof Error ? e.message : "Failed to issue link");
+      setError(serverErrorMessage(e, "Couldn't make the link. Try again."));
     } finally {
       setBusy(false);
     }

@@ -54,9 +54,7 @@ describe("academicRowDetail", () => {
         pulse: {
           latestSummary: null,
           latestSummaryAt: null,
-          latestIntervention: null,
           analyzedSessions: 2,
-          sampleCount: 2,
         },
       }),
       0,
@@ -90,9 +88,7 @@ describe("academicRowDetail", () => {
         pulse: {
           latestSummary: "Working through place value.",
           latestSummaryAt: 2_000,
-          latestIntervention: null,
           analyzedSessions: 0,
-          sampleCount: 0,
         },
       }),
       0,

@@ -48,6 +48,7 @@ import { TUTOR_DEFAULT_MODEL } from "@/convex/lib/tutorModel";
 import { defaultGateFor } from "@/convex/lib/mission";
 import { toaster } from "@/lib/toaster";
 import { effectiveActivityKind, isAppActivity } from "@/shared/appSurface";
+import { editAccessOf, type EditAccess } from "@/shared/workshopMode";
 
 export function ActivityFields({
   activityId,
@@ -559,26 +560,23 @@ export function ActivityFields({
             <Field
               label="Scholars can edit the app"
               hint={
-                activity.editAccess === "never"
+                editAccessOf(activity.editAccess) === "never"
                   ? "Play only — the Edit | Play control is not shown."
-                  : activity.editAccess === "afterCompletion"
-                    ? "Play first; Edit unlocks when the scholar finishes the activity."
-                    : "Both Edit and Play — building the app is the point."
+                  : "Both Edit and Play — building the app is the point."
               }
             >
               <FieldSelect
-                value={activity.editAccess ?? "always"}
+                value={editAccessOf(activity.editAccess)}
                 onChange={(value) =>
                   void update({
                     id: activityId,
-                    editAccess: value as "always" | "afterCompletion" | "never",
+                    editAccess: value as EditAccess,
                   })
                 }
                 maxW="240px"
                 fieldProps={{ "aria-label": "Scholars can edit the app" }}
               >
                 <option value="always">Always</option>
-                <option value="afterCompletion">After they finish</option>
                 <option value="never">Never</option>
               </FieldSelect>
             </Field>

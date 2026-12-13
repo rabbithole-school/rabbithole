@@ -18,7 +18,7 @@
 //   link_alerts_channel         platform_admin
 //   link_parent_message_channel platform_admin
 //   link_admissions_channel     platform_admin
-//   issue_parent_enroll_link   scholar-admin       (enrollment.issueParentEnrollLink)
+//   issue_parent_enroll_link   teacher/admin       (enrollment.issueParentEnrollLink)
 
 import type { ActionCtx } from "../_generated/server";
 import { internal } from "../_generated/api";
@@ -274,7 +274,7 @@ export async function makeSlackTools(
       betaTool({
         name: "set_group_notify_mode",
         description:
-          "Change a linked scholar group's notification cadence: 'digest' (default — hourly activity-gated replies in the day's check-in thread) or 'immediate' (each event as it happens). Only works on groups already linked to a channel.",
+          "Change a linked scholar group's notification cadence: 'digest' (default — hourly replies under that day's end-of-day post; a day with no such post gets none) or 'immediate' (each event as it happens). Only works on groups already linked to a channel.",
         inputSchema: {
           type: "object" as const,
           properties: {
@@ -524,7 +524,7 @@ export async function makeSlackTools(
       betaTool({
         name: "issue_parent_enroll_link",
         description:
-          "Issue a one-time sign-in (passkey enrollment) link for a PARENT account, e.g. before a parent meeting. The link is single-use and expires; treat it like a credential — it's only offered here in a DM, never in a channel. Confirm the resolved parent with the requester before issuing.",
+          "Issue a one-time sign-in (passkey enrollment) link for a PARENT account, e.g. before a parent meeting. Only a teacher or school admin who can see all of the parent's children can receive one; anyone else is told to email the parent an Invite instead. The link is single-use and expires; treat it like a credential — it's only offered here in a DM, never in a channel. Confirm the resolved parent with the requester before issuing.",
         inputSchema: {
           type: "object" as const,
           properties: {

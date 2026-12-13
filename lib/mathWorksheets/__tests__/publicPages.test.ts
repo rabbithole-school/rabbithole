@@ -61,10 +61,13 @@ describe("parent descriptions", () => {
 });
 
 describe("light layout", () => {
-  it("matches the worksheet routes and nothing else", () => {
+  it("matches the worksheet and math art routes and nothing else", () => {
     expect(isLightPublicPath("/math-worksheets")).toBe(true);
     expect(isLightPublicPath("/math-worksheets/add-within-10")).toBe(true);
     expect(isLightPublicPath("/math-worksheetsx")).toBe(false);
+    expect(isLightPublicPath("/math-art")).toBe(true);
+    expect(isLightPublicPath("/math-art/game-of-life")).toBe(true);
+    expect(isLightPublicPath("/math-artist")).toBe(false);
     expect(isLightPublicPath("/scholar")).toBe(false);
     expect(isLightPublicPath(null)).toBe(false);
   });

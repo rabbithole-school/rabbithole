@@ -1,9 +1,11 @@
 "use client";
 
 import type { ReactNode } from "react";
+import type { EnrollmentStanding } from "@/convex/lib/enrollmentStanding";
 import { Box, chakra, HStack, Text, VisuallyHidden } from "@chakra-ui/react";
 import {
   Backpack,
+  BookOpenText,
   CalendarBlank,
   ChatsCircle,
   DeviceTablet,
@@ -31,7 +33,7 @@ export interface ParentChild {
   _id: Id<"users">;
   name: string;
   image: string | null;
-  enrollmentStanding: "enrolled" | "program_guest";
+  enrollmentStanding: EnrollmentStanding;
 }
 
 const PARENT_TAB_ICONS: Record<
@@ -41,6 +43,7 @@ const PARENT_TAB_ICONS: Record<
   | "portfolio"
   | "reports"
   | "math"
+  | "reading"
   | "homework"
   | "calendar"
   | "messages"
@@ -53,6 +56,7 @@ const PARENT_TAB_ICONS: Record<
   portfolio: <ImageSquare size={16} />,
   reports: <Notebook size={16} />,
   math: <TreeStructure size={16} />,
+  reading: <BookOpenText size={16} />,
   homework: <Backpack size={16} />,
   calendar: <CalendarBlank size={16} />,
   messages: <ChatsCircle size={16} />,

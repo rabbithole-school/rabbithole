@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { useQuery } from "convex/react";
 import {
   AppState,
   type AppStateStatus,
@@ -7,12 +6,14 @@ import {
   Text,
   View,
 } from "react-native";
+import { currentAppState } from "@/lib/appState";
 import Animated, {
   Keyframe,
   useReducedMotion,
 } from "react-native-reanimated";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
+import { useContainedQuery } from "@/hooks/useContainedQuery";
 import { api } from "@/lib/convex";
 import { resolveUserImageUri } from "@/lib/webEmbedConfig";
 import { fonts, palette, useColors } from "@/theme";
@@ -58,14 +59,16 @@ function returnedToForeground(
 }
 
 export function ScholarIdentityReveal() {
-  const me = useQuery(api.users.currentUser, {});
+  // Contained: mounted at the root beside every screen, outside their
+  // boundaries. A failed read just shows no name.
+  const me = useContainedQuery(api.users.currentUser, {}).data;
   const colors = useColors();
   const styles = useMemo(() => makeStyles(colors), [colors]);
   const insets = useSafeAreaInsets();
   const reduceMotion = useReducedMotion();
   const [revealId, setRevealId] = useState(0);
   const [visible, setVisible] = useState(false);
-  const appState = useRef<AppStateStatus>(AppState.currentState);
+  const appState = useRef<AppStateStatus>(currentAppState());
   const lastInitiallyRevealedUserId = useRef<string | null>(null);
   const hideTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const scholarId = me?._id ?? null;

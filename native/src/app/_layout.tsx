@@ -21,6 +21,7 @@ import {
 } from "@expo-google-fonts/hanken-grotesk";
 
 import { AccountMenuButton } from "@/components/AccountMenu";
+import { ContainmentBoundary } from "@/components/ContainmentBoundary";
 import { ScholarIdentityReveal } from "@/components/ScholarIdentityReveal";
 import { AsamHybridHost } from "@/components/AsamHybridHost";
 import { BedtimeGate } from "@/components/BedtimeGate";
@@ -31,6 +32,7 @@ import { AppHealthBoundary } from "@/components/AppHealthBoundary";
 import { AppHealthReporter } from "@/components/AppHealthReporter";
 import {
   noteAppHealthTouch,
+  reportContainedRenderCrash,
   startAppHealthMonitor,
 } from "@/lib/appHealthMonitor";
 import { ExternalAppHost } from "@/components/ExternalAppHost";
@@ -169,6 +171,24 @@ function DevClientSafetyGate() {
   }, []);
 
   return null;
+}
+
+// The Home header's account menu reads Convex too (memberships, messages), and
+// a header renders outside Home's own render-error wall, so it gets its own.
+// Crashed, the menu button is left out until the next launch or Home's Try
+// again (a reload); the 4-finger hold still opens Teacher unlock without it.
+function ContainedAccountMenuButton() {
+  return (
+    <ContainmentBoundary
+      resetKey={0}
+      onCatch={(error, componentStack) => {
+        console.error("[home] Account menu threw in render — contained", error);
+        reportContainedRenderCrash(error, componentStack);
+      }}
+    >
+      <AccountMenuButton />
+    </ContainmentBoundary>
+  );
 }
 
 // Auth gate: renders the app only when signed in. While the (async,
@@ -330,8 +350,14 @@ export default function RootLayout() {
     // No headerStyle.backgroundColor — on the iOS 26 SDK the native
     // UINavigationBar renders Liquid Glass by default; forcing an
     // opaque background (as we used to) overrides/kills that glass.
-    // headerTransparent is set per-screen (the chat screen) where we
-    // want content to scroll under the glass.
+    //
+    // headerTransparent must be false explicitly. Since Expo SDK 58,
+    // Expo Router treats a header with no background as transparent under
+    // Liquid Glass, and react-native-screens 4.30 then lays the screen out
+    // under the bar with no top inset. Screens here are built to start
+    // below the header: the app screen's toolbar (Run, Step) sat hidden
+    // behind it until this was set.
+    headerTransparent: false,
     headerTitleStyle: {
       fontFamily: fonts.semibold,
       color: colors.navy,
@@ -372,7 +398,7 @@ export default function RootLayout() {
               name="index"
               options={{
                 title: "My Sessions",
-                headerRight: () => <AccountMenuButton />,
+                headerRight: () => <ContainedAccountMenuButton />,
               }}
             />
             <Stack.Screen name="me" options={{ title: "My Learning" }} />

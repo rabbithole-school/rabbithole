@@ -26,8 +26,9 @@ import {
   Grid,
   Image,
 } from "@chakra-ui/react";
-import { CloudArrowUp, File, HardDrive, Camera, Printer, FileText, ArrowSquareOut, Trash, CaretDown, X, Play, VideoCamera, Check } from "@phosphor-icons/react";
+import { CloudArrowUp, File, HardDrive, Camera, Printer, FileText, ArrowSquareOut, Trash, CaretDown, X, Play, VideoCamera, Check, WarningCircle } from "@phosphor-icons/react";
 import { captureMediaKind, formatCaptureDuration } from "@/shared/captureMedia";
+import { earliestWorkDayKey } from "@/convex/lib/scanWorkDate";
 import { HEALTH_DOCUMENT_MAX_BYTES } from "@/shared/healthDocuments";
 import { ScholarPicker } from "@/components/ScholarPicker";
 import { FilingPicker } from "@/components/FilingPicker";
@@ -43,14 +44,19 @@ import { EmptyState } from "@/components/ui/EmptyState";
 import { formatTimeAgo } from "@/lib/relativeTime";
 import { openExternal } from "@/lib/native";
 import { toaster } from "@/lib/toaster";
+import { subjectPickerState } from "@/lib/subjects";
+import { useNow } from "@/hooks/useNow";
+import { useSmoothedQuery } from "@/hooks/useSmoothedQuery";
 
 /**
  * Scanner inbox — the always-present control for work flowing into the uploads
  * queue (scanned pages from the Drive folder, camera scans, and program-station
  * captures). A persistent icon in the staff header (left of the account menu)
  * opens a drawer with two sections:
- *   - To review: items still missing a scholar and/or an assignment.
- *   - Filed: fully-filed items (scholar + assignment resolved).
+ *   - To review: items with no scholar yet. The badge counts these plus
+ *     scans that couldn’t be read.
+ *   - Filed: items with a scholar. An assignment is optional: a scan tagged
+ *     with a scholar and no assignment is finished as it stands.
  * In BOTH sections every item's scholar and filing destination are editable
  * (via the shared ScholarPicker / FilingPicker dialogs), so any triage —
  * including an auto-match — can be corrected after the fact. A capture reviewer
@@ -84,6 +90,12 @@ type FeedItem = {
   aiCaption?: string;
   documentHeading?: string;
   label?: string;
+  // One of the school's class names: where the family portfolio groups a scan
+  // filed as "No assignment" (portfolioItems.subject).
+  subject?: string;
+  // The day the work was done (portfolioItems.workDate: noon, school time):
+  // the date written on the page or one staff set. Undefined is "Now".
+  workDate?: number;
   detectedName?: string;
   fileMimeType?: string;
   fileSizeBytes?: number;
@@ -117,6 +129,19 @@ type ProcessingItem = {
   processingStatus: "pending" | "extracting" | "matching" | "ready" | "error";
   fileMimeType?: string;
 };
+
+// A scan that couldn't be read: a folder-sync file that ran out of automatic
+// retries, or an upload / photo / Drive pick that errored. The server words
+// `reason` for staff (convex/lib/scanFailureReason.ts).
+type FailedScan = {
+  fileName: string;
+  receivedAt: number;
+  reason: string;
+  canRetry: boolean;
+} & (
+  | { kind: "drive"; ingestionId: Id<"driveFileIngestions"> }
+  | { kind: "item"; itemId: Id<"portfolioItems"> }
+);
 
 function processingLabel(status: ProcessingItem["processingStatus"]): string {
   switch (status) {
@@ -801,6 +826,224 @@ function ActivityDialog({ item, open, onClose }: { item: FeedItem; open: boolean
   );
 }
 
+// ── Subject dialog: where a "No assignment" scan groups for families ────
+function SubjectDialog({ item, open, onClose }: { item: FeedItem; open: boolean; onClose: () => void }) {
+  const setSubject = useMutation(api.portfolio.setSubject);
+  // The scan's school's class names this term. The hour-rounded clock
+  // re-picks the term when one ends without re-running the query every
+  // minute (as `useSchoolSubjectOptions` does for a unit).
+  const at = Math.floor(useNow(60_000) / 3_600_000) * 3_600_000;
+  const subjects = useSmoothedQuery(
+    api.portfolio.subjectOptionsForItem,
+    { itemId: item._id, at },
+    { resetKey: item._id },
+  );
+  // A subject that is no longer one of the school's classes (renamed or
+  // archived) stays shown, as it is, until someone picks.
+  const { selected, offList } = subjectPickerState(subjects ?? [], item.subject);
+  const [busy, setBusy] = useState(false);
+
+  const pick = async (subject: string | null) => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      await setSubject({ itemId: item._id, subject });
+      onClose();
+    } catch (error) {
+      toaster.create({
+        title: "Couldn’t set subject",
+        description:
+          error instanceof Error ? error.message : String(error),
+        type: "error",
+      });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Dialog.Root open={open} onOpenChange={(e) => !e.open && onClose()} placement="center" modal={false}>
+      <Portal>
+        <Dialog.Backdrop onClick={() => onClose()} />
+        <Dialog.Positioner>
+          <StyledDialogContent maxW="md">
+            <Dialog.Header px={6} pt={5} pb={1}>
+              <HStack align="start" justify="space-between" w="full" gap={3}>
+                <VStack align="start" gap={1}>
+                  <Dialog.Title fontFamily="heading" fontSize="lg" color="navy.500">
+                    {item.subject ? "Change subject" : "Choose subject"}
+                  </Dialog.Title>
+                  <Text fontSize="xs" color="charcoal.400" fontFamily="body" lineClamp={2}>
+                    Families see this scan under its subject in the portfolio.
+                  </Text>
+                </VStack>
+                <IconButton aria-label="Close" size="sm" variant="ghost" color="charcoal.400" _hover={{ bg: "gray.100" }} flexShrink={0} onClick={() => onClose()}>
+                  <X />
+                </IconButton>
+              </HStack>
+            </Dialog.Header>
+            <Dialog.Body px={6} pb={5} pt={3}>
+              <Box minH="120px" maxH="420px" overflowY="auto">
+                <VStack align="stretch" gap={1}>
+                  {/* No subject: the scan sits under Other work. */}
+                  <Button
+                    size="sm"
+                    variant={item.subject ? "ghost" : "subtle"}
+                    justifyContent="flex-start"
+                    fontFamily="heading"
+                    color="charcoal.500"
+                    disabled={busy}
+                    onClick={() => pick(null)}
+                  >
+                    No subject
+                  </Button>
+                  {offList && (
+                    <Box px={3} py={1.5} borderRadius="md" bg="violet.50">
+                      <Text fontFamily="heading" fontSize="sm" color="navy.600">
+                        {offList}
+                      </Text>
+                      <Text mt={0.5} fontSize="xs" color="charcoal.400" fontFamily="body">
+                        Not one of the school&apos;s classes. Pick the class this scan belongs to.
+                      </Text>
+                    </Box>
+                  )}
+                  {subjects === undefined ? (
+                    <Flex justify="center" py={6}><Spinner size="sm" color="violet.500" /></Flex>
+                  ) : subjects.length === 0 ? (
+                    <EmptyState title="The timetable has no classes yet" />
+                  ) : (
+                    subjects.map((subject) => {
+                      const isSelected = selected === subject;
+                      return (
+                        <Button
+                          key={subject}
+                          size="sm"
+                          variant={isSelected ? "subtle" : "ghost"}
+                          colorPalette={isSelected ? "violet" : undefined}
+                          justifyContent="flex-start"
+                          fontFamily="heading"
+                          color="navy.600"
+                          disabled={busy}
+                          onClick={() => pick(subject)}
+                        >
+                          {subject}
+                        </Button>
+                      );
+                    })
+                  )}
+                </VStack>
+              </Box>
+            </Dialog.Body>
+          </StyledDialogContent>
+        </Dialog.Positioner>
+      </Portal>
+    </Dialog.Root>
+  );
+}
+
+// ── Date dialog: the day the work was done ──────────────────────────────
+/** A local day key (YYYY-MM-DD), the value of a date input. */
+function localDayKey(ms: number): string {
+  const d = new Date(ms);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+}
+
+/** "Sep 17", with the year when it isn't the year the scan came in. */
+function formatWorkDate(ms: number, receivedAt: number): string {
+  const sameYear = new Date(ms).getFullYear() === new Date(receivedAt).getFullYear();
+  return new Date(ms).toLocaleDateString("en-US", {
+    month: "short",
+    day: "numeric",
+    ...(sameYear ? {} : { year: "numeric" }),
+  });
+}
+
+function WorkDateDialog({ item, open, onClose }: { item: FeedItem; open: boolean; onClose: () => void }) {
+  const setWorkDate = useMutation(api.portfolio.setWorkDate);
+  const today = localDayKey(useNow(60_000));
+  const earliest = earliestWorkDayKey(localDayKey(item._creationTime));
+  const [day, setDay] = useState(item.workDate ? localDayKey(item.workDate) : "");
+  const [busy, setBusy] = useState(false);
+
+  const save = async (next: string | null) => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      await setWorkDate({ itemId: item._id, day: next });
+      onClose();
+    } catch (error) {
+      toaster.create({
+        title: "Couldn’t set date",
+        description: error instanceof Error ? error.message : String(error),
+        type: "error",
+      });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Dialog.Root open={open} onOpenChange={(e) => !e.open && onClose()} placement="center" modal={false}>
+      <Portal>
+        <Dialog.Backdrop onClick={() => onClose()} />
+        <Dialog.Positioner>
+          <StyledDialogContent maxW="sm">
+            <Dialog.Header px={6} pt={5} pb={1}>
+              <HStack align="start" justify="space-between" w="full" gap={3}>
+                <VStack align="start" gap={1}>
+                  <Dialog.Title fontFamily="heading" fontSize="lg" color="navy.500">
+                    When was this done?
+                  </Dialog.Title>
+                  <Text fontSize="xs" color="charcoal.400" fontFamily="body">
+                    The portfolio and reports place the work on this day. Now dates it by when it was scanned.
+                  </Text>
+                </VStack>
+                <IconButton aria-label="Close" size="sm" variant="ghost" color="charcoal.400" _hover={{ bg: "gray.100" }} flexShrink={0} onClick={() => onClose()}>
+                  <X />
+                </IconButton>
+              </HStack>
+            </Dialog.Header>
+            <Dialog.Body px={6} pb={5} pt={3}>
+              <VStack align="stretch" gap={3}>
+                <Input
+                  type="date"
+                  size="sm"
+                  value={day}
+                  min={earliest}
+                  max={today}
+                  aria-label="Date the work was done"
+                  onChange={(e) => setDay(e.target.value)}
+                />
+                <HStack justify="flex-end" gap={2}>
+                  <Button
+                    size="sm"
+                    variant={item.workDate ? "ghost" : "subtle"}
+                    fontFamily="heading"
+                    color="charcoal.500"
+                    disabled={busy}
+                    onClick={() => save(null)}
+                  >
+                    Now
+                  </Button>
+                  <Button
+                    size="sm"
+                    colorPalette="violet"
+                    fontFamily="heading"
+                    disabled={busy || !day || day > today || day < earliest}
+                    onClick={() => save(day)}
+                  >
+                    Save
+                  </Button>
+                </HStack>
+              </VStack>
+            </Dialog.Body>
+          </StyledDialogContent>
+        </Dialog.Positioner>
+      </Portal>
+    </Dialog.Root>
+  );
+}
+
 // ── One item row (used in both To review and Filed) ─────────────────────
 function ItemRow({
   item,
@@ -821,6 +1064,8 @@ function ItemRow({
   const [scholarOpen, setScholarOpen] = useState(false);
   const [filingOpen, setFilingOpen] = useState(false);
   const [activityOpen, setActivityOpen] = useState(false);
+  const [subjectOpen, setSubjectOpen] = useState(false);
+  const [dateOpen, setDateOpen] = useState(false);
   const [visibilityBusy, setVisibilityBusy] = useState(false);
 
   const isVideo = captureMediaKind(item.fileMimeType) === "video";
@@ -837,10 +1082,26 @@ function ItemRow({
   // assignment is set but no activity is picked yet (filing it materializes
   // the scan into a deliverable).
   const hasAssignment = !!item.assignmentId;
+  // Any filed scan can be shared, including one filed as "No assignment", and
+  // so can any scan with a scholar: sharing one with no assignment files it
+  // as No assignment (portfolio.setFamilyVisibility).
+  const hasScholar = !item.open.scholar;
+  // Families see only filed scans, so an unfiled one isn't shared yet even if
+  // an old row says so; sharing it files it.
+  const sharedWithFamilies =
+    item.familyVisibility === "attributed_families" && !item.open.assignment;
   const canManageFamilySharing =
-    hasAssignment || item.source === "capture_station";
+    hasAssignment ||
+    item.assignmentStatus === "none" ||
+    item.source === "capture_station" ||
+    hasScholar;
   const activityLabel = item.activityTitle ?? "Choose activity";
   const activityOpenField = hasAssignment && !item.activityId;
+  // A scan's own subject only matters when no assignment names one, so it is
+  // offered on "No assignment" scans and on scans with a scholar and no
+  // assignment.
+  const showSubject =
+    !hasAssignment && (item.assignmentStatus === "none" || hasScholar);
 
   return (
     <HStack align="start" gap={3} p={3} bg="white" borderRadius="md" borderWidth="1px" borderColor="gray.200">
@@ -926,17 +1187,29 @@ function ItemRow({
               onClick={() => setActivityOpen(true)}
             />
           )}
+          {showSubject && (
+            <FieldRow
+              label="Subject"
+              value={item.subject ?? "Choose subject"}
+              open={false}
+              onClick={() => setSubjectOpen(true)}
+            />
+          )}
+          {/* The day the work was done: the date read off the page, else Now
+              (dated by when it was scanned). */}
+          <FieldRow
+            label="Date"
+            value={item.workDate ? formatWorkDate(item.workDate, item._creationTime) : "Now"}
+            open={false}
+            onClick={() => setDateOpen(true)}
+          />
         </VStack>
         {canManageFamilySharing &&
           item.scholarIds.length > 0 &&
           item.canShareWithFamilies && (
           <Button
             size="2xs"
-            variant={
-              item.familyVisibility === "attributed_families"
-                ? "subtle"
-                : "outline"
-            }
+            variant={sharedWithFamilies ? "subtle" : "outline"}
             colorPalette="violet"
             disabled={visibilityBusy}
             onClick={async () => {
@@ -944,10 +1217,9 @@ function ItemRow({
               try {
                 await setFamilyVisibility({
                   itemId: item._id,
-                  familyVisibility:
-                    item.familyVisibility === "attributed_families"
-                      ? "staff_only"
-                      : "attributed_families",
+                  familyVisibility: sharedWithFamilies
+                    ? "staff_only"
+                    : "attributed_families",
                 });
               } catch (error) {
                 toaster.create({
@@ -961,9 +1233,7 @@ function ItemRow({
               }
             }}
           >
-            {item.familyVisibility === "attributed_families"
-              ? "Shared with families"
-              : "Share with families"}
+            {sharedWithFamilies ? "Shared with families" : "Share with families"}
           </Button>
         )}
         {canManageFamilySharing &&
@@ -1021,6 +1291,12 @@ function ItemRow({
       {activityOpen && (
         <ActivityDialog item={item} open={activityOpen} onClose={() => setActivityOpen(false)} />
       )}
+      {dateOpen && (
+        <WorkDateDialog item={item} open={dateOpen} onClose={() => setDateOpen(false)} />
+      )}
+      {subjectOpen && (
+        <SubjectDialog item={item} open={subjectOpen} onClose={() => setSubjectOpen(false)} />
+      )}
     </HStack>
   );
 }
@@ -1053,6 +1329,129 @@ function ProcessingRow({ item }: { item: ProcessingItem }) {
         {formatTimeAgo(item._creationTime)}
       </Text>
     </HStack>
+  );
+}
+
+// ── Failed row — a scan that couldn't be read, with Try again + Delete ──
+function FailedRow({ scan, scope }: { scan: FailedScan; scope?: string }) {
+  const retryDriveFile = useMutation(api.portfolio.retryFailedDriveFile);
+  const removeDriveFile = useMutation(api.portfolio.removeFailedDriveFile);
+  const retryItem = useMutation(api.portfolio.retryFailedItem);
+  const removeItem = useMutation(api.portfolio.deleteItem);
+  // Which button is working, so only that one spins and both stay disabled.
+  const [busy, setBusy] = useState<"retry" | "delete" | null>(null);
+
+  const act = async (action: "retry" | "delete") => {
+    setBusy(action);
+    try {
+      if (scan.kind === "drive") {
+        if (action === "retry") {
+          await retryDriveFile({ ingestionId: scan.ingestionId, scope });
+          // A scanner-folder file has no in-progress row while it's read, so
+          // say where it will turn up.
+          toaster.create({
+            title: "Trying again",
+            description: "It will show up here in a minute or two.",
+            type: "info",
+          });
+        } else {
+          await removeDriveFile({ ingestionId: scan.ingestionId, scope });
+        }
+      } else if (action === "retry") {
+        await retryItem({ itemId: scan.itemId, scope });
+      } else {
+        await removeItem({ itemId: scan.itemId });
+      }
+    } catch (error) {
+      toaster.create({
+        title: action === "retry" ? "Couldn’t try again" : "Couldn’t delete",
+        description: error instanceof Error ? error.message : String(error),
+        type: "error",
+      });
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  return (
+    <HStack align="start" gap={3} p={3} bg="white" borderRadius="md" borderWidth="1px" borderColor="gray.200">
+      <Box
+        w="56px"
+        h="56px"
+        flexShrink={0}
+        bg="red.50"
+        borderRadius="md"
+        display="flex"
+        alignItems="center"
+        justifyContent="center"
+      >
+        <WarningCircle size={24} color="#C53030" />
+      </Box>
+      <VStack align="start" gap={1} flex={1} minW={0}>
+        <Text fontWeight="600" fontFamily="heading" color="navy.500" fontSize="sm" truncate w="full">
+          {scan.fileName}
+        </Text>
+        <Text fontSize="xs" color="charcoal.500" fontFamily="body">
+          {scan.reason}
+          {!scan.canRetry && " Delete it and upload the file again."}
+        </Text>
+        {scan.canRetry && (
+          <Button
+            size="xs"
+            fontSize="sm"
+            fontFamily="heading"
+            variant="outline"
+            colorPalette="violet"
+            loading={busy === "retry"}
+            disabled={busy !== null}
+            onClick={() => act("retry")}
+          >
+            Try again
+          </Button>
+        )}
+      </VStack>
+      <VStack gap={0} align="end" flexShrink={0}>
+        <Text fontSize="2xs" color="charcoal.300" fontFamily="heading" whiteSpace="nowrap">
+          {formatTimeAgo(scan.receivedAt)}
+        </Text>
+        <IconButton
+          aria-label="Delete"
+          size="2xs"
+          variant="ghost"
+          color="red.400"
+          _hover={{ bg: "red.50", color: "red.600" }}
+          disabled={busy !== null}
+          onClick={() => act("delete")}
+        >
+          <Trash />
+        </IconButton>
+      </VStack>
+    </HStack>
+  );
+}
+
+function FailedSection({ scans, scope }: { scans: FailedScan[]; scope?: string }) {
+  if (scans.length === 0) return null;
+  return (
+    <Box>
+      <HStack mb={2} gap={2}>
+        <Text fontSize="xs" fontWeight="700" fontFamily="heading" color="charcoal.500" textTransform="uppercase" letterSpacing="0.05em">
+          Couldn’t read
+        </Text>
+        <Badge bg="red.100" color="red.700" fontSize="2xs" fontFamily="heading">
+          {scans.length}
+        </Badge>
+      </HStack>
+      <VStack align="stretch" gap={2}>
+        {scans.map((scan) => (
+          <FailedRow
+            key={scan.kind === "drive" ? scan.ingestionId : scan.itemId}
+            scan={scan}
+            scope={scope}
+          />
+        ))}
+      </VStack>
+    </Box>
   );
 }
 
@@ -1818,13 +2217,14 @@ function ScannerBody({
           </Flex>
         ) : (
           <>
+            <FailedSection scans={(feed.failed ?? []) as FailedScan[]} scope={scope} />
             <ProcessingSection items={(feed.processing ?? []) as ProcessingItem[]} />
             <FeedSection
               title="To review"
               items={feed.toReview as FeedItem[]}
               scope={scope}
               emptyTitle="Nothing to review"
-              emptyHint="Newly uploaded work appears here for triage."
+              emptyHint="Uploads that need a scholar appear here."
               showBadge
               selectable={selectable}
               selectedIds={effectiveSelectedIds}
@@ -1968,7 +2368,16 @@ export function ScannerPanel({ scope }: { scope?: string }) {
     scopeOptions.find((o) => o.key === scopeKey) ?? scopeOptions[0];
 
   const reviewCount = counts?.toReview ?? 0;
+  const failedCount = counts?.failed ?? 0;
   const processingCount = counts?.processing ?? 0;
+  // Both kinds of waiting work share the badge; the label names each.
+  const attentionCount = reviewCount + failedCount;
+  const attentionLabel = [
+    reviewCount > 0 ? `${reviewCount} to review` : null,
+    failedCount > 0 ? `${failedCount} couldn’t be read` : null,
+  ]
+    .filter(Boolean)
+    .join(", ");
   const status = useQuery(api.driveSyncState.status, { scope });
 
   const printer = status?.configured
@@ -1983,8 +2392,8 @@ export function ScannerPanel({ scope }: { scope?: string }) {
             aria-label={`Upload${
               processingCount > 0
                 ? ` (${processingCount} processing)`
-                : reviewCount > 0
-                  ? ` (${reviewCount} to review)`
+                : attentionCount > 0
+                  ? ` (${attentionLabel})`
                   : ""
             }`}
             size="sm"
@@ -2001,7 +2410,7 @@ export function ScannerPanel({ scope }: { scope?: string }) {
               <Box position="absolute" top="-3px" right="-3px" lineHeight="0">
                 <Spinner size="xs" color="violet.500" borderWidth="1.5px" />
               </Box>
-            ) : reviewCount > 0 ? (
+            ) : attentionCount > 0 ? (
               <Box
                 position="absolute"
                 top="-2px"
@@ -2019,7 +2428,7 @@ export function ScannerPanel({ scope }: { scope?: string }) {
                 alignItems="center"
                 justifyContent="center"
               >
-                {reviewCount}
+                {attentionCount}
               </Box>
             ) : null}
           </IconButton>
@@ -2030,8 +2439,8 @@ export function ScannerPanel({ scope }: { scope?: string }) {
               Upload
               {processingCount > 0
                 ? ` — ${processingCount} processing`
-                : reviewCount > 0
-                  ? ` — ${reviewCount} to review`
+                : attentionCount > 0
+                  ? ` — ${attentionLabel}`
                   : ""}
             </Tooltip.Content>
           </Tooltip.Positioner>

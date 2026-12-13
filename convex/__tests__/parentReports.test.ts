@@ -1,6 +1,6 @@
 import { convexTest } from "convex-test";
 import { ConvexError } from "convex/values";
-import { describe, expect, test, vi } from "vitest";
+import { afterEach, describe, expect, test, vi } from "vitest";
 import schema from "../schema";
 import { api, internal } from "../_generated/api";
 import type { Id } from "../_generated/dataModel";
@@ -8,7 +8,11 @@ import { makeWorld } from "./factories/world";
 import { atClock } from "./clockTestHelpers";
 import { deriveUnitIds, MAX_TERM_SESSIONS, narrativeToProse } from "../courseNarratives";
 import {
+  buildParentReportSystemPrompt,
   buildParentReportUserPrompt,
+  isReportHeading,
+  MAX_PARALLELS_REPORT_WORDS,
+  reportShape,
   classAlwaysReported,
   classForReportSubject,
   mathReportClass,
@@ -43,17 +47,24 @@ import {
  */
 
 // The drafter's model calls; each test queues the replies it needs and can
-// read the requests that were sent.
+// read the requests that were sent. Calls that run in parallel (a report's
+// own reading and its other-classes pass) are answered by `route`, which sees
+// each request before the queue does.
+type ModelRequest = { system?: unknown; messages: { role: string; content: unknown }[] };
 const model = vi.hoisted(() => ({
   replies: [] as Record<string, unknown>[],
-  requests: [] as { messages: { role: string; content: unknown }[] }[],
+  requests: [] as ModelRequest[],
+  route: null as ((req: ModelRequest) => Record<string, unknown> | undefined) | null,
 }));
+afterEach(() => {
+  model.route = null;
+});
 vi.mock("@anthropic-ai/sdk", () => {
   class FakeAnthropic {
     messages = {
-      create: async (req: { messages: { role: string; content: unknown }[] }) => {
-        model.requests.push({ messages: [...req.messages] });
-        const reply = model.replies.shift();
+      create: async (req: ModelRequest) => {
+        model.requests.push({ system: req.system, messages: [...req.messages] });
+        const reply = model.route?.(req) ?? model.replies.shift();
         if (!reply) throw new Error("no model reply queued");
         return { usage: { input_tokens: 10, output_tokens: 10 }, stop_reason: "end_turn", ...reply };
       },
@@ -62,6 +73,30 @@ vi.mock("@anthropic-ai/sdk", () => {
   return { default: FakeAnthropic, Anthropic: FakeAnthropic };
 });
 const reply = (text: string, stop_reason = "end_turn") => ({ stop_reason, content: [{ type: "text", text }] });
+const isPick = (req: ModelRequest) => String(req.system).includes("Pick the units most likely");
+const isElsewhereRead = (req: ModelRequest) => String(req.system).includes("looking for one thing");
+const isDraft = (req: ModelRequest) => String(req.system).startsWith("You draft end-of-term");
+const requestText = (req: ModelRequest) => String(req.messages[0].content);
+
+/** A subject report in its five sections, with `core` as the Core section:
+ *  the shape a subject report's draft must have to pass the check. */
+const parallelsReport = (core: string, field = "math", practitioner = "a mathematician") =>
+  [
+    "Core: essential knowledge and skills",
+    core,
+    "",
+    "Connections: linking ideas",
+    "For our garden project, Ada scaled a recipe from one bed to six.",
+    "",
+    `Practice: working like ${practitioner}`,
+    "Ada tests an idea before trusting it.",
+    "",
+    `Identity: what ${field} means to Ada`,
+    `Ada chose the hardest puzzle on the table. In class, Ada [how Ada sees themself in ${field}].`,
+    "",
+    "Next term",
+    "Ada will start ratios.",
+  ].join("\n");
 
 const modules = (
   import.meta as ImportMeta & {
@@ -225,6 +260,68 @@ describe("parent report helpers", () => {
   test("cleanDraft drops a heading line and wrapping quotes", () => {
     expect(cleanDraft('# Math report\n\n"Ada grew."')).toBe("Ada grew.");
   });
+
+  const PARALLELS = parallelsReport(
+    "Ada is working at a fifth-grade level in math. We also studied [another math topic from class this term].",
+  );
+
+  test("subject reports are drafted in the four parallels; SEL keeps its prose shape", () => {
+    expect(reportShape({ isSel: false })).toBe("parallels");
+    expect(reportShape({ isSel: true })).toBe("prose");
+    const parallels = buildParentReportSystemPrompt("parallels");
+    for (const heading of ["Core: essential knowledge and skills", "Connections: linking ideas", "Practice: working like", "Identity: what", "Next term"])
+      expect(parallels).toContain(heading);
+    expect(parallels).not.toContain("${");
+    const prose = buildParentReportSystemPrompt("prose");
+    expect(buildParentReportSystemPrompt()).toBe(prose);
+    expect(prose).not.toContain("Connections: linking ideas");
+  });
+
+  test("only the five section headings read as headings", () => {
+    expect(isReportHeading("Core: essential knowledge and skills")).toBe(true);
+    expect(isReportHeading("  Connections: linking ideas  ")).toBe(true);
+    expect(isReportHeading("Practice: working like a reader and writer")).toBe(true);
+    expect(isReportHeading("Identity: what language arts means to Ada")).toBe(true);
+    expect(isReportHeading("Next term")).toBe(true);
+    expect(isReportHeading("Next term, Ada will start ratios.")).toBe(false);
+    expect(isReportHeading("Core skills came first this term.")).toBe(false);
+    expect(isReportHeading("Practice: Ada tested every idea before trusting it, and then she explained each one to a friend in her own words.")).toBe(false);
+  });
+
+  test("the check holds a subject report to its five sections and the Identity placeholder", () => {
+    expect(checkDraft(PARALLELS, null, "parallels")).toEqual([]);
+    const noConnections = PARALLELS.replace("Connections: linking ideas\n", "");
+    expect(checkDraft(noConnections, "she/her", "parallels")).toEqual([expect.stringMatching(/"Connections" is missing/)]);
+    const noBlank = PARALLELS.replace(" In class, Ada [how Ada sees themself in math].", "");
+    expect(checkDraft(noBlank, "she/her", "parallels")).toEqual([expect.stringMatching(/Identity has no placeholder/)]);
+    // The Core placeholder doesn't stand in for Identity's.
+    expect(noBlank).toContain("[another math topic");
+    const listed = PARALLELS.replace("Ada will start ratios.", "Ada will:\n1. start ratios.\n2. finish the area unit.");
+    expect(checkDraft(listed, null, "parallels")).toEqual([expect.stringMatching(/no bulleted or numbered lists/)]);
+    // A prose report isn't held to sections.
+    expect(checkDraft("Ada grew in fractions.", "she/her")).toEqual([]);
+  });
+
+  test("a subject report gets the longer word limit, a prose report keeps the short one", () => {
+    const long = `${PARALLELS}\n${Array(MAX_PARALLELS_REPORT_WORDS).fill("word").join(" ")}`;
+    expect(checkDraft(long, "she/her", "parallels")).toEqual([expect.stringMatching(new RegExp(`Cut it to ${MAX_PARALLELS_REPORT_WORDS}`))]);
+    const mid = Array(300).fill("word").join(" ");
+    expect(checkDraft(`${PARALLELS}\n${mid}`, "she/her", "parallels")).toEqual([]);
+    expect(checkDraft(mid)).toEqual([expect.stringMatching(/300 words/)]);
+  });
+
+  test("the request asks a subject report for all five sections, and a prose report for one thread", () => {
+    const base = {
+      scholarFirstName: "Ada", pronouns: "she/her", gradeLevel: "4", periodLabel: "Fall 2026",
+      periodStart: "2026-08-11", periodEnd: "2026-12-19", familyGoals: [], groups: [], pieces: [],
+    };
+    const math = buildParentReportUserPrompt({ ...base, subject: "Math", isSel: false });
+    expect(math).toMatch(/Write all five sections/);
+    expect(math).toContain(`Stay under ${MAX_PARALLELS_REPORT_WORDS} words`);
+    const sel = buildParentReportUserPrompt({ ...base, subject: "SEL", isSel: true });
+    expect(sel).toMatch(/one thread shown at two or more dated moments/);
+    expect(sel).not.toMatch(/Write all five sections/);
+  });
 });
 
 async function setup() {
@@ -325,7 +422,7 @@ describe("parent reports — subjects, evidence, drafting, publishing", () => {
     void t;
   });
 
-  test("a Math report gets the overall, per-area and term groups; other reports don't", async () => {
+  test("a Math report gets the Skills block, the overall and term groups; other reports don't", async () => {
     const { world, a, scholarId, periodId, t } = await setup();
     await t.run(async (ctx) => {
       const now = Date.now();
@@ -367,30 +464,26 @@ describe("parent reports — subjects, evidence, drafting, publishing", () => {
     const mathId = await asA.mutation(api.courseNarratives.open, { scholarId, periodId, subject: "Math" });
     const m = (await asA.query(api.parentReports.evidence, { narrativeId: mathId }))!;
     const keys = m.groups.map((g) => g.key);
-    expect(keys.indexOf("overall")).toBeGreaterThan(-1);
-    expect(keys.indexOf("overall")).toBeLessThan(keys.indexOf("level"));
+    expect(keys.indexOf("skills")).toBeGreaterThan(-1);
+    expect(keys.indexOf("skills")).toBeLessThan(keys.indexOf("overall"));
+    expect(keys).not.toContain("level");
     const items = (k: string) => m.groups.find((g) => g.key === k)?.items ?? [];
     // Three skills turned fluent this term: under the pace floor, so the
     // count is stated and no pace.
     expect(items("overall")).toEqual([
-      'Across all math areas together: the record can\'t say yet how this compares with eighth-grade math. Write "[how this child\'s math compares with eighth-grade expectations]" for the teacher to fill in.',
       "Where this picture comes from: mostly from daily practice (4 skills observed in daily practice work, 1 skill credited from the placement check-in).",
       "Pace: 3 skills reached fluency in daily practice this term, too few to state a pace. Say nothing about pace, and nothing about how much the child practised: few new fluent skills can also mean the child spent the term reviewing skills already known.",
     ]);
-    // A summary first, then curriculum order. Coordinates: grade 5 is
-    // 5 + 2/3 of grade 5 + all of grade 7 = 6.67, while the highest skill shown
-    // is grade 7. Grade 6 holds no credit, so its line words each grade's own
-    // coverage instead of "most of the way through sixth grade" (cross-family
-    // review). Probability's level, 7, is one past its catalog's top grade,
-    // so it counts as sixth grade in the range. The tie in new learning keeps
-    // curriculum order.
-    expect(items("level")).toEqual([
-      "Summary of 3 areas: All 2 areas with daily practice are at a sixth-grade level. Most new learning this term: Probability (1 skill new) and Integers & the coordinate plane (1 skill new). Resting on the placement check-in alone, with no daily practice yet: Fractions (third-grade level).",
-      "Fractions: placed at a third-grade level by the placement check-in (1 skill credited), about halfway through that grade's skills here. No skills shown in daily practice in this area yet.",
-      "Probability: has covered every probability skill through sixth grade. 1 skill shown in daily practice. This term: 1 skill new to the child this term reached fluency.",
-      "Integers & the coordinate plane: covers most of fifth grade's skills, and some skills in higher grades up to seventh grade. 3 skills shown in daily practice. This term: 1 skill new to the child this term reached fluency, along with 1 skill the child already knew and has now shown.",
+    // Every area rests on fewer skills than the parent Math page prints a
+    // level for, so the Skills block gives none, and no overall level either
+    // (the page shows none). Curriculum order; the term's split per area.
+    expect(items("skills")).toEqual([
+      "Across all math: no overall level yet. The family's Math page shows none until at least two areas have enough skills, so give no overall level.",
+      "Fractions: just getting started. The Math page shows no level for this area, so give none. 1 skill credited from the placement check-in. No skills shown in daily practice in this area yet.",
+      "Probability: just getting started. The Math page shows no level for this area, so give none. 1 skill shown in daily practice. This term: 1 skill new to the child this term reached fluency.",
+      "Integers & the coordinate plane: just getting started. The Math page shows no level for this area, so give none. 3 skills shown in daily practice. This term: 1 skill new to the child this term reached fluency, along with 1 skill the child already knew and has now shown.",
     ]);
-    expect(items("level").join("\n")).not.toMatch(/\d\.\d|up from|seventh-grade level/);
+    expect(items("skills").join("\n")).not.toMatch(/-grade level|years (ahead|behind)/);
     const fluency = items("fluency");
     expect(fluency[0]).toBe(
       "3 skills reached fluency in daily practice this term: 2 new to the child this term and 1 the child already knew and has now shown.",
@@ -404,7 +497,15 @@ describe("parent reports — subjects, evidence, drafting, publishing", () => {
 
     const humId = await asA.mutation(api.courseNarratives.open, { scholarId, periodId, subject: "Humanities" });
     const h = (await asA.query(api.parentReports.evidence, { narrativeId: humId }))!;
-    for (const k of ["overall", "level", "fluency", "milestones"]) expect(h.groups.some((g) => g.key === k)).toBe(false);
+    for (const k of ["overall", "fluency", "milestones"]) expect(h.groups.some((g) => g.key === k)).toBe(false);
+    // Humanities gets the reading and writing Skills block instead; this
+    // scholar has no competency rows, so every measured area says no level yet.
+    const hs = h.groups.find((g) => g.key === "skills")?.items ?? [];
+    expect(hs[0]).toBe("Reading comprehension: no level yet. Say nothing about a level for it; you may describe the work itself.");
+    expect(hs.join("\n")).not.toMatch(/Reading fluency|Oral communication/);
+    const sciId = await asA.mutation(api.courseNarratives.open, { scholarId, periodId, subject: "Science" });
+    const sci = (await asA.query(api.parentReports.evidence, { narrativeId: sciId }))!;
+    expect(sci.groups.some((g) => g.key === "skills")).toBe(false);
   });
 
   test("drafting marks the report busy, lands prose, and clears the flag", async () => {
@@ -443,6 +544,11 @@ describe("parent reports — subjects, evidence, drafting, publishing", () => {
     const done = await draft(reply("Ada grew this term."));
     expect(done.draftError).toBeUndefined();
     expect(done.sections.find((s) => s.key === "report")?.body).toBe("Ada grew this term.");
+
+    // The model declined: an error, and its refusal text never replaces the draft.
+    const refused = await draft(reply("I can't write this report.", "refusal"));
+    expect(refused.draftError).toMatch(/declined/);
+    expect(refused.sections.find((s) => s.key === "report")?.body).toBe("Ada grew this term.");
   });
 
   test("a draft that breaks a checked rule gets one revision", async () => {
@@ -547,6 +653,8 @@ describe("parent reports — subjects, evidence, drafting, publishing", () => {
   test("a scholar's reports are drafted as one queue, SEL last, each seeing the ones before", async () => {
     const { world, a, scholarId, periodId, t } = await setup();
     const asA = await world.as.staffOf(a);
+    const selId = await asA.mutation(api.courseNarratives.open, { scholarId, periodId, subject: "SEL" });
+    await asA.mutation(api.courseNarratives.setSelRating, { narrativeId: selId, area: "self_awareness", rating: 6 });
     await asA.mutation(api.parentReports.draftAllForScholar, { scholarId, periodId });
     const jobs = await t.run(async (ctx) => ctx.db.system.query("_scheduled_functions").collect());
     expect(jobs).toHaveLength(1);
@@ -561,10 +669,14 @@ describe("parent reports — subjects, evidence, drafting, publishing", () => {
     model.requests = [];
     model.replies = [reply("Ada built a volcano model this term.")];
     await t.action(internal.parentReportActions.draft, { narrativeId: args.narrativeId, requestedAt: args.requestedAt });
+    const second = (await t.query(internal.parentReports.evidenceForDraft, { narrativeId: args.next[0].narrativeId }))!;
+    if (second.kind !== "report") throw new Error("expected a report");
+    expect(second.otherReports).toEqual([{ subject: order[0], body: "Ada built a volcano model this term." }]);
+    // SEL reads none: class reports draw on tutor sessions and may be unreviewed.
     const sel = args.next[args.next.length - 1].narrativeId;
     const gathered = (await t.query(internal.parentReports.evidenceForDraft, { narrativeId: sel }))!;
     if (gathered.kind !== "report") throw new Error("expected a report");
-    expect(gathered.otherReports).toEqual([{ subject: order[0], body: "Ada built a volcano model this term." }]);
+    expect(gathered.otherReports).toEqual([]);
   });
 
   test("a queued report stays locked while the queue runs, and a replaced request drops out", async () => {
@@ -675,13 +787,114 @@ describe("parent reports — subjects, evidence, drafting, publishing", () => {
     const sci = await asA.mutation(api.courseNarratives.open, { scholarId, periodId, subject: "Science" });
     await asA.mutation(api.courseNarratives.saveSection, { narrativeId: sci, key: "report", body: "Already written." });
     const res = await asA.mutation(api.parentReports.draftAllForScholar, { scholarId, periodId });
-    expect(res.scheduled).toBe(3); // Humanities, Math, SEL
-    const rows = await t.run(async (ctx) =>
-      ctx.db.query("courseNarratives").withIndex("by_scholar_period", (q) => q.eq("scholarId", scholarId).eq("periodId", periodId)).collect(),
-    );
-    expect(rows.map((r) => r.subject).sort()).toEqual(["Humanities", "Math", "SEL", "Science"]);
+    // SEL is written from the teacher's ratings, so it waits for one.
+    expect(res.scheduled).toBe(2); // Humanities, Math
+    const rowsNow = () =>
+      t.run(async (ctx) =>
+        ctx.db.query("courseNarratives").withIndex("by_scholar_period", (q) => q.eq("scholarId", scholarId).eq("periodId", periodId)).collect(),
+      );
+    const rows = await rowsNow();
+    expect(rows.map((r) => r.subject).sort()).toEqual(["Humanities", "Math", "Science"]);
     expect(rows.find((r) => r.subject === "Science")!.draftRequestedAt).toBeUndefined();
-    expect(rows.filter((r) => r.draftRequestedAt !== undefined)).toHaveLength(3);
+    expect(rows.filter((r) => r.draftRequestedAt !== undefined)).toHaveLength(2);
+
+    // "Not seen yet" alone doesn't count; a score does.
+    const sel = await asA.mutation(api.courseNarratives.open, { scholarId, periodId, subject: "SEL" });
+    await asA.mutation(api.courseNarratives.setSelRating, { narrativeId: sel, area: "social_awareness", rating: "not_seen" });
+    expect((await asA.mutation(api.parentReports.draftAllForScholar, { scholarId, periodId })).scheduled).toBe(0);
+    await asA.mutation(api.courseNarratives.setSelRating, { narrativeId: sel, area: "self_awareness", rating: 5 });
+    expect((await asA.mutation(api.parentReports.draftAllForScholar, { scholarId, periodId })).scheduled).toBe(1);
+    expect((await rowsNow()).find((r) => r.subject === "SEL")!.draftRequestedAt).toBeTypeOf("number");
+  });
+
+  test("an SEL report drafts from the teacher's ratings and the child's own goals, never from tutor sessions", async () => {
+    const { world, a, scholarId, periodId, t } = await setup();
+    const asA = await world.as.staffOf(a);
+    const id = await asA.mutation(api.courseNarratives.open, { scholarId, periodId, subject: "SEL" });
+    await asA.mutation(api.courseNarratives.setSelRating, { narrativeId: id, area: "relationship_skills", rating: 8, moment: "Talked a partner through a rough first week" });
+    await asA.mutation(api.courseNarratives.setSelRating, { narrativeId: id, area: "self_management", rating: 3 });
+    await asA.mutation(api.courseNarratives.setSelRating, { narrativeId: id, area: "social_awareness", rating: "not_seen" });
+    await t.run(async (ctx) => {
+      const now = Date.now();
+      const sessionId = (await ctx.db.query("sessions").collect()).find((x) => x.userId === scholarId)!._id;
+      // Read from the child's turns with Rabbithole: never SEL evidence.
+      await ctx.db.insert("sessionSignals", { scholarId, sessionId, signalType: "persistence", description: "Kept retrying the volcano model", intensity: "high" });
+      const cite = { kind: "sessionSignal" as const, id: "x", label: "x", at: now };
+      await ctx.db.insert("selSyntheses", {
+        scholarId, institutionId: a.id, weekKey: "2026-W48", quiet: false,
+        strengths: [{ text: "Stayed calm through a frustrating tutor session", cites: [cite] }],
+        watch: [{ text: "Asks the tutor for answers too soon", cites: [cite] }],
+        window: { startMs: now - 3 * DAY, endMs: now }, model: "m", promptVersion: "v", generatedAt: now,
+      });
+      const page = { source: "upload" as const, matchStatus: "confirmed" as const, processingStatus: "ready" as const, scholarId };
+      await ctx.db.insert("portfolioItems", { ...page, title: "Social skills checklist", extractedText: "Name: Ada\nGoal: make more friends" });
+      await ctx.db.insert("portfolioItems", { ...page, title: "Another checklist", extractedText: "Name: Ada\nGoal: (blank)" });
+      // An empty goal line never takes the next printed line, and a heading isn't a goal.
+      await ctx.db.insert("portfolioItems", { ...page, title: "Checklist", extractedText: "Goal:\nI can take turns\nGoal: ________\nGoal: [blank]" });
+      await ctx.db.insert("portfolioItems", { ...page, title: "Goal-setting worksheet", extractedText: "Goal-setting worksheet" });
+      await ctx.db.insert("seeds", { scholarId, topic: "Volcano tutor deep dive", status: "completed", completedAt: now, origin: "ai", suggestionType: "extension", rationale: "r" });
+      // Last term: the SEL report (even sent, even rated) stays out; the team's whole-child notes come in.
+      const lastTerm = await ctx.db.insert("reportingPeriods", { label: "Spring 2026", startsAt: now - 200 * DAY, endsAt: now - 100 * DAY, status: "closed", institutionId: a.id });
+      const teacherId = (await ctx.db.query("users").collect()).find((u) => u.role !== "scholar")!._id;
+      await ctx.db.insert("courseNarratives", {
+        scholarId, teacherId, periodId: lastTerm, subject: "SEL", unitIds: [], goalIds: [], status: "shared", sharedAt: now - 100 * DAY,
+        sections: [{ key: "report", title: "Report", body: "Calm in every tutor session." }], selRatings: [{ area: "self_awareness", rating: 6 }],
+      });
+      await ctx.db.insert("wholeChildNarratives", { scholarId, periodId: lastTerm, advisorId: teacherId, goalIds: [], sections: [{ key: "socialEmotional", title: "Social-Emotional Growth", body: "Settling into a new class" }], status: "final" });
+      // A goal's check-ins: the teacher's counts, the observer's (read from a tutor session) doesn't.
+      const goalId = await ctx.db.insert("scholarGoals", { scholarId, title: "Take turns in group work", kind: "personal", origin: "teacher", createdBy: scholarId, status: "active", feedsTutor: false });
+      await ctx.db.insert("goalCheckins", { goalId, scholarId, authorType: "teacher", note: "Waited for a partner to finish" });
+      await ctx.db.insert("goalCheckins", { goalId, scholarId, authorType: "observer", note: "Told the tutor it hates group work", sessionId });
+    });
+    const e = (await asA.query(api.parentReports.evidence, { narrativeId: id }))!;
+    const group = (key: string) => e.groups.find((g) => g.key === key)?.items ?? [];
+    const ratings = group("selRatings");
+    expect(ratings).toHaveLength(2);
+    expect(ratings[0]).toMatch(/^Relationship skills .*secure at this level\..*collaborates reliably/);
+    expect(ratings[0]).toContain("Talked a partner through a rough first week");
+    expect(ratings[1]).toMatch(/^Self-management .*newly at this level/);
+    expect(ratings.join("\n")).not.toMatch(/\d|Proficient|Developing/);
+    expect(group("selNotSeen")).toEqual(["Social awareness"]);
+    expect(group("childGoals")).toHaveLength(1);
+    expect(group("childGoals")[0]).toMatch(/^"make more friends" \(written on Social skills checklist, [A-Z][a-z]{2} \d{1,2}\)$/);
+    const all = e.groups.flatMap((g) => g.items).join("\n");
+    expect(all).not.toMatch(/volcano model|frustrating tutor session|answers too soon|Volcano tutor deep dive|I can take turns|setting worksheet|hates group work/);
+    expect(group("goals").join("\n")).toMatch(/Take turns in group work .*Waited for a partner to finish/);
+    expect(group("prior").join("\n")).toMatch(/Settling into a new class/);
+    expect(all).not.toMatch(/Calm in every tutor session/);
+    expect(e.groups.some((g) => ["weeklyStrengths", "weeklyWatch", "habits"].includes(g.key))).toBe(false);
+    const prompt = buildParentReportUserPrompt(e);
+    expect(prompt).toContain("Build the report on the teacher's ratings");
+    expect(prompt).toContain(`If ${e.scholarFirstName} wrote a goal about friendships, feelings or behaviour`);
+  });
+
+  test("only staff with access set an SEL rating, on the SEL report, from 1 to 10", async () => {
+    const { world, a, b, scholarId, periodId, t } = await setup();
+    const asA = await world.as.staffOf(a);
+    const asB = await world.as.staffOf(b);
+    const sel = await asA.mutation(api.courseNarratives.open, { scholarId, periodId, subject: "SEL" });
+    const hum = await asA.mutation(api.courseNarratives.open, { scholarId, periodId, subject: "Humanities" });
+    await expect(asA.mutation(api.courseNarratives.setSelRating, { narrativeId: hum, area: "self_awareness", rating: 5 })).rejects.toThrow(/Only the SEL report/);
+    await expect(asA.mutation(api.courseNarratives.setSelRating, { narrativeId: sel, area: "kindness", rating: 5 })).rejects.toThrow(/Unknown SEL area/);
+    for (const rating of [0, 11, 4.5])
+      await expect(asA.mutation(api.courseNarratives.setSelRating, { narrativeId: sel, area: "self_awareness", rating })).rejects.toThrow(/whole number from 1 to 10/);
+    await expect(asA.mutation(api.courseNarratives.setSelRating, { narrativeId: sel, area: "self_awareness", moment: "x".repeat(301) })).rejects.toThrow(/under 300/);
+    for (const moment of ["Calmer now, 7/10", "a 3 out of 10 at the start"])
+      await expect(asA.mutation(api.courseNarratives.setSelRating, { narrativeId: sel, area: "self_awareness", moment })).rejects.toThrow(/number out of the moment/);
+    await expect(asB.mutation(api.courseNarratives.setSelRating, { narrativeId: sel, area: "self_awareness", rating: 5 })).rejects.toThrow();
+    expect(await asA.mutation(api.courseNarratives.setSelRating, { narrativeId: sel, area: "self_awareness", rating: 5 })).toEqual([{ area: "self_awareness", rating: 5 }]);
+    expect(await asA.mutation(api.courseNarratives.setSelRating, { narrativeId: sel, area: "self_awareness", rating: null })).toEqual([]);
+    // While a draft is being written from them, the ratings hold still.
+    await t.run(async (ctx) => ctx.db.patch(sel, { draftRequestedAt: Date.now() }));
+    await expect(asA.mutation(api.courseNarratives.setSelRating, { narrativeId: sel, area: "self_awareness", rating: 4 })).rejects.toThrow(/being written/);
+    await t.run(async (ctx) => ctx.db.patch(sel, { draftRequestedAt: undefined }));
+    // Published, the family reads the prose and nothing of the ratings.
+    await asA.mutation(api.courseNarratives.setSelRating, { narrativeId: sel, area: "self_awareness", rating: 7, moment: "Named what was hard" });
+    await asA.mutation(api.courseNarratives.saveSection, { narrativeId: sel, key: "report", body: "Ada names what is hard and asks for help." });
+    await t.run(async (ctx) => ctx.db.patch(sel, { status: "shared", sharedAt: Date.now() }));
+    const shared = await (await world.as.parent(a.parents[0])).query(api.parents.childSharedNarratives, { scholarId });
+    expect(shared.course).toHaveLength(1);
+    expect(JSON.stringify(shared)).not.toMatch(/selRatings|Named what was hard|"rating"/);
   });
 
   test("another school's teacher can't read or draft a scholar's report", async () => {
@@ -1049,15 +1262,15 @@ describe("parent reports grouped by class", () => {
     // Art, Science and Math Workshop have no work this term: no report is
     // opened for them and nothing is sent to the model. The unshared "math"
     // row is reused for Math and takes the class's name when drafted.
-    expect(after.map((r) => r.subject).sort()).toEqual(["Humanities", "Math", "Photography", "SEL"]);
+    // SEL waits for the teacher's ratings.
+    expect(after.map((r) => r.subject).sort()).toEqual(["Humanities", "Math", "Photography"]);
     const humanities = after.find((r) => r.subject === "Humanities")!;
     expect(humanities.status).toBe("shared");
     expect(humanities.draftRequestedAt).toBeUndefined();
     expect(humanities.sections[0].body).toBe("Already with parents.");
     expect(after.find((r) => r.subject === "Math")!.draftRequestedAt).toBeTypeOf("number");
-    expect(first.scheduled).toBe(3); // Math, Photography, SEL
+    expect(first.scheduled).toBe(2); // Math, Photography
     expect(after.find((r) => r.subject === "Photography")!.draftRequestedAt).toBeTypeOf("number");
-    expect(after.find((r) => r.subject === "SEL")!.draftRequestedAt).toBeTypeOf("number");
     // A shared report can't be redrafted by hand either.
     await expect(asA.mutation(api.parentReports.requestDraft, { narrativeId: humanities._id })).rejects.toThrow(/published/);
 
@@ -1103,7 +1316,8 @@ describe("parent reports grouped by class", () => {
       { subject: "Photography", hasEvidence: true, autoDraft: true },
       { subject: "Robotics", hasEvidence: false, autoDraft: true },
       { subject: "Science", hasEvidence: false, autoDraft: true },
-      { subject: "SEL", hasEvidence: true, autoDraft: true },
+      // Not rated yet, so "Draft all" leaves it for the teacher.
+      { subject: "SEL", hasEvidence: true, autoDraft: false },
       // Nothing worked in two sessions with a message: nothing to list.
       { subject: ENRICHMENT_SUBJECT, hasEvidence: false, autoDraft: true },
     ]);
@@ -1285,8 +1499,9 @@ describe("parent reports by class: one report per class", () => {
     const bot = await t.mutation(internal.courseNarratives.setSectionInternal, { narrativeId: sibling, key: "report", body: "Bot text." });
     expect(bot).toEqual({ written: false, reason: "This class already has a shared report." });
     const after = await rows();
-    // Draft all opened Humanities, Photography and SEL, and nothing for Math.
-    expect(after.length).toBe(before + 3);
+    // Draft all opened Humanities and Photography, nothing for Math, and
+    // left SEL for the teacher to rate.
+    expect(after.length).toBe(before + 2);
     const s = after.find((r) => r._id === sibling)!;
     expect([s.subject, s.draftRequestedAt, s.sections[0].body]).toEqual(["Math", undefined, ""]);
     const sh = after.find((r) => r._id === shared)!;
@@ -2036,6 +2251,9 @@ describe("parent reports — reading a scholar's own turns in a unit", () => {
 
   test("verified notes reach the draft; an invented quote doesn't; a failed reading still drafts", async () => {
     const { t, id } = await setupReading();
+    const humanities = (core: string) => parallelsReport(core, "humanities", "a historian");
+    // The other-classes picker finds nothing to read here.
+    model.route = (req) => (isPick(req) ? reply('{"units": []}') : undefined);
     const run = async () => {
       const requestedAt = Date.now();
       await t.run(async (ctx) => ctx.db.patch(id, { draftRequestedAt: requestedAt }));
@@ -2063,19 +2281,114 @@ describe("parent reports — reading a scholar's own turns in a unit", () => {
         },
       ],
     };
-    model.replies = [reply("```json\n" + JSON.stringify(notes) + "\n```"), reply("Ada steered by the stars.")];
+    model.replies = [reply("```json\n" + JSON.stringify(notes) + "\n```"), reply(humanities("Ada steered by the stars."))];
     let n = await run();
-    expect(model.requests).toHaveLength(2);
-    const draftPrompt = String(model.requests[1].messages[0].content);
+    expect(model.requests).toHaveLength(3);
+    const draftPrompt = requestText(model.requests.find(isDraft)!);
     expect(draftPrompt).toMatch(/build two small boats/);
     expect(draftPrompt).not.toMatch(/INVENTED WORDS|An invented change/);
-    expect(n.sections[0].body).toBe("Ada steered by the stars.");
+    expect(n.sections[0].body).toBe(humanities("Ada steered by the stars."));
 
     // The reader's reply is cut off: no notes, and the draft still lands.
-    model.replies = [reply('{"notes": [', "max_tokens"), reply("Ada built boats.")];
+    model.replies = [reply('{"notes": [', "max_tokens"), reply(humanities("Ada built boats."))];
     n = await run();
-    expect(model.requests).toHaveLength(2);
+    expect(model.requests).toHaveLength(3);
     expect(n.draftError).toBeUndefined();
-    expect(n.sections[0].body).toBe("Ada built boats.");
+    expect(n.sections[0].body).toBe(humanities("Ada built boats."));
+  });
+
+  test("a subject report offers the scholar's other units to the picker, and the reader opens only those", async () => {
+    const { t, asA, scholarId, periodId, units, id, teacherId } = await setupReading();
+    // Units a subject report never looks in: an SEL class's, one that names
+    // SEL beside another subject (it files under Humanities), and, for a
+    // Math report, a Math Workshop unit.
+    const { selUnit, selCivics, workshop } = await t.run(async (ctx) => {
+      const homeroom = (await ctx.db.query("scholarGroups").collect()).find((g) => g.name === "Geckos")!;
+      await ctx.db.insert("classes", {
+        institutionId: homeroom.institutionId!, periodId, groupId: homeroom._id, subject: "SEL", subjectKey: "sel", meetings: [],
+      });
+      const unit = async (title: string, subject: string) => {
+        const unitId = await ctx.db.insert("units", { teacherId, title, isActive: true, subject });
+        await ctx.db.insert("sessions", { userId: scholarId, unitId, title, isArchived: false });
+        return unitId;
+      };
+      return {
+        selUnit: await unit("Friendship circles", "SEL"),
+        selCivics: await unit("Responsibility", "Social-Emotional Learning / Civics"),
+        workshop: await unit("Number talks", "Math Workshop"),
+      };
+    });
+    const gathered = (await t.query(internal.parentReports.evidenceForDraft, { narrativeId: id }))!;
+    if (gathered.kind !== "report") throw new Error("expected a report");
+    const offered = new Map(gathered.elsewhereCandidates.map((c) => [c.unitId, c]));
+    expect(offered.get(String(units.math))).toEqual(expect.objectContaining({ fromClass: "Math", text: "Fractions", scholarMade: false }));
+    // Enrichment work keeps who made it: a teacher's Makerspace unit is not the child's own project.
+    expect(offered.get(String(units.makerspace))).toEqual(expect.objectContaining({ fromClass: null, scholarMade: false }));
+    expect(offered.get(String(units.scholarMade))).toEqual(expect.objectContaining({ fromClass: null, scholarMade: true }));
+    // Never the report's own unit, SEL work, or another school's unit.
+    for (const own of [units.humanities, selUnit, selCivics, units.otherSchool]) expect(offered.has(String(own))).toBe(false);
+    expect(offered.has(String(workshop))).toBe(true);
+    // A Math report doesn't look in a Math Workshop unit: math there is no link to another subject.
+    const mathId = await asA.mutation(api.courseNarratives.open, { scholarId, periodId, subject: "Math" });
+    const mathGathered = (await t.query(internal.parentReports.evidenceForDraft, { narrativeId: mathId }))!;
+    const mathOffered = mathGathered.kind === "report" ? mathGathered.elsewhereCandidates.map((c) => c.unitId) : [];
+    expect(mathOffered).toContain(String(units.humanities));
+    expect(mathOffered).not.toContain(String(workshop));
+    // The child's own project stays in, whatever its subject.
+    expect(mathOffered).toContain(String(units.scholarMade));
+    expect(await t.query(internal.parentReports.unitReadingInput, { narrativeId: id, unitId: selUnit, elsewhere: true })).toBeNull();
+
+    const math = (await t.query(internal.parentReports.unitReadingInput, { narrativeId: id, unitId: units.math, elsewhere: true }))!;
+    expect(math).toEqual(
+      expect.objectContaining({ unitTitle: "Fractions", subject: "Humanities", elsewhere: { fromClass: "Math", scholarMade: false } }),
+    );
+    expect(await t.query(internal.parentReports.unitReadingInput, { narrativeId: id, unitId: selCivics, elsewhere: true })).toBeNull();
+    // The report's own unit is read by its own reader, not this one.
+    expect(await t.query(internal.parentReports.unitReadingInput, { narrativeId: id, unitId: units.humanities, elsewhere: true })).toBeNull();
+    expect(await t.query(internal.parentReports.unitReadingInput, { narrativeId: id, unitId: units.otherSchool, elsewhere: true })).toBeNull();
+
+    // SEL looks at no other classes.
+    const sel = await asA.mutation(api.courseNarratives.open, { scholarId, periodId, subject: "SEL" });
+    const selGathered = (await t.query(internal.parentReports.evidenceForDraft, { narrativeId: sel }))!;
+    expect(selGathered.kind === "report" && selGathered.elsewhereCandidates).toEqual([]);
+  });
+
+  test("a math idea in another class's unit reaches the math draft, quoted and labelled with its class", async () => {
+    const { t, asA, scholarId, periodId, units } = await setupReading();
+    await t.run(async (ctx) => {
+      const session = (await ctx.db.query("sessions").collect()).find((s) => s.unitId === units.humanities && !s.isTestDrive)!;
+      await ctx.db.insert("messages", { sessionId: session._id, role: "assistant", content: "How long was the voyage?", flagged: false });
+      await ctx.db.insert("messages", {
+        sessionId: session._id, role: "user", content: "It was 2,400 miles, so at 100 miles a day it took 24 days", flagged: false,
+      });
+    });
+    const id = await asA.mutation(api.courseNarratives.open, { scholarId, periodId, subject: "Math" });
+    model.requests = [];
+    model.route = (req) => {
+      if (isPick(req)) {
+        // The picker sees the other units, never the report's own.
+        expect(requestText(req)).not.toMatch(/Fractions|Their fractions/);
+        const at = /\[(\d+)\] Voyaging/.exec(requestText(req))!;
+        return reply(`{"units": [${at[1]}]}`);
+      }
+      if (isElsewhereRead(req)) {
+        expect(requestText(req)).toMatch(/from the child's Humanities class\. The report is about Math/);
+        const turn = /\[(\d+)\] Child \([^)]*\): It was 2,400 miles/.exec(requestText(req))!;
+        return reply(JSON.stringify({ notes: [{ kind: "link", note: "Worked out a voyage's length in days.", moments: [{ turn: Number(turn[1]), quote: "at 100 miles a day it took 24 days" }] }] }));
+      }
+      return undefined;
+    };
+    model.replies = [reply(parallelsReport("Ada divides with ease."))];
+    const requestedAt = Date.now();
+    await t.run(async (ctx) => ctx.db.patch(id, { draftRequestedAt: requestedAt }));
+    await t.action(internal.parentReportActions.draft, { narrativeId: id, requestedAt });
+
+    const draftPrompt = requestText(model.requests.find(isDraft)!);
+    expect(draftPrompt).toMatch(/## Math in .+'s work for other classes/);
+    expect(draftPrompt).toContain("### Voyaging (Humanities class)");
+    expect(draftPrompt).toContain('"at 100 miles a day it took 24 days"');
+    const n = (await t.run(async (ctx) => ctx.db.get(id)))!;
+    expect(n.draftError).toBeUndefined();
+    expect(n.sections[0].body).toBe(parallelsReport("Ada divides with ease."));
   });
 });

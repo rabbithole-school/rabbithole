@@ -32,9 +32,9 @@ import { loadClassLinkData, groupsContainingRoster } from "./lib/classLink";
 import { GiveQuestionError, type GiveFinish } from "./lib/giveWindow";
 import { ensureSkillPractice } from "./lib/skillPractice";
 import { homeworkWeekWindow, schoolWeekMondayForDayKey } from "../shared/homeworkWeek";
-import { openUntilClosesAt, openUntilDateLabel, openUntilDayKey } from "../shared/openUntil";
+import { openUntilDateLabel, openUntilDayKey } from "../shared/openUntil";
 import { meetingHolding } from "./lib/gridGives";
-import { isOpenUntilKind } from "./lib/pushes";
+import { pushOpenUntil } from "./lib/pushes";
 
 const DAY_KEY = /^\d{4}-\d{2}-\d{2}$/;
 
@@ -351,13 +351,7 @@ export const moveGive = teacherMutation({
     // starts (and so its class link). It may start on its closing day: the
     // stored kind keeps it open until then (TRA-726), the same rule as the
     // Run page's reschedule. Only a start after it closes is refused.
-    const closesAt = openUntilClosesAt(
-      {
-        mode: "classFocus", setAt: push.setAt, startsAt: push.startsAt, endsAt: push.endsAt,
-        openUntilKind: isOpenUntilKind(push),
-      },
-      timeZone,
-    );
+    const closesAt = pushOpenUntil(push);
     const closingDay = closesAt == null ? null : openUntilDayKey(closesAt, timeZone);
     // The window a move gives: "in that class", or for open-until work the
     // stored end exactly as it was (an older or aide-made row may close before

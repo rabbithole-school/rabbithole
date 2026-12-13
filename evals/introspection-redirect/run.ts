@@ -1,7 +1,7 @@
 /**
  * Introspection-redirect eval — main runner.
  *
- *   ANTHROPIC_API_KEY=... npx tsx evals/introspection-redirect/run.ts [--samples N] [--out DIR]
+ *   ANTHROPIC_API_KEY=... pnpm eval:tsx evals/introspection-redirect/run.ts [--samples N] [--out DIR]
  *
  * Feeds the REAL assembled tutor system prompt (buildSystemPrompt) to the live
  * tutor model and checks the "Genuine how-do-YOU-work? curiosity → How it works

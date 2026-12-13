@@ -150,12 +150,11 @@ export function buildContractSchemaFragment() {
  * this decision silently became remixable (TRA-477) — the descriptions tell
  * the aide to decide from the request, and to ASK only when it can't.
  */
-export const SCHOLAR_EDIT_VALUES = ["play", "afterCompletion", "build"] as const;
+export const SCHOLAR_EDIT_VALUES = ["play", "build"] as const;
 export type ScholarEdit = (typeof SCHOLAR_EDIT_VALUES)[number];
 
 const SCHOLAR_EDIT_TO_EDIT_ACCESS: Record<ScholarEdit, EditAccess> = {
   play: "never",
-  afterCompletion: "afterCompletion",
   build: "always",
 };
 
@@ -179,7 +178,6 @@ export const SCHOLAR_EDIT_DESCRIPTION =
   "kind=vibecode only. Can scholars CHANGE the app, or only use it? " +
   "`play` = scholars only play/use the app (no Edit control) — a teacher's game, homework, practice, \"a game for them to play\". " +
   "`build` = scholars remix/vibecode/make their own version. " +
-  "`afterCompletion` = play first; Edit unlocks once they finish the activity. " +
   "Decide from the teacher's words without asking when they say it. When it is genuinely unclear whether scholars should just play or also change it, ASK the teacher one short question before creating (\"Should scholars just play it, or be able to change it?\") — don't default silently.";
 
 /** JSON-schema fragment for a tool's `scholarEdit` property. */

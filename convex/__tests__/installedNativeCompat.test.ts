@@ -107,43 +107,41 @@ describe("installed-native compatibility", () => {
     expect(session.items[0]).toHaveProperty("skillKey");
   });
 
-  test("the legacy backOff recovery hint survives for clients that use it", async () => {
-    // Deployed builds predating the server-owned recovery mutations still read
-    // `backOff.recoverySkillKey`/`recoveryDomain` to pick their own easier item.
-    // Newer clients ignore both in favour of breakerEasyFinishSession, but
-    // dropping them would strand an installed iPad with no recovery at all.
+  test("an installed build gets no step-in from a miss streak and practice carries on", async () => {
+    // Every installed build opens a step-in only when submitAnswer returns
+    // `backOff`. Since 2026-11-22 a miss streak returns none, so an iPad on any
+    // build simply keeps serving ordinary items: no card, no dead end.
     const t = sharedSeeded();
     const scholar = await seedScholar(t);
     const as = await asUser(t, scholar);
 
-    let sawBackOff = false;
-    // Three consecutive misses in a counted lane is the breaker threshold.
+    let misses = 0;
     for (let i = 0; i < 4; i += 1) {
       const session = await as.query(api.practiceSkills.practiceSession, {
         scholarId: scholar,
         seed: 100 + i,
       });
       const item = session.items[0];
-      if (!item) break;
+      expect(item).toBeDefined();
       const res = await as.mutation(api.practiceSkills.submitAnswer, {
         scholarId: scholar,
-        itemId: item.itemId,
+        itemId: item!.itemId,
         answer: "999999",
       });
-      if (res.backOff) {
-        sawBackOff = true;
-        // The shape an old client destructures. `recoverySkillKey` is optional
-        // (there may be no runnable easier skill yet), but when the server does
-        // offer one it must still carry its domain alongside.
-        expect(res.backOff).toHaveProperty("missStreak");
-        if (res.backOff.recoverySkillKey !== undefined) {
-          expect(typeof res.backOff.recoverySkillKey).toBe("string");
-          expect(typeof res.backOff.recoveryDomain).toBe("string");
-        }
-        break;
-      }
+      expect(res.correct).toBe(false);
+      expect(res).not.toHaveProperty("backOff");
+      expect(res).not.toHaveProperty("breakerRecovery");
+      misses += 1;
     }
-    expect(sawBackOff).toBe(true);
+    expect(misses).toBe(4);
+    await expect(
+      as.query(api.practiceSkills.activeBreakerEpisode, { scholarId: scholar }),
+    ).resolves.toBeNull();
+    const after = await as.query(api.practiceSkills.practiceSession, {
+      scholarId: scholar,
+      seed: 200,
+    });
+    expect(after.items.length).toBeGreaterThan(0);
   });
 
   test("recordBreakerOutcome still accepts the pre-v2 legacy payload", async () => {

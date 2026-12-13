@@ -21,6 +21,8 @@ import {
   SPOTTED_FLAIR_PER_SCHOLAR_WEEK,
   SPOTTED_FLAIR_PER_SESSION,
   SPOTTED_FLAIR_WEEK_MS,
+  foundTruthIndices,
+  isFoundTruthFlair,
   spottedFlairId,
 } from "./lib/spottedFlair";
 
@@ -43,7 +45,8 @@ async function weeklySpottedCount(
   let count = 0;
   for (const session of recent) {
     for (const flair of session.spottedFlair ?? []) {
-      if (flair.earnedAt >= since) count++;
+      // Found truths are bounded by the truths themselves, not this cap.
+      if (flair.earnedAt >= since && !isFoundTruthFlair(flair)) count++;
     }
   }
   return count;
@@ -55,7 +58,10 @@ async function awardBlock(
   now: number,
 ): Promise<AwardBlock | null> {
   if (session.isTestDrive) return "test_drive";
-  if ((session.spottedFlair?.length ?? 0) >= SPOTTED_FLAIR_PER_SESSION) {
+  const ownIdeas = (session.spottedFlair ?? []).filter(
+    (flair) => !isFoundTruthFlair(flair),
+  );
+  if (ownIdeas.length >= SPOTTED_FLAIR_PER_SESSION) {
     return "session_cap";
   }
   if (
@@ -78,6 +84,18 @@ export const canAward = internalQuery({
   },
 });
 
+/**
+ * The world-contract truths this session has already found (indices into
+ * `buildContract.invariants`), so the observer is handed only the rest.
+ */
+export const foundTruths = internalQuery({
+  args: { sessionId: v.id("sessions") },
+  handler: async (ctx, { sessionId }): Promise<number[]> => {
+    const session = await ctx.db.get(sessionId);
+    return [...foundTruthIndices(session?.spottedFlair)];
+  },
+});
+
 export const award = internalMutation({
   args: {
     sessionId: v.id("sessions"),
@@ -85,6 +103,8 @@ export const award = internalMutation({
     excerpt: v.string(),
     label: v.string(),
     note: v.string(),
+    /** A found truth: its index into the world contract's invariants. */
+    truthIndex: v.optional(v.number()),
   },
   handler: async (ctx, args): Promise<string> => {
     const session = await ctx.db.get(args.sessionId);
@@ -94,8 +114,16 @@ export const award = internalMutation({
       return "skipped: already awarded for this turn";
     }
     const now = Date.now();
-    const block = await awardBlock(ctx, session, now);
-    if (block) return `skipped: ${block}`;
+    if (args.truthIndex !== undefined) {
+      // One flair per truth per session; a teacher's removal still holds it.
+      if (session.isTestDrive) return "skipped: test_drive";
+      if (foundTruthIndices(session.spottedFlair).has(args.truthIndex)) {
+        return "skipped: truth already found";
+      }
+    } else {
+      const block = await awardBlock(ctx, session, now);
+      if (block) return `skipped: ${block}`;
+    }
     await ctx.db.patch(session._id, {
       spottedFlair: [
         ...(session.spottedFlair ?? []),
@@ -106,6 +134,9 @@ export const award = internalMutation({
           excerpt: args.excerpt,
           sourceMessageId: args.sourceMessageId,
           earnedAt: now,
+          ...(args.truthIndex !== undefined
+            ? { truthIndex: args.truthIndex }
+            : {}),
         },
       ],
     });

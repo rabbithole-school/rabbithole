@@ -54,8 +54,6 @@ export const scholars: SeedScholar[] = [
     name: "Keoni Alama",
     grade: "K",
     readingLevel: "1",
-    readingLevelSuggestion: "2",
-    readingLevelSuggestionWords: 180,
     dateOfBirth: "2020-09-04",
   },
   {
@@ -105,8 +103,6 @@ export const scholars: SeedScholar[] = [
     name: "Nainoa Kekoa",
     grade: "K",
     readingLevel: "K",
-    readingLevelSuggestion: "1",
-    readingLevelSuggestionWords: 180,
     dateOfBirth: "2020-12-01",
   },
   {
@@ -139,8 +135,6 @@ export const scholars: SeedScholar[] = [
     name: "Makoa Texeira",
     grade: "Grade 4",
     readingLevel: "2",
-    readingLevelSuggestion: "3",
-    readingLevelSuggestionWords: 180,
     dateOfBirth: "2016-06-21",
     preferredFont: "opendyslexic",
   },

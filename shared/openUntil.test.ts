@@ -2,7 +2,6 @@ import { describe, expect, test } from "vitest";
 import { dayStartForDayKey, instantForLocalMinutes } from "./institutionDay";
 import {
   isOpenUntil,
-  isOpenUntilByDate,
   isOnOwnTime,
   openUntilClosesAt,
   openUntilClosedLine,
@@ -21,68 +20,27 @@ const endOf = (dayKey: string) => {
   return dayStartForDayKey(next.toISOString().slice(0, 10), TZ) - 1;
 };
 
-describe("isOpenUntil", () => {
-  test("a class focus that ends on a later day is open-until", () => {
-    expect(
-      isOpenUntil(
-        { mode: "classFocus", setAt: at("2026-11-09", 9), endsAt: endOf("2026-11-14") },
-        TZ,
-      ),
-    ).toBe(true);
+describe("isOpenUntil reads the stored kind only (TRA-726)", () => {
+  const give = { mode: "classFocus" as const, endsAt: endOf("2026-11-14") };
+
+  test("a give stored as openUntil is open-until, even on the day it starts", () => {
+    expect(isOpenUntil({ ...give, openUntilKind: true })).toBe(true);
+    expect(isOnOwnTime({ ...give, openUntilKind: true })).toBe(true);
+    expect(openUntilClosesAt({ ...give, openUntilKind: true })).toBe(give.endsAt);
   });
 
-  test("an in-class give ends the day it starts: its block, or the end of that day", () => {
-    const setAt = at("2026-11-09", 9);
-    expect(
-      isOpenUntil({ mode: "classFocus", setAt, endsAt: at("2026-11-09", 9, 45) }, TZ),
-    ).toBe(false);
-    expect(
-      isOpenUntil({ mode: "classFocus", setAt, endsAt: endOf("2026-11-09") }, TZ),
-    ).toBe(false);
+  test("a give stored as an in-class focus never is, whatever its dates", () => {
+    for (const kind of [undefined, null, false]) {
+      expect(isOpenUntil({ ...give, openUntilKind: kind })).toBe(false);
+      expect(isOnOwnTime({ ...give, openUntilKind: kind })).toBe(false);
+      expect(openUntilClosesAt({ ...give, openUntilKind: kind })).toBeNull();
+    }
   });
 
-  test("a block that ends at exactly midnight is still in that class", () => {
-    const midnight = dayStartForDayKey("2026-11-10", TZ);
-    expect(
-      isOpenUntil(
-        { mode: "classFocus", setAt: at("2026-11-09", 22), endsAt: midnight },
-        TZ,
-      ),
-    ).toBe(false);
-    // One millisecond later it belongs to the next day.
-    expect(
-      isOpenUntil(
-        { mode: "classFocus", setAt: at("2026-11-09", 22), endsAt: midnight + 1 },
-        TZ,
-      ),
-    ).toBe(true);
-  });
-
-  test("planned work reads its start time", () => {
-    expect(
-      isOpenUntil(
-        { mode: "classFocus", startsAt: at("2026-11-12", 9), endsAt: endOf("2026-11-14") },
-        TZ,
-      ),
-    ).toBe(true);
-    expect(
-      isOpenUntil(
-        { mode: "classFocus", startsAt: at("2026-11-14", 9), endsAt: endOf("2026-11-14") },
-        TZ,
-      ),
-    ).toBe(false);
-  });
-
-  test("homework and an endless focus never are", () => {
-    expect(
-      isOpenUntil(
-        { mode: "homework", setAt: at("2026-11-09", 9), endsAt: endOf("2026-11-14") },
-        TZ,
-      ),
-    ).toBe(false);
-    expect(isOpenUntil({ mode: "classFocus", setAt: at("2026-11-09", 9) }, TZ)).toBe(
-      false,
-    );
+  test("homework and an end-less focus never are", () => {
+    expect(isOpenUntil({ mode: "homework", endsAt: give.endsAt, openUntilKind: true })).toBe(false);
+    expect(isOnOwnTime({ mode: "homework" })).toBe(true);
+    expect(isOpenUntil({ mode: "classFocus", openUntilKind: true })).toBe(false);
   });
 });
 
@@ -136,8 +94,8 @@ describe("openUntilPhrase adds the date from seven days out", () => {
 describe("openUntilClosedLine", () => {
   const entry = {
     mode: "classFocus" as const,
-    setAt: at("2026-11-09", 9),
     endsAt: endOf("2026-11-14"),
+    openUntilKind: true,
   };
   const args = {
     rosterIds: ["a", "b", "c", "d", "e", "f"],
@@ -167,7 +125,7 @@ describe("openUntilClosedLine", () => {
   test("an in-class give never gets one", () => {
     expect(
       openUntilClosedLine(
-        { ...entry, endsAt: at("2026-11-09", 9, 45) },
+        { ...entry, endsAt: at("2026-11-09", 9, 45), openUntilKind: false },
         { ...args, nowMs: at("2026-11-15", 9) },
       ),
     ).toBeNull();
@@ -186,34 +144,5 @@ describe("splitOpenFromClass", () => {
     const { due, openFromClass } = splitOpenFromClass(rows);
     expect(due.map((r) => r.id)).toEqual(["hw-b", "hw-undated", "hw-a"]);
     expect(openFromClass.map((r) => r.id)).toEqual(["open-soon", "open-late"]);
-  });
-});
-
-describe("isOpenUntil with the stored openUntil kind (TRA-726)", () => {
-  const sameDay = { mode: "classFocus" as const, setAt: at("2026-11-14", 9), endsAt: endOf("2026-11-14") };
-  const laterDay = { mode: "classFocus" as const, setAt: at("2026-11-09", 9), endsAt: endOf("2026-11-14") };
-
-  test("a row stored as openUntil is open-until, even when it starts on its last day", () => {
-    expect(isOpenUntil(sameDay, TZ)).toBe(false);
-    expect(isOpenUntil({ ...sameDay, openUntilKind: true }, TZ)).toBe(true);
-    expect(isOnOwnTime({ ...sameDay, openUntilKind: true }, TZ)).toBe(true);
-    expect(openUntilClosesAt({ ...sameDay, openUntilKind: true }, TZ)).toBe(sameDay.endsAt);
-  });
-
-  test("without the kind the date guess decides, as before", () => {
-    for (const kind of [undefined, null, false]) {
-      expect(isOpenUntil({ ...laterDay, openUntilKind: kind }, TZ)).toBe(true);
-      expect(isOpenUntil({ ...sameDay, openUntilKind: kind }, TZ)).toBe(false);
-    }
-  });
-
-  test("the kind never makes homework or an end-less focus open-until", () => {
-    expect(isOpenUntil({ mode: "homework", setAt: laterDay.setAt, endsAt: laterDay.endsAt, openUntilKind: true }, TZ)).toBe(false);
-    expect(isOpenUntil({ mode: "classFocus", setAt: laterDay.setAt, openUntilKind: true }, TZ)).toBe(false);
-  });
-
-  test("isOpenUntilByDate ignores the kind", () => {
-    expect(isOpenUntilByDate({ ...sameDay, openUntilKind: true } as typeof sameDay, TZ)).toBe(false);
-    expect(isOpenUntilByDate(laterDay, TZ)).toBe(true);
   });
 });

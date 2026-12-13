@@ -84,7 +84,6 @@ type DemoSessionEvidence = {
   mastery: {
     conceptLabel: string; domain: string; masteryLevel: number; observedAt: number;
     studentInitiated?: boolean; evidenceSummary?: string; evidenceType?: string;
-    pcmDimension?: "core" | "connections" | "practice" | "identity";
   }[];
   connections: { domains: string[]; description: string; studentInitiated: boolean }[];
   signals: { signalType: string; intensity: string; description: string; pcmDimension: "practice" | "identity" }[];
@@ -106,13 +105,13 @@ async function seedDemoSession(ctx: MutationCtx, e: DemoSessionEvidence): Promis
       evidenceSummary: o.evidenceSummary ?? "",
       evidenceType: o.evidenceType ?? "direct_demonstration",
       attemptContext: "conversation", studentInitiated: o.studentInitiated ?? false,
-      isSuperseded: false, pcmDimension: o.pcmDimension,
+      isSuperseded: false,
     });
   }
   for (const c of e.connections) {
     await ctx.db.insert("crossDomainConnections", {
       scholarId: e.scholarId, sessionId, domains: c.domains, conceptLabels: [],
-      description: c.description, studentInitiated: c.studentInitiated, pcmDimension: "connections",
+      description: c.description, studentInitiated: c.studentInitiated,
     });
   }
   for (const s of e.signals) {
@@ -190,10 +189,10 @@ export const seedAssessmentDemo = internalMutation({
       scholarId: kai._id, teacherId: teacher._id, unit, now, DAY,
       sessionTitle: "DEMO:: Aquaponics investigation",
       mastery: [
-        { conceptLabel: "Resilient systems thinking", domain: "Science", masteryLevel: 4, studentInitiated: true, observedAt: now - 40 * DAY, evidenceSummary: "Explained how a feedback loop keeps the tank stable when one variable spikes.", pcmDimension: "core" },
-        { conceptLabel: "Nitrogen cycle", domain: "Biology", masteryLevel: 3, observedAt: now - 25 * DAY, evidenceSummary: "Traced ammonia → nitrite → nitrate in her own words.", pcmDimension: "core" },
-        { conceptLabel: "Engineering trade-offs", domain: "Engineering", masteryLevel: 4, studentInitiated: true, observedAt: now - 10 * DAY, evidenceSummary: "Weighed flow-rate against filtration when redesigning the pump.", pcmDimension: "core" },
-        { conceptLabel: "Believes heavier objects always sink faster regardless of shape", domain: "Physics", masteryLevel: 1, observedAt: now - 30 * DAY, evidenceSummary: "Held that a heavier hull must sink faster — didn't yet account for displacement.", evidenceType: "misconception_signal", pcmDimension: "core" },
+        { conceptLabel: "Resilient systems thinking", domain: "Science", masteryLevel: 4, studentInitiated: true, observedAt: now - 40 * DAY, evidenceSummary: "Explained how a feedback loop keeps the tank stable when one variable spikes." },
+        { conceptLabel: "Nitrogen cycle", domain: "Biology", masteryLevel: 3, observedAt: now - 25 * DAY, evidenceSummary: "Traced ammonia → nitrite → nitrate in her own words." },
+        { conceptLabel: "Engineering trade-offs", domain: "Engineering", masteryLevel: 4, studentInitiated: true, observedAt: now - 10 * DAY, evidenceSummary: "Weighed flow-rate against filtration when redesigning the pump." },
+        { conceptLabel: "Believes heavier objects always sink faster regardless of shape", domain: "Physics", masteryLevel: 1, observedAt: now - 30 * DAY, evidenceSummary: "Held that a heavier hull must sink faster — didn't yet account for displacement.", evidenceType: "misconception_signal" },
       ],
       connections: [
         { domains: ["Biology", "History"], description: "Linked the nitrogen cycle to Hawaiian ahupuaʻa land divisions — 'it's the same loop, just with people in it.'", studentInitiated: true },
@@ -292,9 +291,9 @@ export const seedAssessmentDemo = internalMutation({
         scholarId: oliver._id, teacherId: teacher._id, unit, now, DAY,
         sessionTitle: "DEMO:: Solar oven build",
         mastery: [
-          { conceptLabel: "Heat transfer & insulation", domain: "Science", masteryLevel: 4, studentInitiated: true, observedAt: now - 35 * DAY, evidenceSummary: "Explained why a dark interior plus reflective flaps traps more heat.", pcmDimension: "core" },
-          { conceptLabel: "Angle of incidence & reflection", domain: "Physics", masteryLevel: 3, observedAt: now - 20 * DAY, evidenceSummary: "Tuned the reflector angle to aim more sunlight into the box.", pcmDimension: "core" },
-          { conceptLabel: "Iterative design", domain: "Engineering", masteryLevel: 5, studentInitiated: true, observedAt: now - 8 * DAY, evidenceSummary: "Rebuilt the seal after v1 leaked heat — v2 ran 30°C hotter.", pcmDimension: "practice" },
+          { conceptLabel: "Heat transfer & insulation", domain: "Science", masteryLevel: 4, studentInitiated: true, observedAt: now - 35 * DAY, evidenceSummary: "Explained why a dark interior plus reflective flaps traps more heat." },
+          { conceptLabel: "Angle of incidence & reflection", domain: "Physics", masteryLevel: 3, observedAt: now - 20 * DAY, evidenceSummary: "Tuned the reflector angle to aim more sunlight into the box." },
+          { conceptLabel: "Iterative design", domain: "Engineering", masteryLevel: 5, studentInitiated: true, observedAt: now - 8 * DAY, evidenceSummary: "Rebuilt the seal after v1 leaked heat — v2 ran 30°C hotter." },
         ],
         connections: [
           { domains: ["Physics", "Engineering"], description: "Tied the reflector geometry to how the oven actually heats — 'the math is the design.'", studentInitiated: true },

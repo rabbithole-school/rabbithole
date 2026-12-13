@@ -952,6 +952,18 @@ export async function fetchConversationShape(
   };
 }
 
+/** A channel's name as Slack has it now, without the `#`. Null when Slack
+ * won't say, which a caller that needs the name must treat as "can't tell". */
+export async function fetchChannelName(
+  token: string,
+  channel: string,
+): Promise<string | null> {
+  const res = await slackCallForm(token, "conversations.info", { channel });
+  if (!res.ok) return null;
+  const name = (res.channel as { name?: unknown } | undefined)?.name;
+  return typeof name === "string" && name.trim() ? name.trim() : null;
+}
+
 /** Archive URL for one message — the "Copy link" permalink, resolved by
  * Slack rather than hand-built from the workspace domain (which we don't
  * store). Read-shaped, so form-encoded like users.info. Null on any

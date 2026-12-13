@@ -21,27 +21,26 @@ import { normalizeReadingLevel } from "./readingLevels";
 
 /**
  * The fewest words the scholar must have said or typed in the window the
- * observer read before its talk judgment is stored. The same 100-word sample
- * the writing estimate uses (`MIN_TYPED_WORDS_FOR_ESTIMATE`, the classic
- * readability sample): below it one unusual word decides the grade. Unlike
- * the writing estimate, spoken turns count — this is how the child talks.
+ * observer read before its talk judgment is stored. 100 words is the classic
+ * readability sample: below it one unusual word decides the grade. Spoken
+ * turns count, because this is how the child talks.
  */
 export const MIN_SCHOLAR_WORDS_FOR_TALK_JUDGMENT = 100;
 
 /**
  * The observer's talk judgment as it may be stored: a canonical level drawn
  * from enough scholar words, or nothing. `analysisHelpers.saveAnalysis` is the
- * one writer and applies it, the way `scholars.recordWritingDerivedEstimate`
- * validates the writing estimate.
+ * one writer and applies it. The word count is computed in code
+ * (`scholarWordCount`), never taken from the model, and is not stored.
  */
 export function validTalkJudgment(
   raw: string | undefined,
   scholarWords: number | undefined,
-): { talkLevel: string; talkWords: number } | null {
+): { talkLevel: string } | null {
   if (!raw || scholarWords === undefined) return null;
   if (scholarWords < MIN_SCHOLAR_WORDS_FOR_TALK_JUDGMENT) return null;
   const level = normalizeReadingLevel(raw);
-  return level ? { talkLevel: level, talkWords: scholarWords } : null;
+  return level ? { talkLevel: level } : null;
 }
 
 /** Grade as a number for arithmetic: K = 0, college = 13, else the grade. */

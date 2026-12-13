@@ -15,19 +15,27 @@
  *
  * Apps scholars built sit in the same list (review/teacher-apps-scholar-rows-
  * options.html, Option 2): "All" means all, so they appear beside catalog apps
- * with a Scholar tag, and By scholars shows only them. Teachers see them;
- * operations staff hold no scholar records and don't. A teacher can publish
- * one to other scholars (convex/publishedApps.ts): Publish copies it into a
- * launcher tile and opens the Enable drawer on it; Publish latest refreshes
- * that copy after the builder changes the app.
+ * with a Scholar tag, and By scholars shows only them, as the same rows.
+ * Teachers see them; operations staff hold no scholar records and don't.
+ * Each shows its newest snapshot and a building / playing time bar, all bars
+ * on one scale (AppTimeBar.tsx), last 7 days or all time.
+ * By scholars can also rank them by time played in that window ("Most
+ * played"; useMostPlayedApps).
+ * Clicking one opens its details drawer (ScholarAppDrawer): its time, its
+ * learning contract, and a way to ask Rabbithole about it. A teacher can
+ * publish one to other scholars (convex/publishedApps.ts): Publish copies it
+ * into a launcher tile and opens the Enable drawer on it; Publish latest
+ * refreshes that copy after the builder changes the app.
+ *
+ * The kind tab lives in `?tab=` beside the scope's `?scope=` / `?scholar=`, so
+ * a reload, Back from an app, or a shared link lands on the same tab.
  *
  * The launcher union is resolved at read time (convex/scholarApps.ts), so a
  * grant here is followed as membership churns — never fanned out per scholar.
  */
 
 import { useState } from "react";
-import { useRouter, useSearchParams } from "next/navigation";
-import NextLink from "next/link";
+import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import {
   useAction,
   useMutation,
@@ -79,15 +87,18 @@ import {
   ArchivedCatalogRow,
   CatalogRow,
   ReachLine,
-  PublishButton,
   ScholarAppRow,
-  scholarAppHref,
   type PublishAction,
-  scholarAppSource,
   editedLabel,
   type AppRow,
 } from "@/components/teacherApps/AppListRows";
-import { Avatar } from "@/components/Avatar";
+import { ScholarAppDrawer } from "@/components/teacherApps/ScholarAppDrawer";
+import { useMostPlayedApps } from "@/components/teacherApps/useMostPlayedApps";
+import {
+  AppTimeBarsCaption,
+  AppTimeBarsProvider,
+} from "@/components/teacherApps/AppTimeBar";
+import type { AppTimeWindow } from "@/components/teacherApps/appTime";
 import {
   appListItems,
   sortCatalog,
@@ -125,6 +136,8 @@ const SORT_OPTIONS: { value: AppSort; label: string }[] = [
   { value: "newest", label: "Newest" },
   { value: "oldest", label: "Oldest" },
   { value: "edited", label: "Last edited" },
+  // By scholars only: catalog apps record no play time.
+  { value: "played", label: "Most played" },
 ];
 
 const CONTRACT_OPTIONS: { value: ContractFilter; label: string }[] = [
@@ -149,6 +162,7 @@ type ListItem = AppListItem<AppRow, ScholarBuiltApp>;
 
 export default function TeacherAppsPage() {
   const router = useRouter();
+  const pathname = usePathname();
   const searchParams = useSearchParams();
   const { user } = useCurrentUser();
   const isTeacher = isTeacherRole(user?.role);
@@ -157,6 +171,12 @@ export default function TeacherAppsPage() {
   // Minute-rounded clock for the timed-access windows (T11): the query re-runs
   // once a minute, and useSmoothedQuery keeps the list on screen meanwhile.
   const now = Math.floor(useNow(60_000) / 60_000) * 60_000;
+  // The same clock floored to the hour, for each scholar app's time: a row's
+  // read then re-runs once an hour, not once a minute.
+  const hourNow = Math.floor(now / 3_600_000) * 3_600_000;
+  const scopeKey = scope.isWholePool
+    ? "pool"
+    : [...scope.scholarIds].sort().join(",");
   const apps = useSmoothedQuery(
     api.appAudiences.listAppsWithAudiences,
     scope.isLoading
@@ -171,11 +191,7 @@ export default function TeacherAppsPage() {
     // The scope is the SUBJECT; `now` is only the clock. Switching between
     // already-loaded scopes must not leave the previous scope's apps, reach
     // and audience controls on screen under the new picker (TRA-424).
-    {
-      resetKey: scope.isWholePool
-        ? "pool"
-        : [...scope.scholarIds].sort().join(","),
-    },
+    { resetKey: scopeKey },
   ) as AppRow[] | undefined;
   const unassignAudience = useMutation(api.appAudiences.unassignAudience);
   const createCatalogApp = useMutation(api.externalApps.createCatalogApp);
@@ -201,20 +217,40 @@ export default function TeacherAppsPage() {
   const [composeLink, setComposeLink] = useState(false);
   const [newTile, setNewTile] = useState<AppTileDraft>({ emoji: "", color: "" });
   const [tileApp, setTileApp] = useState<AppRow | null>(null);
-  // Which apps to list. Local state, seeded from `?tab=` so the retired
-  // /teacher/apps/scholar-built route can land on By scholars.
-  const [chosenFilter, setKindFilter] = useState<KindFilter>(() => {
-    const tab = searchParams.get("tab");
-    return isKindFilter(tab) ? tab : "all";
-  });
+  // The scholar app whose details drawer is open (a snapshot; the drawer
+  // reads the live row below while it is still listed).
+  const [detailApp, setDetailApp] = useState<ScholarBuiltApp | null>(null);
+  // Which apps to list, kept in `?tab=` (absent for All). Replace, not push:
+  // flipping tabs is not a step Back should walk through.
+  const tabParam = searchParams.get("tab");
+  const chosenFilter: KindFilter = isKindFilter(tabParam) ? tabParam : "all";
+  const setKindFilter = (next: KindFilter) => {
+    const params = new URLSearchParams(searchParams.toString());
+    if (next === "all") params.delete("tab");
+    else params.set("tab", next);
+    const qs = params.toString();
+    router.replace(qs ? `${pathname}?${qs}` : pathname, { scroll: false });
+  };
   // Order and the learning-contract narrowing. Catalog rows come whole and are
   // sorted and filtered here; scholar rows are paged by the server, so both
   // travel as arguments and a page still fills with matching apps.
-  const [sort, setSort] = useState<AppSort>("name");
+  const [chosenSort, setSort] = useState<AppSort>("name");
   const [contractFilter, setContractFilter] = useState<ContractFilter>("all");
+  // Which window the scholar rows' time bars measure.
+  const [timeWindow, setTimeWindow] = useState<AppTimeWindow>("week");
   // By scholars is a teacher view: anyone else landing on ?tab=scholar sees All.
   const kindFilter: KindFilter =
     chosenFilter === "scholar" && !isTeacher ? "all" : chosenFilter;
+  // "Most played" ranks scholar-built apps only, so it is offered on By
+  // scholars alone; elsewhere the list falls back to Name, and returning to
+  // By scholars brings it back.
+  const sort: AppSort =
+    chosenSort === "played" && kindFilter !== "scholar" ? "name" : chosenSort;
+  const sortOptions =
+    kindFilter === "scholar"
+      ? SORT_OPTIONS
+      : SORT_OPTIONS.filter((o) => o.value !== "played");
+  const byPlay = sort === "played";
 
   const wantsScholarApps =
     isTeacher &&
@@ -235,12 +271,41 @@ export default function TeacherAppsPage() {
       : "skip",
     { initialNumItems: SCHOLAR_PAGE },
   );
-  const scholarLoaded = wantsScholarApps ? scholarApps.results : [];
+  const walked = wantsScholarApps ? scholarApps.results : [];
+  // Under "Most played" the rows are ranked and paged by useMostPlayedApps.
+  const mostPlayed = useMostPlayedApps({
+    enabled: byPlay && wantsScholarApps && !scope.isLoading,
+    scholarIds: scope.scholarIds as Id<"users">[],
+    scopeKey,
+    learningContract: contractFilter === "all" ? undefined : contractFilter,
+    timeWindow,
+    hourNow,
+    walk: scholarApps,
+    pageSize: SCHOLAR_PAGE,
+    keepId: detailApp?.sessionId ?? null,
+  });
+  const scholarLoaded = byPlay ? mostPlayed.rows : walked;
   const scholarPending =
-    wantsScholarApps && scholarApps.status === "LoadingFirstPage";
-  const scholarMore =
     wantsScholarApps &&
-    (scholarApps.status === "CanLoadMore" || scholarApps.status === "LoadingMore");
+    (scholarApps.status === "LoadingFirstPage" ||
+      (byPlay && mostPlayed.pending));
+  const scholarMore = byPlay
+    ? mostPlayed.more
+    : wantsScholarApps &&
+      (scholarApps.status === "CanLoadMore" ||
+        scholarApps.status === "LoadingMore");
+  // The drawer follows the listed row, so a publish shows its new state, and
+  // closes when the row leaves the list (archived from another tab), rather
+  // than offering Publish and Archive on an app that is gone.
+  // Under "Most played" the app can move below the rows shown as times
+  // change; the hook keeps its card while it is anywhere in the list.
+  const liveDetailApp = !detailApp
+    ? null
+    : byPlay
+      ? mostPlayed.kept === undefined
+        ? detailApp
+        : mostPlayed.kept
+      : (walked.find((a) => a.sessionId === detailApp.sessionId) ?? null);
 
   const guarded = async (fn: () => Promise<unknown>) => {
     setBusy(true);
@@ -393,7 +458,8 @@ export default function TeacherAppsPage() {
           key={app.sessionId}
           app={app}
           busy={busy}
-          onNavigate={(href) => router.push(href)}
+          hourNow={hourNow}
+          onOpen={() => setDetailApp(app)}
           onArchive={() => archiveScholarApp.open(app.title, app.sessionId)}
           onRestore={() => void handleRestoreScholarApp(app)}
           onPublish={(action) => void handlePublish(app, action)}
@@ -430,8 +496,12 @@ export default function TeacherAppsPage() {
         variant="outline"
         colorPalette="violet"
         fontFamily="heading"
-        loading={scholarApps.status === "LoadingMore"}
-        onClick={() => scholarApps.loadMore(SCHOLAR_PAGE)}
+        loading={
+          byPlay ? mostPlayed.loadingMore : scholarApps.status === "LoadingMore"
+        }
+        onClick={() =>
+          byPlay ? mostPlayed.showMore() : scholarApps.loadMore(SCHOLAR_PAGE)
+        }
       >
         Show more scholar apps
       </Button>
@@ -530,96 +600,55 @@ export default function TeacherAppsPage() {
         </SimpleGrid>
       );
     }
-    if (kindFilter === "scholar") {
-      if (scholarLoaded.length === 0 && !scholarMore) {
-        return (
-          <Surface p={8}>
-            <EmptyState
-              title={emptyLine}
-              hint="Apps scholars build in Quests, app activities and free builds show up here."
-            />
-          </Surface>
-        );
-      }
-      return (
-        <>
-          <SimpleGrid templateColumns="repeat(auto-fill, minmax(220px, 1fr))" gap={3.5}>
-            {scholarLoaded.map((app) => (
-              <AppGalleryCard
-                key={app.sessionId}
-                name={app.title}
-                actions={
-                  <>
-                    <Button asChild size="xs" colorPalette="violet" fontFamily="heading">
-                      <NextLink href={scholarAppHref(app)}>Open</NextLink>
-                    </Button>
-                    <PublishButton
-                      app={app}
-                      busy={busy}
-                      onPublish={(action) => void handlePublish(app, action)}
-                    />
-                    <Button
-                      size="xs"
-                      variant="outline"
-                      colorPalette="gray"
-                      fontFamily="heading"
-                      onClick={() => archiveScholarApp.open(app.title, app.sessionId)}
-                    >
-                      {TEACHER_ARCHIVE_COPY.archiveAction}
-                    </Button>
-                  </>
-                }
-              >
-                {!scope.focusScholar && (
-                  <HStack gap={1.5}>
-                    <Avatar
-                      name={app.builder.name}
-                      src={app.builder.image ?? undefined}
-                      size="2xs"
-                    />
-                    <Text fontSize="xs" color="charcoal.500" fontFamily="heading" fontWeight="600">
-                      {app.builder.name}
-                    </Text>
-                  </HStack>
-                )}
-                <Text fontSize="xs" color="charcoal.400" fontFamily="body" lineClamp={2}>
-                  {scholarAppSource(app)}
-                </Text>
-                <GalleryFacts
-                  edited={editedLabel(app.lastEditedAt)}
-                  learningContract={app.hasLearningContract}
-                />
-              </AppGalleryCard>
-            ))}
-          </SimpleGrid>
-          {showMore}
-        </>
-      );
-    }
-    const catalog = apps.filter(
-      (row) =>
-        (kindFilter === "archived"
-          ? row.archived
-          : !row.archived && (kindFilter === "all" || row.appKind === kindFilter)) &&
-        matchesContract(row.hasLearningContract, contractFilter),
-    );
+    // By scholars lists the same scholar rows All does, with no catalog.
+    const catalog =
+      kindFilter === "scholar"
+        ? []
+        : apps.filter(
+            (row) =>
+              (kindFilter === "archived"
+                ? row.archived
+                : !row.archived &&
+                  (kindFilter === "all" || row.appKind === kindFilter)) &&
+              matchesContract(row.hasLearningContract, contractFilter),
+          );
     // Catalog in the chosen sort, then scholar-built apps in server order
-    // (appListOrder.ts), so "Show more" only appends at the bottom.
+    // (appListOrder.ts), so "Show more" only appends at the bottom. Under
+    // "Most played" (By scholars, no catalog) they come ranked instead.
     const items: ListItem[] = appListItems(
       catalog,
-      kindFilter === "all" || kindFilter === "archived" ? scholarLoaded : [],
+      kindFilter === "all" || kindFilter === "archived" || kindFilter === "scholar"
+        ? scholarLoaded
+        : [],
       sort,
     );
     if (items.length === 0 && !scholarMore && !scholarPending) {
       return (
         <Surface p={8}>
-          <EmptyState title={emptyLine} />
+          <EmptyState
+            title={emptyLine}
+            hint={
+              kindFilter === "scholar" && contractFilter === "all"
+                ? "Apps scholars build in Quests, app activities and free builds show up here."
+                : undefined
+            }
+          />
         </Surface>
       );
     }
+    // The bars' caption, only above a list that has a bar in it.
+    const hasTimeBars = items.some(
+      (item) => item.kind === "scholar" && item.app.archivedAt === null,
+    );
     return (
       <>
         <Surface p={0} overflow="hidden">
+          {hasTimeBars && (
+            <AppTimeBarsCaption
+              timeWindow={timeWindow}
+              onWindowChange={setTimeWindow}
+            />
+          )}
           <VStack gap={0} align="stretch">
             {items.map(renderRow)}
             {scholarPending && (
@@ -646,7 +675,9 @@ export default function TeacherAppsPage() {
 
   return (
     <Box flex={1} h="full" overflowY="auto" bg="gray.50">
-      <Box maxW="4xl" mx="auto" px={{ base: 4, md: 8 }} py={8}>
+      {/* Wide enough for a row's name, builder, time bar and actions side by
+          side without the time squeezing the names. */}
+      <Box maxW="6xl" mx="auto" px={{ base: 4, md: 8 }} py={8}>
         <Flex justify="space-between" align="flex-start" mb={6} gap={4} wrap="wrap">
           <Stack gap={1}>
             <HStack gap={2}>
@@ -809,7 +840,7 @@ export default function TeacherAppsPage() {
               w="auto"
               fieldProps={{ "aria-label": "Sort", fontSize: "sm" }}
             >
-              {SORT_OPTIONS.map((o) => (
+              {sortOptions.map((o) => (
                 <option key={o.value} value={o.value}>
                   {o.label}
                 </option>
@@ -818,7 +849,7 @@ export default function TeacherAppsPage() {
           </HStack>
         </Flex>
 
-        {body}
+        <AppTimeBarsProvider timeWindow={timeWindow}>{body}</AppTimeBarsProvider>
       </Box>
 
       <AppAccessDrawer
@@ -844,6 +875,14 @@ export default function TeacherAppsPage() {
         targetTitle={focusApp?.name ?? ""}
       />
 
+      <ScholarAppDrawer
+        app={liveDetailApp}
+        hourNow={hourNow}
+        busy={busy}
+        onClose={() => setDetailApp(null)}
+        onPublish={(app, action) => void handlePublish(app, action)}
+        onArchive={(app) => archiveScholarApp.open(app.title, app.sessionId)}
+      />
       <AppTileEditorDialog app={tileApp} onClose={() => setTileApp(null)} />
       {archiveScholarApp.dialog}
     </Box>

@@ -72,9 +72,12 @@ function canManageSchoolSettings(role: Role | string | undefined): boolean {
 }
 
 
-const SERVICE_KIND_LABEL: Record<"teacher" | "staff", string> = {
+type ServiceKind = "teacher" | "staff" | "finance";
+
+const SERVICE_KIND_LABEL: Record<ServiceKind, string> = {
   teacher: "Teacher service account",
   staff: "Staff service account",
+  finance: "Finance service account",
 };
 
 /**
@@ -90,17 +93,18 @@ function ClaudeAndMcpSection({ scope }: { scope: string | undefined }) {
   const issueToken = useMutation(api.mcpServiceAccounts.issueToken);
   const revokeToken = useMutation(api.mcpServiceAccounts.revokeToken);
 
-  const [issuing, setIssuing] = useState<"teacher" | "staff" | null>(null);
+  const [issuing, setIssuing] = useState<ServiceKind | null>(null);
   const [issued, setIssued] = useState<{
     token: string;
-    kind: "teacher" | "staff";
+    kind: ServiceKind;
     readOnly: boolean;
   } | null>(null);
   // New tokens are read-only unless the admin unticks it (the server default
   // matches): a shared channel is a read surface.
+  // A finance token is always read-only, so it has no box to untick.
   const [issueReadOnly, setIssueReadOnly] = useState<
-    Record<"teacher" | "staff", boolean>
-  >({ teacher: true, staff: true });
+    Record<ServiceKind, boolean>
+  >({ teacher: true, staff: true, finance: true });
   const [tokenCopied, setTokenCopied] = useState(false);
   const [revokeTarget, setRevokeTarget] = useState<{
     id: Id<"mcpServiceTokens">;
@@ -108,7 +112,7 @@ function ClaudeAndMcpSection({ scope }: { scope: string | undefined }) {
   } | null>(null);
   const [revoking, setRevoking] = useState(false);
 
-  const handleIssue = async (kind: "teacher" | "staff") => {
+  const handleIssue = async (kind: ServiceKind) => {
     setIssuing(kind);
     try {
       const result = await issueToken({
@@ -243,24 +247,26 @@ function ClaudeAndMcpSection({ scope }: { scope: string | undefined }) {
                     ))
                   )}
                   <HStack gap={4} wrap="wrap">
-                    <Checkbox.Root
-                      checked={issueReadOnly[row.kind]}
-                      onCheckedChange={(details) =>
-                        setIssueReadOnly((prev) => ({
-                          ...prev,
-                          [row.kind]: details.checked === true,
-                        }))
-                      }
-                      disabled={issuing === row.kind}
-                      colorPalette="violet"
-                      size="sm"
-                    >
-                      <Checkbox.HiddenInput />
-                      <Checkbox.Control />
-                      <Checkbox.Label fontFamily="heading" fontSize="sm">
-                        Read-only
-                      </Checkbox.Label>
-                    </Checkbox.Root>
+                    {row.kind !== "finance" && (
+                      <Checkbox.Root
+                        checked={issueReadOnly[row.kind]}
+                        onCheckedChange={(details) =>
+                          setIssueReadOnly((prev) => ({
+                            ...prev,
+                            [row.kind]: details.checked === true,
+                          }))
+                        }
+                        disabled={issuing === row.kind}
+                        colorPalette="violet"
+                        size="sm"
+                      >
+                        <Checkbox.HiddenInput />
+                        <Checkbox.Control />
+                        <Checkbox.Label fontFamily="heading" fontSize="sm">
+                          Read-only
+                        </Checkbox.Label>
+                      </Checkbox.Root>
+                    )}
                     <Button
                       type="button"
                       size="sm"
@@ -281,6 +287,16 @@ function ClaudeAndMcpSection({ scope }: { scope: string | undefined }) {
               The staff service account holds school operations access: scholar
               accounts, devices and scanner filing, no learning records.
             </Text>
+            {rows.some((row) => row.kind === "finance") && (
+              <Text fontFamily="body" fontSize="xs" color="charcoal.400">
+                The finance service account reads the school&apos;s books, and
+                nothing else in Rabbithole: totals by account, and single
+                entries with their customer and vendor names. Payroll shows
+                only as totals. Everyone in a channel that has its token can
+                see what it reads, bank balances included, so install it only
+                where that is fine.
+              </Text>
+            )}
             <Text fontFamily="body" fontSize="xs" color="charcoal.400">
               A read-only token can look things up but can never change
               anything, whichever connector URL it is used with. Untick

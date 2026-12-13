@@ -59,6 +59,7 @@ import {
   useState,
 } from "react";
 import { Alert, AppState, Linking, type AppStateStatus } from "react-native";
+import { currentAppState } from "@/lib/appState";
 import { useConvex } from "convex/react";
 
 import {
@@ -271,7 +272,7 @@ export function NativeAppLaunchProvider({
     mode: "idle",
     sawBackground: false,
   });
-  const appStateRef = useRef<AppStateStatus>(AppState.currentState);
+  const appStateRef = useRef<AppStateStatus>(currentAppState());
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   // Bumped every launch; a captured `gen` that no longer matches means a newer
   // launch superseded this one, so its post-await continuations bail.
@@ -639,7 +640,7 @@ export function NativeAppLaunchProvider({
       // foreground case, where it is "active".
       const startedInBackground = AppState.currentState === "background";
       stateRef.current = { mode: "watching", sawBackground: startedInBackground };
-      appStateRef.current = AppState.currentState;
+      appStateRef.current = currentAppState();
       releaseForSystemUI();
 
       // releaseForSystemUI() fires the Single App Mode exit WITHOUT awaiting it

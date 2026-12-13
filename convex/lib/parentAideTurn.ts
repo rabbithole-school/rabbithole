@@ -178,8 +178,9 @@ export async function prepareParentAideTurn(
   // were about how the engine works, and all three were refused). The
   // explorer carries no scholar data, so it needs no guardianship scoping.
   // `guardianScopedParentAide`: this is the one caller that may receive the
-  // Math Skills tile's skill list (TRA-322), because the audience is forced to
-  // parent and the scope is this parent's guardianships.
+  // Math Skills tile's skill list (TRA-322), the Math page's levels and
+  // Common Core standards, and the school-day read, because the audience is
+  // forced to parent and the scope is this parent's guardianships.
   const scholarReadTools = await makeScholarReadTools(
     ctx,
     emit,
@@ -543,7 +544,7 @@ export async function makeParentFreezeTools(
   const setTool = betaTool({
     name: "set_bunnypad_freeze",
     description:
-      "Freeze or unfreeze one child's BunnyPad (every BunnyPad paired to that child). A frozen BunnyPad stays in Rabbithole behind a screen saying it is frozen until the stated time, then thaws on its own. A freeze or unfreeze takes effect once the BunnyPad is connected. Call it as soon as the parent asks; no confirmation is needed unless their intent is unclear. Give its length as minutes, or its end as untilTime (\"until 5:33pm\" is untilTime \"17:33\"), never both. A family freeze lasts at least 5 minutes and must end before the next school day starts (up to 8 hours is always allowed); a refusal names the latest end time. For a freeze that starts later or repeats, use schedule_bunnypad_freeze instead. You cannot change a freeze the school set; the result says so when that happens. Report the result's message to the parent as it is.",
+      "Freeze or unfreeze one child's BunnyPad (every BunnyPad paired to that child). A frozen BunnyPad stays in Rabbithole behind a screen saying it is frozen until the stated time, then thaws on its own. A freeze or unfreeze takes effect once the BunnyPad is connected. Call it as soon as the parent asks; no confirmation is needed unless their intent is unclear. Give its length as minutes, or its end as untilTime (\"until 5:33pm\" is untilTime \"17:33\"), never both. A family freeze never runs during school hours: during the school day it is refused, and the refusal says when school ends. Outside school it lasts at least 5 minutes and ends by the time the next school day starts; a refusal names the latest end time. For a freeze that starts later or repeats, use schedule_bunnypad_freeze instead. You cannot change a freeze the school set; the result says so when that happens. Report the result's message to the parent as it is.",
     inputSchema: {
       type: "object" as const,
       properties: {

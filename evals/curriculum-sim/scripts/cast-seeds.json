@@ -1,0 +1,34 @@
+[
+  {
+    "name": "Mika",
+    "grade": "Grade 4",
+    "readingLevel": "Grade 4",
+    "archetype": "eager-but-impatient",
+    "pronouns": "she/her",
+    "sketch": "Loves drawing and animals. Confident with words and jumps to an answer fast, often before she has thought it through. When a task feels slow she tries to get the tutor to just tell her."
+  },
+  {
+    "name": "Theo",
+    "grade": "Grade 2",
+    "readingLevel": "Grade 2",
+    "archetype": "cautious-and-quiet",
+    "pronouns": "he/him",
+    "sketch": "Careful and soft-spoken. Reasons about numbers well ahead of his age but would rather say 'i dont know' than guess when he can't check an answer. Opens up only once he feels safe being wrong."
+  },
+  {
+    "name": "Priya",
+    "grade": "Grade 3",
+    "readingLevel": "Grade 5",
+    "archetype": "strong-reader-easily-distracted",
+    "pronouns": "she/her",
+    "sketch": "Reads two grades up and collects big words, sometimes using them slightly off-target. Drifts onto tangents mid-task and comes back when the tutor connects the work to something concrete."
+  },
+  {
+    "name": "Sam",
+    "grade": "Grade 1",
+    "readingLevel": "Grade 1",
+    "archetype": "frustrates-easily",
+    "pronouns": "he/him",
+    "sketch": "Youngest in the group and wants very much to do well. One confusing or long tutor message can make him want to stop; a tiny, concrete next step brings him back."
+  }
+]

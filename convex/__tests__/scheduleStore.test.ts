@@ -172,7 +172,7 @@ describe("the schedule store (pushes only)", () => {
     const c = await seedClassroom(t);
     const now = Date.now();
     await t.run((ctx) => writeSchedule(ctx, c.assignmentId, [
-      { activityId: c.activityId, mode: "classFocus", setAt: now, endsAt: now + HOUR },
+      { activityId: c.activityId, mode: "classFocus", setAt: now, endsAt: now + HOUR, openUntilKind: false },
       { activityId: c.activityId, mode: "homework", setAt: now, dueAt: now + 24 * HOUR },
     ]));
     let rows = await scheduleRows(t, c.assignmentId);
@@ -206,7 +206,7 @@ describe("the schedule store (pushes only)", () => {
 
     // And back to a timed focus at a new end.
     await t.run((ctx) => writeSchedule(ctx, c.assignmentId, [
-      { activityId: c.activityId, mode: "classFocus", setAt: now, endsAt: now + 2 * HOUR },
+      { activityId: c.activityId, mode: "classFocus", setAt: now, endsAt: now + 2 * HOUR, openUntilKind: false },
     ]));
     rows = await scheduleRows(t, c.assignmentId);
     expect(rows.find((r) => r._id === focusId)).toMatchObject({
@@ -226,6 +226,7 @@ describe("the schedule store (pushes only)", () => {
       mode: "classFocus",
       startsAt,
       endsAt: startsAt + HOUR,
+      openUntilKind: false,
     });
 
     const [entry] = await scheduleOf(t, c.assignmentId);
@@ -298,6 +299,7 @@ describe("the schedule store (pushes only)", () => {
       mode: "classFocus",
       startsAt,
       endsAt: startsAt + HOUR,
+      openUntilKind: false,
     });
 
     vi.advanceTimersByTime(HOUR + 1000);
@@ -328,6 +330,7 @@ describe("the schedule store (pushes only)", () => {
       activityId: c.activityId,
       mode: "classFocus",
       endsAt: Date.now() + HOUR,
+      openUntilKind: false,
       scholarIds: [c.scholarIds[0]],
     });
     await asTeacher.mutation(api.assignments.pushActivity, {
@@ -381,6 +384,7 @@ describe("the schedule store (pushes only)", () => {
       activityId: c.activityId,
       mode: "classFocus",
       endsAt: Date.now() + HOUR,
+      openUntilKind: false,
     });
     const [row] = await scheduleRows(t, c.assignmentId);
     const res = await t.mutation(internal.pushes.clearFocusFromAide, {
@@ -407,6 +411,7 @@ describe("the schedule store (pushes only)", () => {
       activityId: c.activityId,
       mode: "classFocus",
       endsAt: Date.now() + HOUR,
+      openUntilKind: false,
     });
     const [pushed] = await scheduleOf(t, c.assignmentId);
     expect(pushed.scheduledFnId).toBeDefined();
@@ -422,6 +427,7 @@ describe("the schedule store (pushes only)", () => {
       activityId: c.activityId,
       mode: "classFocus",
       endsAt: Date.now() + HOUR,
+      openUntilKind: false,
     });
     const [again] = await scheduleOf(t, c.assignmentId);
     await t.run(async (ctx) => {
@@ -431,6 +437,7 @@ describe("the schedule store (pushes only)", () => {
         mode: "classFocus",
         startsAt: again.startsAt!,
         endsAt: again.endsAt,
+        openUntilKind: false,
       });
     });
     const [same] = await scheduleOf(t, c.assignmentId);
@@ -443,6 +450,7 @@ describe("the schedule store (pushes only)", () => {
         mode: "classFocus",
         startsAt: again.startsAt!,
         endsAt: again.endsAt! + HOUR,
+        openUntilKind: false,
       });
     });
     const [moved] = await scheduleOf(t, c.assignmentId);
@@ -565,7 +573,7 @@ describe("the schedule store (pushes only)", () => {
     const dueAt = now + 48 * HOUR;
     await t.run(async (ctx) => {
       await writeSchedule(ctx, c.assignmentId, [
-        { activityId: c.activityId, mode: "classFocus", setAt: now - 2 * HOUR, endsAt: now + HOUR },
+        { activityId: c.activityId, mode: "classFocus", setAt: now - 2 * HOUR, endsAt: now + HOUR, openUntilKind: false },
         { activityId: c.activityId, mode: "homework", setAt: now - HOUR, dueAt },
       ]);
     });
@@ -624,7 +632,7 @@ describe("an auto-clear acts only on the live occurrence it was armed for", () =
     const now = Date.now();
     return t.run(async (ctx) => {
       await writeSchedule(ctx, c.assignmentId, [
-        { activityId: c.activityId, mode: "classFocus", setAt: now, startsAt: now, endsAt },
+        { activityId: c.activityId, mode: "classFocus", setAt: now, startsAt: now, endsAt, openUntilKind: false },
       ]);
       return ctx.scheduler.runAt(endsAt, internal.assignments.autoClearActivity, {
         assignmentId: c.assignmentId,
@@ -663,6 +671,7 @@ describe("an auto-clear acts only on the live occurrence it was armed for", () =
       mode: "classFocus",
       startsAt: start + 3 * HOUR,
       endsAt: start + 4 * HOUR,
+      openUntilKind: false,
     });
     const [planned] = await scheduleOf(t, c.assignmentId);
     const activation = planned.scheduledFnId!;
@@ -709,6 +718,7 @@ describe("an auto-clear acts only on the live occurrence it was armed for", () =
         mode: "classFocus",
         startsAt: live.startsAt!,
         endsAt: start + 2 * HOUR,
+        openUntilKind: false,
       });
     });
     const [retimed] = await scheduleOf(t, c.assignmentId);
@@ -745,6 +755,7 @@ describe("an auto-clear acts only on the live occurrence it was armed for", () =
       activityId: c.activityId,
       mode: "classFocus",
       endsAt: start + HOUR,
+      openUntilKind: false,
     });
     const [first] = await scheduleOf(t, c.assignmentId);
     // A clear armed for the first occurrence that somehow survived.
@@ -762,6 +773,7 @@ describe("an auto-clear acts only on the live occurrence it was armed for", () =
       activityId: c.activityId,
       mode: "classFocus",
       endsAt: start + 3 * HOUR,
+      openUntilKind: false,
     });
     const [second] = await scheduleOf(t, c.assignmentId);
     expect(second.setAt).not.toBe(first.setAt);

@@ -1,13 +1,18 @@
 import { convexTest } from "convex-test";
 import type { TestConvex } from "convex-test";
-import { describe, expect, test } from "vitest";
+import { describe, expect, test, vi } from "vitest";
 import { getFunctionName, type FunctionReference } from "convex/server";
 import schema from "../schema";
 import { internal } from "../_generated/api";
 import type { ActionCtx } from "../_generated/server";
 import type { Id } from "../_generated/dataModel";
 import { gatherMathPortrait } from "../mathPortrait";
-import { makeScholarReadTools, staffMathLevel } from "../lib/scholarReadTools";
+import {
+  makeScholarReadTools,
+  PARENT_THIN_AREA_LABEL,
+  parentNoMathPractice,
+  staffMathLevel,
+} from "../lib/scholarReadTools";
 import { gradeRelativeBand, levelDelta, schoolYearTenths } from "../../shared/gradeEquivalent";
 import { assembleUnitDesignerTools } from "../lib/unitDesignerTools";
 import { redactScholarPractice } from "../lib/scholarReads";
@@ -38,7 +43,10 @@ const FRAC = "fraction-arithmetic";
 const DAY = 86_400_000;
 const SCHOLAR_NAME = "Kai Test";
 
-async function seedWorld(t: TC) {
+// `solid` lists the areas lifted to the parent page's thin-data cut-off (8
+// credited skills) with filler skills, so their level is printed. By default
+// both areas are thin, as the teacher-side tests expect.
+async function seedWorld(t: TC, { solid = [] }: { solid?: string[] } = {}) {
   const now = Date.now();
   // Enrolled well before any term a test opens.
   const scholarId = await atClock(now - 365 * DAY, async () =>
@@ -78,6 +86,30 @@ async function seedWorld(t: TC) {
         becameFluentAt,
         frontierAdvancedAt: becameFluentAt,
       });
+    }
+  });
+  const fillers: [string, number][] = [
+    [WNA, solid.includes(WNA) ? 6 : 0],
+    [FRAC, solid.includes(FRAC) ? 7 : 0],
+  ];
+  await t.run(async (ctx) => {
+    for (const [domain, count] of fillers) {
+      for (let i = 0; i < count; i++) {
+        const skillKey = `${domain}-filler-${i}`;
+        await ctx.db.insert("knowledgeNodes", { nodeKey: skillKey, label: skillKey, domain, grade: "1" });
+        await ctx.db.insert("practiceMastery", {
+          scholarId,
+          skillKey,
+          domain,
+          repetition: FLUENT_REPS,
+          halfLifeDays: 30,
+          frontier: false,
+          source: "practice",
+          updatedAt: now,
+          becameFluentAt: now - 300 * DAY,
+          frontierAdvancedAt: now - 300 * DAY,
+        });
+      }
     }
   });
   return scholarId;
@@ -128,7 +160,7 @@ async function practiceFor(t: TC, scholarId: Id<"users">) {
 describe("get_scholar_practice — the parent's Math Skills portrait", () => {
   test("a parent's result leads with the portal's portrait, then the existing fields", async () => {
     const t = convexTest(schema, modules);
-    const scholarId = await seedWorld(t);
+    const scholarId = await seedWorld(t, { solid: [WNA, FRAC] });
 
     const { raw } = await runPracticeTool(t, "parent", scholarId, true);
     const parsed = JSON.parse(raw) as Record<string, unknown>;
@@ -142,11 +174,13 @@ describe("get_scholar_practice — the parent's Math Skills portrait", () => {
 
     // TRA-322: each domain carries the tile's count and the skills it counts.
     const wna = portrait.domains.find((d) => d.domain === WNA)!;
-    expect(wna.fluentSkills).toBe(2);
-    expect([...(wna.fluentSkillLabels ?? [])].sort()).toEqual(["add", "longdiv"]);
+    expect(wna.fluentSkills).toBe(8);
+    expect([...(wna.fluentSkillLabels ?? [])]).toEqual(expect.arrayContaining(["add", "longdiv"]));
 
     expect(Object.keys(parsed)[0]).toBe("mathPortrait");
-    expect(parsed.mathPortrait).toEqual({
+    // The Math page's overall level and Common Core standards ride along
+    // (parentFamilyFeatures.test.ts covers them); the per-area rows are these.
+    expect(parsed.mathPortrait).toMatchObject({
       domains: portrait.domains.map((d) => ({
         domain: d.domain,
         label: d.label,
@@ -173,6 +207,37 @@ describe("get_scholar_practice — the parent's Math Skills portrait", () => {
       }),
     );
     expect(rest).toEqual(expectedRest);
+  });
+
+  test("a thin area prints no level, highest grade or growth; a solid one keeps its label", async () => {
+    const t = convexTest(schema, modules);
+    const scholarId = await seedWorld(t, { solid: [WNA] });
+
+    const { raw } = await runPracticeTool(t, "parent", scholarId, true);
+    const parsed = JSON.parse(raw) as {
+      mathPortrait: { domains: Record<string, unknown>[] };
+    };
+    const portrait = await t.run((ctx) =>
+      gatherMathPortrait(ctx.db, scholarId, { withFluentSkillLabels: true }),
+    );
+    const real = (domain: string) => portrait.domains.find((d) => d.domain === domain)!;
+    const shown = (domain: string) => parsed.mathPortrait.domains.find((d) => d.domain === domain)!;
+
+    // Fractions rests on one skill: thin.
+    expect(shown(FRAC)).toMatchObject({
+      gradeLabel: PARENT_THIN_AREA_LABEL,
+      highestGradeLabel: null,
+      growth: null,
+      skillsFromDailyWork: real(FRAC).fluentSkills,
+    });
+    // Whole numbers rests on eight: the real label, highest grade and growth stay.
+    expect(real(WNA).growth).not.toBeNull();
+    expect(shown(WNA)).toMatchObject({
+      gradeLabel: real(WNA).gradeLabel,
+      highestGradeLabel: real(WNA).highestGradeLabel,
+      growth: { fromLabel: real(WNA).growth!.fromLabel, toLabel: real(WNA).growth!.toLabel },
+    });
+    expect(shown(WNA).gradeLabel).not.toBe(PARENT_THIN_AREA_LABEL);
   });
 
   test.each(["scholar"] as const)(
@@ -268,6 +333,7 @@ describe("get_scholar_practice — the staff mathLevel", () => {
         startsAt: now - 60 * DAY,
         endsAt: now + 60 * DAY,
         status: "open",
+        institutionId: (await ctx.db.get(scholarId))!.institutionId,
       });
       // longdiv was missed before it turned fluent (learned); equiv was not
       // (already known).
@@ -282,6 +348,17 @@ describe("get_scholar_practice — the staff mathLevel", () => {
   }
 
   test("a teacher's result carries mathLevel after the unchanged practice fields", async () => {
+    // School months count the weekdays since the term began, so the pace
+    // below holds only on some days of the week: pin the day.
+    vi.useFakeTimers({ now: Date.parse("2026-12-10T22:00:00Z"), toFake: ["Date"] });
+    try {
+      await teacherMathLevel();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  async function teacherMathLevel() {
     const t = convexTest(schema, modules);
     const scholarId = await seedWorld(t);
     const { termStartsAt } = await seedPaceTerm(t, scholarId);
@@ -336,7 +413,7 @@ describe("get_scholar_practice — the staff mathLevel", () => {
         }),
       ),
     );
-  });
+  }
 
   test("a teacher's result omits mathLevel when nothing is credited yet", async () => {
     const t = convexTest(schema, modules);
@@ -464,5 +541,70 @@ describe("staffMathLevel", () => {
       solidThroughGrade: null,
       paceThisTerm: null,
     });
+  });
+});
+
+// With no math practice recorded, a parent's result says what that does and
+// doesn't mean, and carries the child's homeroom class (the primary group, not
+// a subject cohort), so the aide can tell the youngest class apart.
+describe("get_scholar_practice — no math practice recorded", () => {
+  async function seedUnpracticed(t: TC) {
+    const institutionId = await seedTestInstitution(t);
+    const scholarId = await seedScholarInInstitution(t, {
+      institutionId,
+      name: SCHOLAR_NAME,
+      username: "kai_test",
+    });
+    const teacherId = await seedStaffWithMembership(t, { institutionId });
+    await t.run(async (ctx) => {
+      await ctx.db.insert("scholarGroups", {
+        teacherId,
+        institutionId,
+        name: "Math club",
+        type: "math",
+        scholarIds: [scholarId],
+      });
+      await ctx.db.insert("scholarGroups", {
+        teacherId,
+        institutionId,
+        name: "Minnows",
+        scholarIds: [scholarId],
+      });
+    });
+    return scholarId;
+  }
+
+  test("a parent gets noMathPractice with the homeroom class", async () => {
+    const t = convexTest(schema, modules);
+    const scholarId = await seedUnpracticed(t);
+    const { raw } = await runPracticeTool(t, "parent", scholarId, true);
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    expect(parsed.noMathPractice).toEqual(parentNoMathPractice("Minnows"));
+  });
+
+  test("a child with no homeroom group gets a null class", async () => {
+    const t = convexTest(schema, modules);
+    const institutionId = await seedTestInstitution(t);
+    const scholarId = await seedScholarInInstitution(t, {
+      institutionId,
+      name: SCHOLAR_NAME,
+      username: "kai_test",
+    });
+    const { raw } = await runPracticeTool(t, "parent", scholarId, true);
+    expect((JSON.parse(raw) as Record<string, unknown>).noMathPractice).toEqual(
+      parentNoMathPractice(null),
+    );
+  });
+
+  test("a child with practice, and every other role, gets none", async () => {
+    const t = convexTest(schema, modules);
+    const practiced = await seedWorld(t);
+    const { raw } = await runPracticeTool(t, "parent", practiced, true);
+    expect(JSON.parse(raw)).not.toHaveProperty("noMathPractice");
+
+    const t2 = convexTest(schema, modules);
+    const unpracticed = await seedUnpracticed(t2);
+    const asScholar = await runPracticeTool(t2, "scholar", unpracticed);
+    expect(JSON.parse(asScholar.raw)).not.toHaveProperty("noMathPractice");
   });
 });

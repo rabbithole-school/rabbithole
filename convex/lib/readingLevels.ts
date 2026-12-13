@@ -15,26 +15,21 @@
 //     into the tutor's TALK LEVEL prompt section (`buildLevelsSection`). It is
 //     the TALK level (see "Talk, read, write" below). A teacher owns it.
 //
-//   • The COMPUTED estimate (`users.readingLevelSuggestion`) is current
-//     evidence, not a setting, and it never becomes one: nothing promotes it
-//     into the talk level (TRA-513 removed "Set as talk level"); it is shown
-//     info-only under the Write row. It is WRITING-DERIVED: every input to
-//     `readingLevelAnalysis` is the child's own PRODUCTION — typed tutor-chat
-//     messages only (spoken turns and handwriting are not read). There is no
-//     reception evidence anywhere in it; nothing measures what the child can
-//     READ. Describe it to humans as an estimate from the scholar's own
-//     writing, never as a reading measurement.
+//   • The observer's TALK JUDGMENT (`analyses.talkLevel`) is evidence, not a
+//     setting: the grade of the language a scholar used in one session. It
+//     never sets the talk level. (A writing-derived estimate,
+//     `users.readingLevelSuggestion`, used to sit here too; nothing read it, so
+//     it stopped being written in Dec 2026.)
 //
-// The estimate is NOT a Lexile measure, NOT a normed assessment, and NOT a
-// screener result. It is one model's judgement over a sample of a child's
-// composed work. The stored FIELD names keep the "reading" word for now — a
-// rename is a migration with blast radius well beyond the naming problem — so
-// this comment is the record of what the value actually is.
+// Nothing in this system measures what a child can READ. The stored FIELD name
+// keeps the "reading" word — a rename is a migration with blast radius well
+// beyond the naming problem — so this comment is the record of what the value
+// actually is.
 //
 // A reading level is a US grade band stored as a plain string. Grades 1–12
 // carry **0.1 granularity** (a tenth-of-a-grade, e.g. "7.3" = about three-tenths
-// into grade 7) so a teacher — and the AI estimator — can place a scholar more
-// precisely than a whole grade. The canonical forms are:
+// into grade 7) so a teacher can place a scholar more precisely than a whole
+// grade. The canonical forms are:
 //
 //   "K"              kindergarten
 //   "1" … "12"       a whole grade (note: "7", never "7.0")
@@ -42,8 +37,8 @@
 //   "college"        college-level
 //
 // Consumed by the teacher setter/validator (`scholars.updateReadingLevel`), the
-// writing-derived estimator (`readingLevelAnalysis`), and rendered verbatim into
-// the tutor's TALK LEVEL prompt section (`buildLevelsSection`) — so any string
+// observer's talk judgment (`levelEvidence.validTalkJudgment`), and rendered
+// verbatim into the tutor's TALK LEVEL prompt section (`buildLevelsSection`) — so any string
 // here must read naturally after "the scholar's talk level is …".
 //
 // ── Talk, read, write (TRA-503) ─────────────────────────────────────────
@@ -168,77 +163,9 @@ export function normalizeReadingLevel(raw: string): string | null {
   return isValidReadingLevel(canonical) ? canonical : null;
 }
 
-/**
- * How stale a stored writing-derived estimate may get before a writer refreshes
- * its timestamp even though the value has not moved.
- *
- * The observer runs after EVERY tutor session, and patching a `users` doc
- * invalidates every live subscription on it, so an unconditional stamp on that
- * path is real write amplification. This bound keeps a displayed age honest to
- * within a school half-day while collapsing a busy scholar's many sessions into
- * at most a couple of writes.
- */
-export const ESTIMATE_REFRESH_MS = 6 * 60 * 60 * 1000;
-
-/**
- * The fewest TYPED words a writing-derived estimate may be computed from, and
- * the floor under which the profile says "too few typed words to trust".
- *
- * 100 is the classic readability sample size (Fry and SMOG both score a
- * 100-word sample): below it one long word swings the grade by a band, and the
- * estimator is asked for a tenth of a grade. The old gate was 10 words, which
- * made the model answer but not the answer mean anything.
- */
-export const MIN_TYPED_WORDS_FOR_ESTIMATE = 100;
-
 /** Words in `text`: tokens containing a letter ("-" and "3" are not words). */
 export function countWords(text: string): number {
   return text.split(/\s+/).filter((w) => /[a-zA-Z]/.test(w)).length;
-}
-
-/** What a writer should do with a freshly computed writing-derived estimate. */
-export interface EstimateWriteDecision {
-  /**
-   * `"stored"`    — a new or changed estimate.
-   * `"refreshed"` — same grade as last time, but the stamp was stale enough
-   *                 that its age was about to mislead.
-   * `"skipped"`   — same grade and the stamp is still fresh; do not write.
-   */
-  action: "stored" | "refreshed" | "skipped";
-}
-
-/**
- * Decide how to record a writing-derived grade-level estimate.
- *
- * The estimate is information about the scholar's typed writing, shown on the
- * Write row. It is never compared with the talk level (TRA-513: framing it as a
- * disagreement with the talk level is what let it overwrite that level), so
- * agreement is not special and nothing here clears a stored value.
- *
- * Pure, so the honesty properties are testable without a database:
- *  • AGE IS NEVER SILENTLY STALE. Any write stamps `computedAt`; an unchanged
- *    grade still refreshes it once the stamp passes `ESTIMATE_REFRESH_MS`.
- *  • THE HOT PATH IS BOUNDED. The same grade inside the window is a no-op.
- *
- * `pending` and `estimate` are canonical levels (`normalizeReadingLevel`), so
- * "7" and "7.0" can never read as different.
- */
-export function decideEstimateWrite(args: {
-  /** The currently stored estimate, or null if none. */
-  pending: string | null;
-  /** When the stored estimate was computed, or null if never stamped. */
-  pendingAt: number | null;
-  /** The freshly computed, canonical estimate. */
-  estimate: string;
-  now: number;
-  /** Skip the freshness guard — for an explicit, teacher-initiated analysis. */
-  force?: boolean;
-}): EstimateWriteDecision {
-  const valueUnchanged = args.estimate === args.pending;
-  const stampFresh =
-    args.pendingAt !== null && args.now - args.pendingAt < ESTIMATE_REFRESH_MS;
-  if (valueUnchanged && stampFresh && !args.force) return { action: "skipped" };
-  return { action: valueUnchanged ? "refreshed" : "stored" };
 }
 
 // ── Talk, read, write helpers (TRA-503) ──────────────────────────────────
@@ -418,47 +345,6 @@ export function talkLevelLabel(
   if (talk === "K") return "K";
   if (talk === "college") return "College";
   return `Grade ${talk}`;
-}
-
-/**
- * The Write row's info line for the writing-derived estimate (TRA-513).
- *
- *  • No estimate (or an unreadable stored grade), or a counted sample under
- *    `MIN_TYPED_WORDS_FOR_ESTIMATE`: refuses to state a grade.
- *  • An estimate stored before word counts existed (`typedWords` null): its
- *    sample is unknown, which is not the same as small, so it is labelled as
- *    coming from an older method rather than called untrustworthy.
- *  • Otherwise the grade and its sample. Every stated estimate carries its age.
- */
-export function writingEstimateText(
-  level: string | null | undefined,
-  typedWords: number | null | undefined,
-  computedAt: number | null | undefined,
-  now: number,
-): string {
-  const canonical = level ? normalizeReadingLevel(level) : null;
-  const counted = typeof typedWords === "number";
-  if (!canonical || (counted && typedWords < MIN_TYPED_WORDS_FOR_ESTIMATE)) {
-    return "Typed writing: too few typed words to trust";
-  }
-  const grade =
-    canonical === "K"
-      ? "kindergarten"
-      : canonical === "college"
-        ? "college level"
-        : `grade ${canonical}`;
-  const age =
-    typeof computedAt === "number"
-      ? ` · ${estimateAgeText(Math.max(0, Math.floor((now - computedAt) / 86_400_000)))}`
-      : "";
-  return counted
-    ? `Typed writing reads like ${grade} · from ${typedWords.toLocaleString("en-US")} typed words${age}`
-    : `Estimate from an older method: ${grade}${age}`;
-}
-
-function estimateAgeText(days: number): string {
-  if (days === 0) return "today";
-  return days === 1 ? "1 day ago" : `${days} days ago`;
 }
 
 // ── Talk decides WHAT, read decides HOW ──────────────────────────────────

@@ -3,13 +3,16 @@
 // ONE Slack thread per conversation; the relevant teachers (opener, staff who
 // wrote, class owners — teaching at the school, Slack-linked) are tagged on the
 // first post and on every scholar message, never the author, never an outside
-// mentor; first-party only; unset channel → no Slack call.
+// mentor; a scholar's message names who they wrote to; first-party only;
+// unset channel → no Slack call; emoji in a Slack reply reach the scholar as
+// emoji, not `:shortcode:`.
 
 import { convexTest } from "convex-test";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import schema from "../schema";
 import { api, internal } from "../_generated/api";
 import type { Doc, Id } from "../_generated/dataModel";
+import { scholarConversationSlackParts } from "../scholarMessageSlack";
 
 const modules = (
   import.meta as ImportMeta & {
@@ -207,13 +210,13 @@ describe("scholar conversations → staff Slack channel", () => {
     const copied = await t.run(async (ctx) => ctx.db.get(messageId));
     expect(copied?.copiedToSlackAt).toBeTypeOf("number");
 
-    // The scholar's reply: under the same root, tagging the teacher who wrote
-    // to her and her class owner.
+    // The scholar's reply: under the same root, naming who she wrote to and
+    // tagging the teacher who wrote to her and her class owner.
     await send(t, w.ana, threadId, "The snail laid eggs!");
     expect(posts).toHaveLength(2);
     expect(posts[1].thread_ts).toBe("100.1");
     expect(mentionsIn(posts[1])).toEqual(["U_OWNER", "U_TEACHER"]);
-    expect(mainText(posts[1])).toContain("*Ana Test* wrote in Rabbithole:");
+    expect(mainText(posts[1])).toContain("*Ana Test* wrote to *Teacher Test* in Rabbithole:");
 
     // A teacher's follow-up is copied too, without paging anyone.
     await send(t, w.owner, threadId, "Wonderful, bring a photo tomorrow.");
@@ -221,6 +224,39 @@ describe("scholar conversations → staff Slack channel", () => {
     expect(posts[2].thread_ts).toBe("100.1");
     expect(mentionsIn(posts[2])).toEqual([]);
     expect(mainText(posts[2])).toContain("*Owner Test* wrote to *Ana Test*");
+  });
+
+  test("a scholar writing to a teacher with no Slack link: the copy still says who", async () => {
+    const t = convexTest(schema, modules);
+    const w = await seedWorld(t);
+    await (await withUser(t, w.ana)).mutation(api.scholarMessages.startConversationWithTeacher, {
+      teacherId: w.unlinked,
+      body: "Can I take the tank home?",
+    });
+    await drain(t);
+    expect(posts).toHaveLength(1);
+    expect(mainText(posts[0])).toContain("*Ana Test* wrote to *Unlinked Test* in Rabbithole:");
+    // The teacher she picked can't be tagged; her class owner still is.
+    expect(mentionsIn(posts[0])).toEqual(["U_OWNER"]);
+  });
+
+  test("the heading names every adult on the conversation, or nobody when none is named", () => {
+    const parts = (recipientNames: string[]) =>
+      String(
+        scholarConversationSlackParts({
+          scholarName: "Ana Test",
+          staffAuthorName: null,
+          recipientNames,
+          body: "hi",
+          attachmentCount: 0,
+          threadUrl: "http://localhost:1041/teacher/messages",
+        })[0],
+      );
+    expect(parts(["Teacher Test", "Mentor Test"])).toContain(
+      "*Ana Test* wrote to *Teacher Test* and *Mentor Test* in Rabbithole:",
+    );
+    expect(parts(["A", "B", "C"])).toContain("wrote to *A*, *B* and *C* in Rabbithole:");
+    expect(parts([])).toContain("*Ana Test* wrote in Rabbithole:");
   });
 
   test("an outside mentor is never tagged, even after writing in the conversation", async () => {
@@ -307,6 +343,52 @@ describe("scholar conversations → staff Slack channel", () => {
     const fromSlack = rows.filter((row) => row.source === "slack");
     expect(fromSlack).toHaveLength(1);
     expect(fromSlack[0]).toMatchObject({ authorType: "teacher", authorUserId: w.owner });
+
+    // Slack spells emoji as `:wave:` in `text`; the scholar gets the emoji,
+    // read back from the reply's rich_text blocks.
+    // Through the real event handler, which does the conversion.
+    await t.action(internal.slackBot.handleEvent, {
+      payload: {
+        team_id: "T1",
+        event_id: "Ev6",
+        authorizations: [{ user_id: "U_BOT", is_bot: true }],
+        event: {
+          type: "message",
+          user: "U_OWNER",
+          text: "Hi :wave: see you at :custom-shaka:",
+          channel: CHANNEL,
+          channel_type: "channel",
+          ts: "100.9",
+          thread_ts: threadTs,
+          blocks: [
+            {
+              type: "rich_text",
+              elements: [
+                {
+                  type: "rich_text_section",
+                  elements: [
+                    { type: "text", text: "Hi " },
+                    { type: "emoji", name: "wave", unicode: "1f44b" },
+                    { type: "text", text: " see you at " },
+                    { type: "emoji", name: "custom-shaka" },
+                  ],
+                },
+              ],
+            },
+          ],
+        },
+      },
+    });
+    const bodies = await t.run(async (ctx) =>
+      (
+        await ctx.db
+          .query("parentMessages")
+          .withIndex("by_thread", (q) => q.eq("threadId", threadId))
+          .collect()
+      ).map((row) => row.body),
+    );
+    // A workspace's custom emoji has no codepoint, so it stays as written.
+    expect(bodies).toContain("Hi 👋 see you at :custom-shaka:");
 
     // An @-mention is a question for the aide: handed back, nothing posted.
     expect(

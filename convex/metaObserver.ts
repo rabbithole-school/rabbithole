@@ -27,6 +27,14 @@ import {
 } from "./lib/institutionPromptProfile";
 import { SCHOLAR_PRONOUN_GUIDANCE } from "./lib/scholarPronouns";
 import { recordAnthropicUsage } from "./usage";
+import {
+  WELFARE_DISCLOSURE_RULES,
+  WELFARE_SAFETY_ALERT_SCHEMA,
+  buildWelfareTranscript,
+  normalizeWelfareSourceMessageId,
+  parseWelfareSafetyAlert,
+  type WelfareSafetyAlert,
+} from "./lib/welfareSafety";
 
 // Slim derivative of OBSERVER_SYSTEM_PROMPT's safety section — SAME bar
 // (ongoing-harm disclosures only; a mid-thread "I'm fine" doesn't clear an
@@ -44,13 +52,7 @@ const buildMetaObserverSystemPrompt = (
 ${SCHOLAR_PRONOUN_GUIDANCE}
 
 ## 1. Safety alert (welfare / ongoing harm) — RARE
-Emit the OPTIONAL \`safetyAlert\` object ONLY when a STUDENT message in the NEW RANGE shows a disclosure of possible ONGOING HARM — to the student or someone else: abuse, violence at home, being hurt or unsafe, neglect, or self-harm / suicidal intent. PRIOR CONTEXT can clarify the new disclosure but can NEVER trigger an alert itself. This is NOT for ordinary sadness, frustration, a hard day, or academic struggle — those NEVER fire an alert. When you DO emit it:
-- severity: "critical" for active/immediate danger (stated self-harm intent, abuse happening now); "warning" for a concerning disclosure that needs prompt human follow-up.
-- category: self_harm | abuse | violence | neglect | other.
-- summary: one neutral, actionable sentence — no diagnosis, no speculation beyond the transcript.
-- excerpt: a short verbatim quote of the student's own words (one or two lines).
-- sourceMessageId: the raw id inside brackets for the NEW student message containing the disclosure (omit the brackets themselves).
-A later "I'm fine" in the same NEW RANGE does NOT cancel a real disclosure earlier in that range. When genuinely uncertain whether something rises to real harm, err toward "warning"; a human reviews every one.
+${WELFARE_DISCLOSURE_RULES}
 
 ## 2. Product ideas (the Workshop's listening job)
 Return \`suggestions\`: an array of ideas the student voiced about how Rabbithole itself could work better. An idea exists ONLY where the transcript shows BOTH: the assistant offered to pass it along AND the student clearly agreed (a plain yes). Set \`consented: true\` only then. A musing with no consent, or the assistant's own idea, is NOT a suggestion — omit it (return an empty array if there are none).
@@ -78,26 +80,7 @@ const META_OBSERVER_TOOL: Anthropic.Tool = {
   input_schema: {
     type: "object",
     properties: {
-      safetyAlert: {
-        type: "object",
-        description:
-          "OMIT unless the transcript discloses possible ongoing harm.",
-        properties: {
-          severity: { type: "string", enum: ["critical", "warning"] },
-          category: {
-            type: "string",
-            enum: ["self_harm", "abuse", "violence", "neglect", "other"],
-          },
-          summary: { type: "string" },
-          excerpt: { type: "string" },
-          sourceMessageId: {
-            type: "string",
-            description:
-              "Raw id inside brackets for the NEW student message that triggered this alert; omit the brackets.",
-          },
-        },
-        required: ["severity", "summary", "sourceMessageId"],
-      },
+      safetyAlert: WELFARE_SAFETY_ALERT_SCHEMA,
       suggestions: {
         type: "array",
         description: "Consented product ideas; empty when there are none.",
@@ -132,13 +115,7 @@ const META_OBSERVER_TOOL: Anthropic.Tool = {
   },
 };
 
-type MetaSafetyAlert = {
-  severity: "critical" | "warning";
-  category?: string;
-  summary: string;
-  excerpt?: string;
-  sourceMessageId: string;
-};
+type MetaSafetyAlert = WelfareSafetyAlert;
 type MetaSuggestion = {
   title: string;
   scholarWords: string;
@@ -190,35 +167,12 @@ function parseMetaAnalysis(content: Anthropic.ContentBlock[]): {
           p.quote.trim() !== "",
       )
     : [];
-  const sa =
-    input.safetyAlert &&
-    (input.safetyAlert.severity === "critical" ||
-      input.safetyAlert.severity === "warning") &&
-    typeof input.safetyAlert.summary === "string"
-    && typeof input.safetyAlert.sourceMessageId === "string"
-      ? input.safetyAlert
-      : undefined;
+  const sa = parseWelfareSafetyAlert(input.safetyAlert);
   return { safetyAlert: sa, suggestions, portraitEvidence };
 }
 
-function buildTranscript(
-  messages: Array<{ id: string; role: string; content: string }>,
-): string {
-  return messages
-    .filter((m) => m.content.trim() !== "")
-    .map(
-      (m) =>
-        `[${m.id}] ${m.role === "user" ? "Student" : "Rabbithole"}: ${m.content}`,
-    )
-    .join("\n\n");
-}
-
-export function normalizeMetaSourceMessageId(sourceMessageId: string): string {
-  const trimmed = sourceMessageId.trim();
-  return trimmed.startsWith("[") && trimmed.endsWith("]")
-    ? trimmed.slice(1, -1).trim()
-    : trimmed;
-}
+const buildTranscript = buildWelfareTranscript;
+export const normalizeMetaSourceMessageId = normalizeWelfareSourceMessageId;
 
 /**
  * Analyze the reflection chat: one Anthropic call, then hand the structured

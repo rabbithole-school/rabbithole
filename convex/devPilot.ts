@@ -396,6 +396,8 @@ export const endLiveFocusForUnit = internalMutation({
           (!e.endsAt || e.endsAt > now)
         ) {
           e.endsAt = now;
+          // An untimed focus ended now is in that class (TRA-726).
+          e.openUntilKind ??= false;
           changed = true;
           ended++;
         }
@@ -430,6 +432,7 @@ export const setFocusWindowForUnit = internalMutation({
           // Stamp setAt so a merely-PLANNED entry (startsAt only) goes live.
           e.setAt = now;
           e.endsAt = endsAt;
+          e.openUntilKind = false;
           changed = true;
           n++;
         }
@@ -505,6 +508,7 @@ export const pushActivityByUnitTitle = internalMutation({
         mode: args.mode,
         startsAt,
         endsAt: startsAt + args.durationMinutes! * 60_000,
+        ...(args.mode === "classFocus" ? { openUntilKind: false } : {}),
       });
     } else {
       sched.push({
@@ -577,6 +581,7 @@ export const activateFocusByUnitTitle = internalMutation({
     entry.setAt = now;
     entry.startsAt = now;
     entry.endsAt = now + args.minutesFromNow * 60_000;
+    entry.openUntilKind = false;
     await writeSchedule(ctx, live._id, schedule);
     return {
       assignmentId: live._id,
@@ -1055,15 +1060,6 @@ export const timeShift = internalMutation({
         await ctx.db.patch(a._id, patch);
         bump("practiceAttempts");
       }
-    }
-
-    const errorEvents = await ctx.db
-      .query("practiceErrorEvents")
-      .withIndex("by_scholar", (q) => q.eq("scholarId", user._id))
-      .collect();
-    for (const e of errorEvents) {
-      await ctx.db.patch(e._id, { createdAt: e.createdAt - delta });
-      bump("practiceErrorEvents");
     }
 
     const choiceEvents = await ctx.db

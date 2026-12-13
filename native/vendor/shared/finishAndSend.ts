@@ -20,3 +20,29 @@ export const FINISH_AND_SEND_CONFIRM = {
   cancel: "Not yet",
   confirm: "Finish",
 } as const;
+
+// An app the scholar builds goes to the teacher as a snapshot, and building
+// goes on: sending changes no rules (Andy, 2026-11-23). The web Workshop's
+// button and the BunnyPad builder's Send to teacher pill both use these.
+export const SEND_APP_LABEL = "Send to teacher";
+
+export const SEND_APP_CONFIRM = {
+  title: "Send to your teacher",
+  body: "Your teacher gets a copy of your app as it is right now. You can keep building after.",
+  cancel: "Cancel",
+  confirm: "Send",
+} as const;
+
+// What the scholar sees once a send lands: a receipt that the copy reached
+// the teacher, and that building goes on. A later send is a newer copy and
+// says the same. The web Workshop shows it as a toast; the BunnyPad builder
+// shows it in the same pop-up, and its pill then reads "Sent" until the app
+// changes (the teacher's copy is then older, so the pill offers a send again).
+export const SEND_APP_SENT = {
+  title: "Sent to your teacher",
+  body: "Your teacher has a copy of your app as it is now. You can keep building.",
+  pill: "Sent",
+  close: "OK",
+} as const;
+
+export const SEND_APP_FAILED = "Couldn’t send. Try again.";

@@ -3,6 +3,12 @@ import {
   OBSERVER_DEBOUNCE_CANCEL_GRACE_MS,
   OBSERVER_DEBOUNCE_IDLE_MS,
   OBSERVER_DEBOUNCE_MAX_WAIT_MS,
+  OBSERVER_FLUSH_DELAY_MS,
+  OBSERVER_TRANSCRIPT_LIMIT,
+  OBSERVER_UNREAD_FLUSH_MESSAGES,
+  observerHasUnreadScholarTurn,
+  observerReadWatermark,
+  planObserverFlush,
   planObserverRun,
   resolveObservationEvidenceTime,
   type PendingObserverRun,
@@ -13,7 +19,7 @@ import {
  *
  * - `planObserverRun` (TRA-152): what a new assistant turn does to the one
  *   pending observer job a session keeps — push it out, leave it, or open a new
- *   window. The starvation cap is the roster pulse's trend floor, not cost.
+ *   window.
  * - `resolveObservationEvidenceTime` (TRA-101): when a mastery observation's
  *   evidence actually happened, so a re-derivation of a days-old turn is dated
  *   by the turn and not by the run that re-read it.
@@ -29,6 +35,7 @@ describe("planObserverRun", () => {
       runAt: T0 + OBSERVER_DEBOUNCE_IDLE_MS,
       since: T0,
       cancelJobId: null,
+      flush: false,
     });
   });
 
@@ -51,6 +58,7 @@ describe("planObserverRun", () => {
       runAt: T0 + OBSERVER_DEBOUNCE_IDLE_MS,
       since: T0,
       cancelJobId: null,
+      flush: false,
     });
   });
 
@@ -83,6 +91,7 @@ describe("planObserverRun", () => {
       runAt: T0 + OBSERVER_DEBOUNCE_IDLE_MS,
       since: T0 - 30 * SEC,
       cancelJobId: "job-soon",
+      flush: false,
     });
   });
 
@@ -99,6 +108,7 @@ describe("planObserverRun", () => {
       runAt: now + OBSERVER_DEBOUNCE_IDLE_MS,
       since: T0,
       cancelJobId: "job-1",
+      flush: false,
     });
   });
 
@@ -125,8 +135,9 @@ describe("planObserverRun", () => {
     const deadline = T0 + OBSERVER_DEBOUNCE_MAX_WAIT_MS;
     let pending: PendingObserverRun | null = null;
     const runAts: number[] = [];
-    for (let offset = 0; offset <= 400; offset += 50) {
-      const now = T0 + offset * SEC;
+    // A turn every 4 minutes never leaves a 5-minute quiet stretch.
+    for (let minute = 0; minute <= 28; minute += 4) {
+      const now = T0 + minute * 60 * SEC;
       const plan = planObserverRun(now, pending);
       if (plan.kind === "leave") continue;
       runAts.push(plan.runAt);
@@ -138,13 +149,9 @@ describe("planObserverRun", () => {
       };
     }
     expect(Math.max(...runAts)).toBe(deadline);
-    // At t=150 the run is capped to the deadline; the t=200..400 turns leave it.
-    expect(runAts).toEqual([
-      T0 + 60 * SEC,
-      T0 + 110 * SEC,
-      T0 + 160 * SEC,
-      deadline,
-    ]);
+    // At minute 8 the read is capped to the 10-minute deadline; the turns
+    // after it leave it alone.
+    expect(runAts).toEqual([T0 + 5 * 60 * SEC, T0 + 9 * 60 * SEC, deadline]);
   });
 
   test("a job already due no later than we would schedule is left alone", () => {
@@ -174,11 +181,161 @@ describe("planObserverRun", () => {
     expect(plan.cancelJobId).toBe("job-1");
   });
 
-  test("the constants are the plan's 60s idle / 180s max-wait", () => {
-    // review/observer-cadence-plan.html: the widest setting that still clears
-    // rosterPulse's TREND_MIN_POINTS floor inside one class block.
-    expect(OBSERVER_DEBOUNCE_IDLE_MS).toBe(60_000);
-    expect(OBSERVER_DEBOUNCE_MAX_WAIT_MS).toBe(180_000);
+  test("the constants are one read per quiet stretch: 5 min quiet / 10 min max", () => {
+    expect(OBSERVER_DEBOUNCE_IDLE_MS).toBe(5 * 60_000);
+    expect(OBSERVER_DEBOUNCE_MAX_WAIT_MS).toBe(10 * 60_000);
+    // The unread flush leaves room inside the window the observer reads.
+    expect(OBSERVER_UNREAD_FLUSH_MESSAGES).toBeLessThan(OBSERVER_TRANSCRIPT_LIMIT);
+  });
+
+  test("a full window of unread turns flushes instead of waiting", () => {
+    const pending: PendingObserverRun = {
+      jobId: "job-quiet",
+      since: T0 - 8 * 60 * SEC,
+      state: "pending",
+      scheduledTime: T0 + 4 * 60 * SEC,
+    };
+    expect(
+      planObserverRun(T0, pending, OBSERVER_UNREAD_FLUSH_MESSAGES),
+    ).toEqual({
+      kind: "schedule",
+      runAt: T0 + OBSERVER_FLUSH_DELAY_MS,
+      since: T0 - 8 * 60 * SEC,
+      cancelJobId: "job-quiet",
+      flush: true,
+    });
+    // One short of the threshold keeps the quiet-stretch rule.
+    const plan = planObserverRun(T0, pending, OBSERVER_UNREAD_FLUSH_MESSAGES - 1);
+    expect(plan.kind === "schedule" && plan.flush).toBe(false);
+  });
+
+  test("a pending flush is never pushed out by a later turn", () => {
+    const pending: PendingObserverRun = {
+      jobId: "job-flush",
+      since: T0,
+      state: "pending",
+      scheduledTime: T0 + OBSERVER_FLUSH_DELAY_MS,
+      flush: true,
+    };
+    expect(planObserverRun(T0 + 10 * SEC, pending)).toEqual({ kind: "leave" });
+  });
+});
+
+describe("planObserverFlush", () => {
+  test("nothing queued → nothing unread → nothing scheduled", () => {
+    // Archiving last month's sessions must not buy a model read apiece.
+    expect(planObserverFlush(T0, null)).toEqual({ kind: "leave" });
+    expect(
+      planObserverFlush(T0, {
+        jobId: "job-done",
+        since: T0 - 10 * 60 * SEC,
+        state: "success",
+        scheduledTime: T0 - 5 * 60 * SEC,
+      }),
+    ).toEqual({ kind: "leave" });
+  });
+
+  test("a full window with nothing queued still schedules a flush", () => {
+    expect(planObserverRun(T0, null, OBSERVER_UNREAD_FLUSH_MESSAGES)).toEqual({
+      kind: "schedule",
+      runAt: T0 + OBSERVER_FLUSH_DELAY_MS,
+      since: T0,
+      cancelJobId: null,
+      flush: true,
+    });
+  });
+
+  test("a quiet-stretch job minutes out is replaced by the flush", () => {
+    const pending: PendingObserverRun = {
+      jobId: "job-quiet",
+      since: T0 - 60 * SEC,
+      state: "pending",
+      scheduledTime: T0 + 4 * 60 * SEC,
+    };
+    expect(planObserverFlush(T0, pending)).toEqual({
+      kind: "schedule",
+      runAt: T0 + OBSERVER_FLUSH_DELAY_MS,
+      since: T0 - 60 * SEC,
+      cancelJobId: "job-quiet",
+      flush: true,
+    });
+  });
+
+  test("a second flush, or a job due sooner, is left alone", () => {
+    expect(
+      planObserverFlush(T0, {
+        jobId: "job-flush",
+        since: T0,
+        state: "pending",
+        scheduledTime: T0 + OBSERVER_FLUSH_DELAY_MS,
+        flush: true,
+      }),
+    ).toEqual({ kind: "leave" });
+    expect(
+      planObserverFlush(T0, {
+        jobId: "job-due",
+        since: T0 - 20 * 60 * SEC,
+        state: "pending",
+        scheduledTime: T0 + 2 * SEC,
+      }),
+    ).toEqual({ kind: "leave" });
+  });
+});
+
+describe("observer read watermark", () => {
+  const history = [
+    { sourceRole: "user", role: "user", content: "hi", createdAt: T0 },
+    { sourceRole: "assistant", role: "assistant", content: "hello", createdAt: T0 + 5 * SEC },
+    { sourceRole: "user", role: "user", content: "3/4 is bigger", createdAt: T0 + 60 * SEC },
+    { sourceRole: "assistant", role: "assistant", content: "why?", createdAt: T0 + 70 * SEC },
+  ];
+
+  test("the watermark is the newest SCHOLAR turn, not the newest row", () => {
+    expect(observerReadWatermark(history)).toBe(T0 + 60 * SEC);
+  });
+
+  test("no watermark yet → everything is unread", () => {
+    expect(observerHasUnreadScholarTurn(history, null)).toBe(true);
+  });
+
+  test("no scholar turn in the window → nothing to read, watermark or not", () => {
+    const tutorOnly = [
+      { sourceRole: "assistant", role: "assistant", content: "hi", createdAt: T0 },
+    ] as typeof history;
+    expect(observerHasUnreadScholarTurn(tutorOnly, null)).toBe(false);
+    expect(observerHasUnreadScholarTurn([], undefined)).toBe(false);
+  });
+
+  test("only tutor rows after the watermark → nothing new to read", () => {
+    expect(observerHasUnreadScholarTurn(history, T0 + 60 * SEC)).toBe(false);
+  });
+
+  test("a newer scholar turn, or an undated one, is unread", () => {
+    expect(observerHasUnreadScholarTurn(history, T0 + 30 * SEC)).toBe(true);
+    expect(
+      observerHasUnreadScholarTurn(
+        [...history, { sourceRole: "user", role: "user", content: "wait" }],
+        T0 + 60 * SEC,
+      ),
+    ).toBe(true);
+  });
+
+  test("an app button press is not a scholar turn", () => {
+    expect(
+      observerHasUnreadScholarTurn(
+        [
+          ...history,
+          {
+            sourceRole: "user",
+            role: "user",
+            content: "[tapped Start]",
+            inputModality: "app",
+            createdAt: T0 + 90 * SEC,
+          },
+        ],
+        T0 + 60 * SEC,
+      ),
+    ).toBe(false);
   });
 });
 

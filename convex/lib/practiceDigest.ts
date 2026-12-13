@@ -2,7 +2,7 @@
  * PURE helpers for the weekly teacher-facing practice digest.
  *
  * The Convex action hands this module plain cohort/scholar rows computed from
- * practiceMastery / practicePlacements / practiceErrorEvents / knowledgeNodes.
+ * practiceMastery / practicePlacements / practiceAttempts / knowledgeNodes.
  * This module does no reads, no writes, and no model calls; it classifies each
  * scholar into ONE plain-language state and renders a calm, narrative Slack
  * mrkdwn note for #rabbithole-alerts — prose over a wall of counters.
@@ -43,8 +43,6 @@ export interface MathSkillsPriorityTopic {
   nodeKey: string;
   label: string;
   tier: MathSkillsTopicTier;
-  pattern?: string;
-  patternDescription?: string;
   attemptCount: number;
   missCount: number;
   correctCount: number;
@@ -64,9 +62,8 @@ export interface MathSkillsPriorityTopic {
 }
 
 // A scholar is flagged "flying" once this many fluent-crossings + frontier moves
-// land in the week; "stuck" once they put in this many practice days with none.
+// land in the week.
 const FLYING_MIN_WINS = 2;
-const STUCK_MIN_DAYS = 2;
 
 export interface PracticeScholarDigestRow {
   scholarId?: string;
@@ -90,11 +87,6 @@ export interface PracticeScholarDigestRow {
   // are working now".
   frontierLabels?: string[];
   dueReviews: number;
-  misconceptionFlags: number;
-  // A not-yet-fluent skill the scholar missed repeatedly this week (real
-  // wrong-answer events), plus the miss count — the honest "friction" signal.
-  frictionSkillLabel?: string | null;
-  frictionMisses?: number;
   breakerEvents?: number;
   // APPROXIMATE: the strand the week's work concentrated in (by rows touched),
   // set only when >1 strand was touched so "most of the work" is meaningful.
@@ -104,7 +96,7 @@ export interface PracticeScholarDigestRow {
 
 // ── The weekly practice READ MODEL (shared by the Slack cron and teacher reads) ─
 //
-// These four signals are the honest weekly movement numbers the practice engine
+// These three signals are the honest weekly movement numbers the practice engine
 // can actually back with stored EVENT stamps, extracted here so the Friday cron
 // digest and any teacher-facing weekly surface compute them from ONE definition
 // rather than growing a second vocabulary for the same claim:
@@ -117,10 +109,6 @@ export interface PracticeScholarDigestRow {
 //                             The strongest weekly mastery-movement number.
 //   3. skillsAdvanced       — `frontierAdvancedAt` crossings in-window: access
 //                             proven THROUGH practice; bulk placement can't set it.
-//   4. friction             — the worst not-yet-fluent skill by real wrong-answer
-//                             events, at or above FRICTION_MIN_MISSES, excluding
-//                             skills that turned fluent the same week. A miss
-//                             count, NEVER a time-on-task or dwell reading.
 //
 // Deliberately NOT here, and deliberately not derivable from this input:
 //   • band-count deltas ("3 → 5 fluent"). Current bands fold access, retention,
@@ -130,9 +118,6 @@ export interface PracticeScholarDigestRow {
 //   • "top strand" as time spent. `topStrandTouched` counts ROWS whose
 //     `updatedAt` falls in-window — which placement stamps — so it is "where the
 //     action was", never minutes on task.
-
-/** Real wrong answers on one not-yet-fluent skill before it counts as friction. */
-export const FRICTION_MIN_MISSES = 3;
 
 /** The `practiceMastery` fields the weekly read model needs. Structural, so the
  *  pure module stays free of Convex `Doc` types. */
@@ -148,13 +133,6 @@ export interface WeeklyMasteryRow {
   frontierAdvancedAt?: number;
 }
 
-/** The `practiceErrorEvents` fields the friction signal needs. */
-export interface WeeklyErrorRow {
-  domain: string;
-  nodeKey: string;
-  createdAt: number;
-}
-
 export interface WeeklyPracticeSignals {
   /** Distinct real drill days in the window, capped at 7. */
   practicedDays: number;
@@ -166,8 +144,6 @@ export interface WeeklyPracticeSignals {
   skillsAdvanced: number;
   /** Current frontier labels, most recently practiced first. */
   frontierLabels: string[];
-  frictionSkillLabel: string | null;
-  frictionMisses: number;
 }
 
 function inDigestWindow(
@@ -183,22 +159,20 @@ function skillLabel(key: string, labelOf: ReadonlyMap<string, string>): string {
 }
 
 /**
- * The four trustworthy weekly signals for ONE scholar in ONE domain. Pure: the
- * caller supplies the scholar's mastery rows (already narrowed to `domain`),
- * their raw error events (any domain — filtered here), and the domain's node
- * label map.
+ * The trustworthy weekly signals for ONE scholar in ONE domain. Pure: the
+ * caller supplies the scholar's mastery rows (already narrowed to `domain`)
+ * and the domain's node label map.
  */
 export function computeWeeklyPracticeSignals(input: {
   masteryRows: readonly WeeklyMasteryRow[];
-  errorRows: readonly WeeklyErrorRow[];
   domain: string;
   since: number;
   now: number;
   labelOf: ReadonlyMap<string, string>;
 }): WeeklyPracticeSignals {
-  const { errorRows, domain, since, now, labelOf } = input;
+  const { domain, since, now, labelOf } = input;
   // Both callers pre-filter to the domain; filtering here too makes the helper
-  // safe standalone and keeps one row internally coherent (all four signals
+  // safe standalone and keeps one row internally coherent (all the signals
   // and the grade read from the SAME domain).
   const masteryRows = input.masteryRows.filter((r) => r.domain === domain);
 
@@ -220,7 +194,6 @@ export function computeWeeklyPracticeSignals(input: {
     .filter((r) => inDigestWindow(r.becameFluentAt, since, now))
     .slice()
     .sort((a, b) => (b.becameFluentAt ?? 0) - (a.becameFluentAt ?? 0));
-  const turnedFluentKeys = new Set(turnedFluentRows.map((r) => r.skillKey));
 
   const skillsAdvanced = masteryRows.filter((r) =>
     inDigestWindow(r.frontierAdvancedAt, since, now),
@@ -239,23 +212,6 @@ export function computeWeeklyPracticeSignals(input: {
   const lastAttemptAt =
     masteryRows.reduce((max, r) => Math.max(max, r.lastAttemptAt ?? 0), 0) || null;
 
-  const missesByNode = new Map<string, number>();
-  for (const row of errorRows) {
-    if (row.domain !== domain) continue;
-    if (row.createdAt < since || row.createdAt > now) continue;
-    missesByNode.set(row.nodeKey, (missesByNode.get(row.nodeKey) ?? 0) + 1);
-  }
-  let frictionKey: string | null = null;
-  let frictionMisses = 0;
-  for (const [key, count] of missesByNode) {
-    if (count < FRICTION_MIN_MISSES) continue;
-    if (turnedFluentKeys.has(key)) continue;
-    if (count > frictionMisses) {
-      frictionMisses = count;
-      frictionKey = key;
-    }
-  }
-
   return {
     practicedDays: Math.min(days.size, 7),
     lastAttemptAt,
@@ -263,8 +219,6 @@ export function computeWeeklyPracticeSignals(input: {
     turnedFluentLabels: turnedFluentRows.map((r) => skillLabel(r.skillKey, labelOf)),
     skillsAdvanced,
     frontierLabels,
-    frictionSkillLabel: frictionKey ? skillLabel(frictionKey, labelOf) : null,
-    frictionMisses: frictionKey ? frictionMisses : 0,
   };
 }
 
@@ -299,7 +253,6 @@ export interface PracticeDigest {
   skillsTurnedFluent: number;
   skillsAdvanced: number;
   dueReviews: number;
-  misconceptionFlags: number;
   needsPlacementCount: number;
 }
 
@@ -328,7 +281,6 @@ export type ScholarState =
   | "not_placed"
   | "quiet"
   | "flying"
-  | "stuck"
   | "steady";
 
 function clampDays(n: number): number {
@@ -421,7 +373,6 @@ export function classifyScholarState(s: PracticeScholarDigestRow): ScholarState 
     Math.max(0, Math.round(s.skillsTurnedFluent)) +
     Math.max(0, Math.round(s.skillsAdvanced));
   if (wins >= FLYING_MIN_WINS) return "flying";
-  if (wins === 0 && days >= STUCK_MIN_DAYS) return "stuck";
   return "steady";
 }
 
@@ -429,7 +380,6 @@ const STATE_EMOJI: Record<ScholarState, string> = {
   not_placed: "🌱",
   quiet: "💤",
   flying: "🚀",
-  stuck: "🌀",
   steady: "🔵",
 };
 
@@ -442,18 +392,10 @@ function frontierNow(s: PracticeScholarDigestRow): string | null {
 }
 
 /** Shared closing clauses for the active states. */
-function tailClauses(
-  s: PracticeScholarDigestRow,
-  opts: { includeFriction: boolean },
-): string[] {
+function tailClauses(s: PracticeScholarDigestRow): string[] {
   const out: string[] = [];
   if (s.topStrand) {
     out.push(`Most of the week's work was in _${s.topStrand}_.`);
-  }
-  if (opts.includeFriction && s.frictionSkillLabel && (s.frictionMisses ?? 0) > 0) {
-    out.push(
-      `One spot of friction: ${s.frictionMisses} missed attempts on ${named([s.frictionSkillLabel])} — worth a peek.`,
-    );
   }
   if ((s.breakerEvents ?? 0) > 0) {
     out.push(
@@ -463,11 +405,6 @@ function tailClauses(
   if (s.dueReviews > 0) {
     out.push(
       `${s.dueReviews} ${s.dueReviews === 1 ? "review has" : "reviews have"} since come due.`,
-    );
-  }
-  if (s.misconceptionFlags > 0) {
-    out.push(
-      `${s.misconceptionFlags} teacher-only misconception flag${s.misconceptionFlags === 1 ? "" : "s"} open.`,
     );
   }
   return out;
@@ -524,21 +461,7 @@ export function renderScholarNote(s: PracticeScholarDigestRow, now: number): str
     lead += wins.length > 0 ? `, ${joinAnd(wins)}.` : ".";
     sentences.push(lead);
     if (front) sentences.push(`Working now at the edge on ${front}.`);
-    sentences.push(...tailClauses(s, { includeFriction: true }));
-    return sentences.join(" ");
-  }
-
-  if (state === "stuck") {
-    let lead = `${emoji} **${name}** put in ${days} of 7 days, but nothing has crossed into fluent yet`;
-    if (s.frictionSkillLabel && (s.frictionMisses ?? 0) > 0) {
-      lead += ` — the friction is on ${named([s.frictionSkillLabel])} (${s.frictionMisses} missed attempts). Worth a check-in.`;
-    } else if (front) {
-      lead += ` — still circling ${front}. Worth a check-in.`;
-    } else {
-      lead += ". Worth a check-in.";
-    }
-    sentences.push(lead);
-    sentences.push(...tailClauses(s, { includeFriction: false }));
+    sentences.push(...tailClauses(s));
     return sentences.join(" ");
   }
 
@@ -548,7 +471,7 @@ export function renderScholarNote(s: PracticeScholarDigestRow, now: number): str
   lead += wins.length > 0 ? `, ${joinAnd(wins)}.` : ".";
   sentences.push(lead);
   if (front) sentences.push(`Working on ${front}.`);
-  sentences.push(...tailClauses(s, { includeFriction: true }));
+  sentences.push(...tailClauses(s));
   return sentences.join(" ");
 }
 
@@ -559,14 +482,12 @@ function cohortHeadline(scholars: PracticeScholarDigestRow[]): string {
     not_placed: 0,
     quiet: 0,
     flying: 0,
-    stuck: 0,
     steady: 0,
   };
   for (const s of scholars) counts[classifyScholarState(s)] += 1;
 
   const descriptors: string[] = [];
   if (counts.flying > 0) descriptors.push(`${counts.flying} moving fast`);
-  if (counts.stuck > 0) descriptors.push(`${counts.stuck} circling a skill`);
   if (counts.steady > 0) descriptors.push(`${counts.steady} steady`);
   if (counts.quiet > 0) descriptors.push(`${counts.quiet} quiet`);
   if (counts.not_placed > 0) descriptors.push(`${counts.not_placed} still to place`);
@@ -587,7 +508,6 @@ function sumScholars(
       acc.skillsTurnedFluent += Math.max(0, Math.round(s.skillsTurnedFluent));
       acc.skillsAdvanced += Math.max(0, Math.round(s.skillsAdvanced));
       acc.dueReviews += Math.max(0, Math.round(s.dueReviews));
-      acc.misconceptionFlags += Math.max(0, Math.round(s.misconceptionFlags));
       acc.needsPlacementCount += s.needsPlacement ? 1 : 0;
       return acc;
     },
@@ -598,7 +518,6 @@ function sumScholars(
       skillsTurnedFluent: 0,
       skillsAdvanced: 0,
       dueReviews: 0,
-      misconceptionFlags: 0,
       needsPlacementCount: 0,
     },
   );
@@ -693,13 +612,12 @@ function topicCounts(topic: MathSkillsPriorityTopic): string {
 
 /**
  * A persistent topic in the post: the wrong idea first, then the evidence.
- * The idea is the generated evidence sentence, else the detector's pattern
- * line, else the deterministic reason.
+ * The idea is the generated evidence sentence, else the deterministic reason.
  */
 function renderPersistentTopic(topic: MathSkillsPriorityTopic): string[] {
   const idea = topic.notAttempted
     ? "Not learned yet: no answer attempted this week."
-    : (topic.narrative ?? topic.patternDescription ?? topic.reason);
+    : (topic.narrative ?? topic.reason);
   // The deterministic reason already carries the counts, so don't repeat them.
   if (idea === topic.reason) {
     return [`  ${topicLink(topic)} — ${escapeSlackText(idea)}`];
@@ -792,7 +710,7 @@ function renderCohortWins(
 
 /** The key to the markers, the second line of the #math note's root. */
 export const MATH_SKILLS_LEGEND =
-  "_What held all week: still missing at the end, and back from last week, across 3+ sittings, or after Rabbithole stepped in. What settled or is new this week is in the thread. Due reviews are automatic._";
+  "_What held all week: still missing at the end, and back from last week, across 3+ sittings, or three misses in a row in one sitting. What settled or is new this week is in the thread. Due reviews are automatic._";
 
 /**
  * The root's parts for Slack: the header, the legend in the grey context line,

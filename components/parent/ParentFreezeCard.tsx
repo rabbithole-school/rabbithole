@@ -8,7 +8,7 @@
  * guardian rules. Hidden when the child has no BunnyPad paired.
  */
 import { useState } from "react";
-import { useMutation, useQuery } from "convex/react";
+import { useMutation } from "convex/react";
 import {
   Box,
   Button,
@@ -29,6 +29,7 @@ import { dayKeyForTimezone } from "@/shared/institutionDay";
 import { formatBedtimeClock } from "@/shared/bedtime";
 import { serverErrorMessage } from "@/lib/serverErrorMessage";
 import { useNow } from "@/hooks/useNow";
+import { useSmoothedQuery } from "@/hooks/useSmoothedQuery";
 import { ParentFormCardShell } from "./ParentFormCardShell";
 
 const LENGTHS = [
@@ -68,12 +69,18 @@ export function ParentFreezeCard({
   scholarId: Id<"users">;
   childName: string;
 }) {
-  const card = useQuery(api.scheduledFreezes.forParentCard, { scholarId });
+  // The freeze end is a boundary; this clock decides when it has passed (T11).
+  const now = useNow(30_000);
+  // Minute-rounded, so the card learns when school starts or ends (T11).
+  const minuteNow = Math.floor(useNow(60_000) / 60_000) * 60_000;
+  const card = useSmoothedQuery(
+    api.scheduledFreezes.forParentCard,
+    { scholarId, now: minuteNow },
+    { resetKey: scholarId },
+  );
   const freezeNow = useMutation(api.scheduledFreezes.freezeNowForScholar);
   const addPlan = useMutation(api.scheduledFreezes.addForScholar);
   const removePlan = useMutation(api.scheduledFreezes.removeForScholar);
-  // The freeze end is a boundary; this clock decides when it has passed (T11).
-  const now = useNow(30_000);
 
   const [length, setLength] = useState("60");
   const [untilTime, setUntilTime] = useState("");
@@ -94,6 +101,10 @@ export function ParentFreezeCard({
   );
   const schoolFrozen = frozen.filter((d) => d.frozenBy === "school");
   const familyFrozen = frozen.filter((d) => d.frozenBy === "family");
+  // Family freezes stay out of the school day, so during it the card says
+  // when the parent can freeze instead of offering the controls.
+  const schoolEndsAt =
+    card.schoolEndsAt !== null && card.schoolEndsAt > now ? card.schoolEndsAt : null;
   const latest = (rows: typeof frozen) =>
     formatBedtimeClock(Math.max(...rows.map((d) => d.frozenUntil!)), card.timeZone);
 
@@ -192,11 +203,36 @@ export function ParentFreezeCard({
                 ? `The school froze ${name}'s BunnyPad until ${latest(schoolFrozen)}. Only the school can change that.`
                 : familyFrozen.length > 0
                   ? `${name}'s BunnyPad is frozen until ${latest(familyFrozen)}.`
-                  : `A frozen BunnyPad stays in Rabbithole behind a "frozen" screen until the time you choose. A freeze always ends by the time school starts.`}
+                  : `A frozen BunnyPad stays in Rabbithole behind a "frozen" screen until the time you choose. A freeze never runs during the school day, so one set before school ends when school starts.`}
             </Text>
           </Box>
 
-          {schoolFrozen.length === 0 && (
+          {schoolFrozen.length === 0 && schoolEndsAt !== null && (
+            <HStack gap={3} align="center" flexWrap="wrap">
+              <Text fontSize="sm" fontFamily="body" color="charcoal.600">
+                {`You can freeze ${name}'s BunnyPad after school ends at ${formatBedtimeClock(schoolEndsAt, card.timeZone)}.`}
+              </Text>
+              {familyFrozen.length > 0 && (
+                // A family freeze can still be lifted during school.
+                <Button
+                  size="sm"
+                  variant="outline"
+                  fontFamily="heading"
+                  disabled={busy}
+                  onClick={() =>
+                    void run(
+                      () => freezeNow({ scholarId, frozen: false }),
+                      "That BunnyPad couldn't be unfrozen.",
+                    )
+                  }
+                >
+                  Unfreeze
+                </Button>
+              )}
+            </HStack>
+          )}
+
+          {schoolFrozen.length === 0 && schoolEndsAt === null && (
             <HStack gap={3} align="flex-end" flexWrap="wrap">
               <Field.Root w="auto">
                 <Field.Label fontSize="sm" fontFamily="heading">

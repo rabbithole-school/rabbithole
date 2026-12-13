@@ -1514,9 +1514,6 @@ describe("program publishing", () => {
       });
 
     await expect(give()).rejects.toThrow(/has no app, and scholars can't build one/);
-    // "afterCompletion" can't open before they finish either.
-    await t.run((ctx) => ctx.db.patch(activityId, { editAccess: "afterCompletion" }));
-    await expect(give()).rejects.toThrow(/has no app/);
 
     // Once its app exists and scholars start from it, it goes out.
     const starterAppId = await t.run((ctx) =>

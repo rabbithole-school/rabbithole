@@ -20,6 +20,7 @@ import {
   Text,
   View,
 } from "react-native";
+import type { ScrollViewInstance } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { useConvexAuth } from "@convex-dev/auth/react";
 import { useQuery } from "convex/react";
@@ -85,7 +86,7 @@ type Props = {
 export function OnboardingFlow({ onDone }: Props) {
   const router = useRouter();
   const insets = useSafeAreaInsets();
-  const scrollRef = useRef<ScrollView>(null);
+  const scrollRef = useRef<ScrollViewInstance>(null);
   const [pageIndex, setPageIndex] = useState(0);
   const { isAuthenticated } = useConvexAuth();
 

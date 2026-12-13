@@ -48,6 +48,7 @@ import {
   Text,
   View,
 } from "react-native";
+import type { ScrollViewInstance } from "react-native";
 import Animated from "react-native-reanimated";
 
 import { useImageAttachment } from "@/hooks/useImageAttachment";
@@ -176,7 +177,7 @@ export function DeliverablePanel({
   const styles = useMemo(() => makeStyles(colors), [colors]);
   const [selectedArtifactId, setSelectedArtifactId] = useState<Id<"artifacts"> | null>(null);
   const [busy, setBusy] = useState(false);
-  const scrollRef = useRef<ScrollView>(null);
+  const scrollRef = useRef<ScrollViewInstance>(null);
   const scrollOffsetRef = useRef(0);
   const scrollHeightRef = useRef<number | undefined>(undefined);
   const editorYRef = useRef<number | undefined>(undefined);

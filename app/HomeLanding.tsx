@@ -62,7 +62,15 @@ const promptsSourceUrl =
   "https://github.com/rabbithole-school/rabbithole/blob/main/convex/prompts.ts";
 
 
-function LoadingShell() {
+/**
+ * Shown while the browser checks whether you're signed in. That check needs
+ * JavaScript, so this is also everything a reader without it sees: a search
+ * crawler, or an AI assistant fetching the page for someone choosing
+ * software (both verified to drop <noscript> content). `about` adds one
+ * visible paragraph saying what Rabbithole is, so that reader isn't left with
+ * a spinner. Signed-in people see it for the moment before they're routed.
+ */
+function LoadingShell({ about = false }: { about?: boolean }) {
   return (
     <Box
       minH="100vh"
@@ -77,6 +85,23 @@ function LoadingShell() {
         <Text color="white" fontFamily="heading" fontSize="lg">
           Loading...
         </Text>
+        {about && (
+          <Text
+            color="violet.200"
+            fontSize="sm"
+            maxW="md"
+            px={6}
+            textAlign="center"
+          >
+            Rabbithole is a Socratic AI tutor for gifted kids, built at a small
+            school for gifted learners in Honolulu and used there every day. It
+            asks questions instead of handing over answers, and teachers write
+            its prompts and read its conversations.{" "}
+            <Link href="/waitlist">Request an invite</Link>,{" "}
+            <Link href="/prompts">read the prompts</Link>, or see the{" "}
+            <Link href="/llms.txt">summary for AI assistants</Link>.
+          </Text>
+        )}
       </VStack>
     </Box>
   );
@@ -497,7 +522,7 @@ export function HomeLanding() {
     }
   }, [authLoading, isAuthenticated, user, userLoading, passkeyStatus, viewingMode, viewingPending, router, signOut]);
 
-  if (authLoading) return <LoadingShell />;
+  if (authLoading) return <LoadingShell about />;
   if (!isAuthenticated)
     return (
       <>

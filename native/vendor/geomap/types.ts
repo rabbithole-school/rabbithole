@@ -203,6 +203,14 @@ export interface GeoMapSpec {
    */
   hideBaseBoundaries?: boolean;
   /**
+   * SPIKE (art room display, 2026-11-23): strip a satellite or terrain base to
+   * the land itself — no labels, no modern borders, no roads (satellite drops
+   * to raw imagery). For guessing games, where any label on the map would give
+   * the answer away. Ignored on the political bases and when a
+   * historicalBasemap is set (an era already cleans the base its own way).
+   */
+  bareBase?: boolean;
+  /**
    * Curated key into lib/geomap/historicalBasemaps — the map's TIME PERIOD.
    * An era transforms every base: the political base uses the hosted era
    * style (borders + names baked in); satellite/terrain render era-cleaned

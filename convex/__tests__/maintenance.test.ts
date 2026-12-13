@@ -26,6 +26,8 @@ async function seedUser(
 }
 
 const REPRESENTATIVE_TABLES = [
+  "scholarNewWords",
+  "scholarNewWordsIngest",
   "calculatorLicenses",
   "scholarMathPlans",
   "scholarMathPlanMigrationIssues",
@@ -55,7 +57,25 @@ async function seedRepresentativePracticeRows(
     const letterSketchId = await ctx.storage.store(
       new Blob([`sketch-${scholarId}`], { type: "image/png" }),
     );
+    const newWordSessionId = await ctx.db.insert("sessions", {
+      userId: scholarId,
+      title: "Pond study",
+      isArchived: false,
+    });
     const rows = {
+      newWord: await ctx.db.insert("scholarNewWords", {
+        scholarId,
+        word: "herbivore",
+        tier: "uncommon",
+        firstUsedAt: 1,
+        sentence: "The herbivore ate the leaves.",
+        sessionId: newWordSessionId,
+      }),
+      newWordsIngest: await ctx.db.insert("scholarNewWordsIngest", {
+        scholarId,
+        ingestedThrough: 1,
+        firstWritingAt: 1,
+      }),
       calculatorLicense: await ctx.db.insert("calculatorLicenses", {
         scholarId,
         issuedAt: 1,

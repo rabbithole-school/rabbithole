@@ -462,6 +462,8 @@ describe("a simulated turn", () => {
       "get_scholar_interests",
       "get_scholar_mastery",
       "get_scholar_practice",
+      "get_scholar_reading_writing",
+      "get_scholar_recent_days",
       "get_scholar_seeds",
       "get_scholar_signals",
       "get_school_calendar",

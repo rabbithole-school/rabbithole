@@ -159,61 +159,34 @@ describe("effectiveEditAccessFor", () => {
   test("a teacher-role caller is never gated, for every policy", () => {
     for (const editAccess of ["always", "never", "afterCompletion"] as const) {
       expect(
-        effectiveEditAccessFor({
-          editAccess,
-          callerRole: "teacher",
-          hasCompletion: false,
-        }),
+        effectiveEditAccessFor({ editAccess, callerRole: "teacher" }),
       ).toBe("allowed");
     }
   });
 
   test("scholar + always → allowed", () => {
     expect(
-      effectiveEditAccessFor({
-        editAccess: "always",
-        callerRole: "scholar",
-        hasCompletion: false,
-      }),
+      effectiveEditAccessFor({ editAccess: "always", callerRole: "scholar" }),
     ).toBe("allowed");
   });
 
   test("scholar + undefined policy → allowed (the always default)", () => {
     expect(
-      effectiveEditAccessFor({
-        editAccess: undefined,
-        callerRole: "scholar",
-        hasCompletion: false,
-      }),
+      effectiveEditAccessFor({ editAccess: undefined, callerRole: "scholar" }),
     ).toBe("allowed");
   });
 
   test("scholar + never → hidden", () => {
     expect(
-      effectiveEditAccessFor({
-        editAccess: "never",
-        callerRole: "scholar",
-        hasCompletion: false,
-      }),
+      effectiveEditAccessFor({ editAccess: "never", callerRole: "scholar" }),
     ).toBe("hidden");
   });
 
-  test("scholar + afterCompletion, no completion → locked", () => {
+  test("scholar + LEGACY afterCompletion → allowed: finishing changes no rules", () => {
     expect(
       effectiveEditAccessFor({
         editAccess: "afterCompletion",
         callerRole: "scholar",
-        hasCompletion: false,
-      }),
-    ).toBe("locked");
-  });
-
-  test("scholar + afterCompletion, with completion → allowed", () => {
-    expect(
-      effectiveEditAccessFor({
-        editAccess: "afterCompletion",
-        callerRole: "scholar",
-        hasCompletion: true,
       }),
     ).toBe("allowed");
   });
@@ -224,7 +197,7 @@ describe("effectiveEditAccessFor", () => {
 // ─────────────────────────────────────────────────────────────────────────
 
 describe("resolveWorkshopPolicy", () => {
-  test("a completion under a DIFFERENT assignmentId than the session's does not unlock", async () => {
+  test("a completion under a DIFFERENT assignmentId than the session's does not count", async () => {
     const t = convexTest(schema, modules);
     const teacherId = await seedUser(t, "teacher");
     const scholarId = await seedUser(t, "scholar");
@@ -246,15 +219,19 @@ describe("resolveWorkshopPolicy", () => {
       assignmentId: otherAssignmentId,
     });
 
-    const session = (await t.run(async (ctx) => ctx.db.get(sessionId)))!;
-    const scholar = (await t.run(async (ctx) => ctx.db.get(scholarId)))!;
-    const policy = await t.run((ctx) =>
-      resolveWorkshopPolicy(ctx, { session, caller: scholar }),
-    );
-    expect(policy.effectiveEditAccess).toBe("locked");
+    expect(
+      await t.run((ctx) =>
+        scholarHasCompletedActivity(ctx, {
+          scholarId,
+          activityId,
+          assignmentId: sessionAssignmentId,
+        }),
+      ),
+    ).toBe(false);
+    expect(sessionId).toBeDefined();
   });
 
-  test("a completion under the SAME assignmentId unlocks", async () => {
+  test("a completion under the SAME assignmentId counts", async () => {
     const t = convexTest(schema, modules);
     const teacherId = await seedUser(t, "teacher");
     const scholarId = await seedUser(t, "scholar");
@@ -271,12 +248,12 @@ describe("resolveWorkshopPolicy", () => {
     });
     await seedCompletion(t, { scholarId, activityId, assignmentId });
 
-    const session = (await t.run(async (ctx) => ctx.db.get(sessionId)))!;
-    const scholar = (await t.run(async (ctx) => ctx.db.get(scholarId)))!;
-    const policy = await t.run((ctx) =>
-      resolveWorkshopPolicy(ctx, { session, caller: scholar }),
-    );
-    expect(policy.effectiveEditAccess).toBe("allowed");
+    expect(
+      await t.run((ctx) =>
+        scholarHasCompletedActivity(ctx, { scholarId, activityId, assignmentId }),
+      ),
+    ).toBe(true);
+    expect(sessionId).toBeDefined();
   });
 
   test("a session without an assignmentId accepts ANY completion of the activity", async () => {
@@ -296,14 +273,7 @@ describe("resolveWorkshopPolicy", () => {
       assignmentId: someAssignmentId,
     });
 
-    const session = (await t.run(async (ctx) => ctx.db.get(sessionId)))!;
-    const scholar = (await t.run(async (ctx) => ctx.db.get(scholarId)))!;
-    const policy = await t.run((ctx) =>
-      resolveWorkshopPolicy(ctx, { session, caller: scholar }),
-    );
-    expect(policy.effectiveEditAccess).toBe("allowed");
-
-    // Cross-checked against the lower-level helper directly.
+    expect(sessionId).toBeDefined();
     expect(
       await t.run((ctx) =>
         scholarHasCompletedActivity(ctx, {
@@ -313,6 +283,28 @@ describe("resolveWorkshopPolicy", () => {
         }),
       ),
     ).toBe(true);
+  });
+
+  test("a LEGACY afterCompletion activity reads as always: Edit open before any completion", async () => {
+    const t = convexTest(schema, modules);
+    const teacherId = await seedUser(t, "teacher");
+    const scholarId = await seedUser(t, "scholar");
+    const { activityId } = await seedVibecodeActivity(
+      t,
+      teacherId,
+      "afterCompletion",
+    );
+    const sessionId = await seedSession(t, { userId: scholarId, activityId });
+
+    const session = (await t.run(async (ctx) => ctx.db.get(sessionId)))!;
+    const scholar = (await t.run(async (ctx) => ctx.db.get(scholarId)))!;
+    const policy = await t.run((ctx) =>
+      resolveWorkshopPolicy(ctx, { session, caller: scholar }),
+    );
+    expect(policy).toEqual({
+      editAccess: "always",
+      effectiveEditAccess: "allowed",
+    });
   });
 
   test("a session without an activity → allowed", async () => {
@@ -338,13 +330,6 @@ describe("resolveTurnMode", () => {
     expect(resolveTurnMode("edit", "allowed")).toEqual({
       mode: "edit",
       thread: "designer",
-    });
-  });
-
-  test("requested edit + locked → play/tutor", () => {
-    expect(resolveTurnMode("edit", "locked")).toEqual({
-      mode: "play",
-      thread: "tutor",
     });
   });
 
@@ -451,7 +436,7 @@ describe("api.sessions.sendMessage thread stamping", () => {
     expect(assistant.thread).toBe("tutor");
   });
 
-  test("afterCompletion: before completion, mode 'edit' → tutor; after completion, mode 'edit' → designer", async () => {
+  test("LEGACY afterCompletion: mode 'edit' → designer before any completion", async () => {
     const t = convexTest(schema, modules);
     const teacherId = await seedUser(t, "teacher");
     const scholarId = await seedUser(t, "scholar");
@@ -465,25 +450,12 @@ describe("api.sessions.sendMessage thread stamping", () => {
 
     await asScholar.mutation(api.sessions.sendMessage, {
       sessionId,
-      message: "before completion",
+      message: "before sending",
       mode: "edit",
     });
-    let messages = await messagesFor(t, sessionId);
-    let user = messages.filter((m) => m.role === "user").at(-1)!;
-    let assistant = messages.filter((m) => m.role === "assistant").at(-1)!;
-    expect(user.thread).toBe("tutor");
-    expect(assistant.thread).toBe("tutor");
-
-    await seedCompletion(t, { scholarId, activityId });
-
-    await asScholar.mutation(api.sessions.sendMessage, {
-      sessionId,
-      message: "after completion",
-      mode: "edit",
-    });
-    messages = await messagesFor(t, sessionId);
-    user = messages.filter((m) => m.role === "user").at(-1)!;
-    assistant = messages.filter((m) => m.role === "assistant").at(-1)!;
+    const messages = await messagesFor(t, sessionId);
+    const user = messages.filter((m) => m.role === "user").at(-1)!;
+    const assistant = messages.filter((m) => m.role === "assistant").at(-1)!;
     expect(user.thread).toBe("designer");
     expect(assistant.thread).toBe("designer");
   });
@@ -604,7 +576,7 @@ describe("api.sessions.getWithMessages editAccess surfacing", () => {
     expect(result.session.effectiveEditAccess).toBe("hidden");
   });
 
-  test("scholar on an 'afterCompletion' activity: locked, then allowed once completed", async () => {
+  test("scholar on a LEGACY 'afterCompletion' activity: reads as always, Edit open", async () => {
     const t = convexTest(schema, modules);
     const teacherId = await seedUser(t, "teacher");
     const scholarId = await seedUser(t, "scholar");
@@ -616,18 +588,11 @@ describe("api.sessions.getWithMessages editAccess surfacing", () => {
     const sessionId = await seedSession(t, { userId: scholarId, activityId });
     const asScholar = await withUser(t, scholarId);
 
-    const before = await asScholar.query(api.sessions.getWithMessages, {
+    const view = await asScholar.query(api.sessions.getWithMessages, {
       id: sessionId,
     });
-    expect(before.session.editAccess).toBe("afterCompletion");
-    expect(before.session.effectiveEditAccess).toBe("locked");
-
-    await seedCompletion(t, { scholarId, activityId });
-
-    const after = await asScholar.query(api.sessions.getWithMessages, {
-      id: sessionId,
-    });
-    expect(after.session.effectiveEditAccess).toBe("allowed");
+    expect(view.session.editAccess).toBe("always");
+    expect(view.session.effectiveEditAccess).toBe("allowed");
   });
 
   test("a teacher viewing the same 'never' session: allowed", async () => {
@@ -1094,13 +1059,28 @@ describe("api.activities editAccess persistence", () => {
 
     await asTeacher.mutation(api.activities.update, {
       id: activityId,
-      editAccess: "afterCompletion",
+      editAccess: "never",
     });
 
     const activity = await asTeacher.query(api.activities.get, {
       id: activityId,
     });
-    expect(activity?.editAccess).toBe("afterCompletion");
+    expect(activity?.editAccess).toBe("never");
+  });
+
+  test("the retired afterCompletion is refused on write", async () => {
+    const t = convexTest(schema, modules);
+    const teacherId = await seedUser(t, "teacher");
+    const { activityId } = await seedVibecodeActivity(t, teacherId, "always");
+    const asTeacher = await withUser(t, teacherId);
+
+    await expect(
+      asTeacher.mutation(api.activities.update, {
+        id: activityId,
+        // @ts-expect-error the validator no longer accepts it
+        editAccess: "afterCompletion",
+      }),
+    ).rejects.toThrow();
   });
 });
 
@@ -1200,7 +1180,7 @@ describe("api.artifacts.scholarUpdate edit gate", () => {
 // ─────────────────────────────────────────────────────────────────────────
 
 describe("review follow-ups", () => {
-  test("a truly BARE completion row (no assignmentId, no session) does NOT unlock a session that has one", async () => {
+  test("a truly BARE completion row (no assignmentId, no session) does NOT count for a session that has one", async () => {
     const t = convexTest(schema, modules);
     const teacherId = await seedUser(t, "teacher");
     const scholarId = await seedUser(t, "scholar");
@@ -1215,17 +1195,18 @@ describe("review follow-ups", () => {
       activityId,
       assignmentId,
     });
-    // A bare self-mark (no assignment scope) must not buy Edit in an
+    // A bare self-mark (no assignment scope) must not count in an
     // assignment-scoped run.
     await seedCompletion(t, { scholarId, activityId });
-    const asScholar = await withUser(t, scholarId);
-    const data = await asScholar.query(api.sessions.getWithMessages, {
-      id: sessionId,
-    });
-    expect(data.session.effectiveEditAccess).toBe("locked");
+    expect(sessionId).toBeDefined();
+    expect(
+      await t.run((ctx) =>
+        scholarHasCompletedActivity(ctx, { scholarId, activityId, assignmentId }),
+      ),
+    ).toBe(false);
   });
 
-  test("a completion in assignment A does not unlock the same activity's session in assignment B", async () => {
+  test("a completion in assignment A does not count for the same activity's session in assignment B", async () => {
     const t = convexTest(schema, modules);
     const teacherId = await seedUser(t, "teacher");
     const scholarId = await seedUser(t, "scholar");
@@ -1250,7 +1231,7 @@ describe("review follow-ups", () => {
         completedAt: Date.now(),
       }),
     );
-    // A DIFFERENT run of the same activity (assignment B) stays locked.
+    // A DIFFERENT run of the same activity (assignment B) does not count it.
     const sessionInB = await seedSession(t, {
       userId: scholarId,
       activityId,
@@ -1265,7 +1246,7 @@ describe("review follow-ups", () => {
         }),
       ),
     ).toBe(false);
-    // The session that IS in assignment A unlocks from that session-scoped row.
+    // The session that IS in assignment A counts that session-scoped row.
     expect(
       await t.run((ctx) =>
         scholarHasCompletedActivity(ctx, {
@@ -1275,16 +1256,7 @@ describe("review follow-ups", () => {
         }),
       ),
     ).toBe(true);
-
-    const asScholar = await withUser(t, scholarId);
-    const dataB = await asScholar.query(api.sessions.getWithMessages, {
-      id: sessionInB,
-    });
-    expect(dataB.session.effectiveEditAccess).toBe("locked");
-    const dataA = await asScholar.query(api.sessions.getWithMessages, {
-      id: sessionInA,
-    });
-    expect(dataA.session.effectiveEditAccess).toBe("allowed");
+    expect(sessionInB).toBeDefined();
   });
 
   test("sendMessage returns the effective mode so a clamped client snaps before the stream", async () => {
@@ -1549,13 +1521,6 @@ describe("workshopOpeningFor", () => {
     });
   });
 
-  test("teacher rehearsal of a starter + afterCompletion app: Play", () => {
-    expect(
-      workshopOpeningFor({ ...rehearsal, editAccess: "afterCompletion" })
-        .defaultMode,
-    ).toBe("play");
-  });
-
   test("a starter + never app with a hand-off brief is a rehearsal, not a build", () => {
     expect(
       workshopOpeningFor({
@@ -1661,10 +1626,12 @@ describe("api.sessions.getWithMessages workshop opening (TRA-477)", () => {
     expect(session.teacherEditOverride).toBe(true);
   });
 
-  test("afterCompletion starter rehearsal: opens in Play", async () => {
+  test("LEGACY afterCompletion starter rehearsal: opens like a Build app", async () => {
     const t = convexTest(schema, modules);
-    const session = await seedRehearsal(t, "afterCompletion", true);
-    expect(session.defaultWorkshopMode).toBe("play");
+    const legacy = await seedRehearsal(t, "afterCompletion", true);
+    const build = await seedRehearsal(t, "always", true);
+    expect(legacy.defaultWorkshopMode).toBe(build.defaultWorkshopMode);
+    expect(legacy.teacherEditOverride).toBe(false);
   });
 
   test("no starter (teacher building it): opens in Edit", async () => {

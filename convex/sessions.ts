@@ -7,7 +7,7 @@ import {
   sessionModeForActivity,
   type ActivityKind,
 } from "../lib/activityKinds";
-import { authedQuery, authedMutation, teacherMutation, teacherQuery } from "./lib/customFunctions";
+import { authedQuery, authedMutation, teacherMutation } from "./lib/customFunctions";
 import {
   hasCurriculumRunAccess,
   requireRunnableUnit,
@@ -74,7 +74,6 @@ import {
   levelsPromptLine,
   readLevelValidator,
   resolveEffectiveLevels,
-  talkLevelOf,
 } from "./lib/readingLevels";
 import {
   institutionPromptProfileForScholar,
@@ -88,7 +87,6 @@ import {
   isLiveEntry,
   resolveScholarWorkSubject,
   scholarTimetableContext,
-  timeZoneForAssignment,
 } from "./assignments";
 import {
   hasReadableOfflineHomeworkContent,
@@ -117,6 +115,7 @@ import {
   requireUnitInLearnerInstitution,
 } from "./lib/scholarEnrollment";
 import { requireUnitAccessForUser } from "./lib/unitAccess";
+import { freePlayLineage } from "./lib/freePlayLineage";
 import { TIME_LIMIT_WRAP_GUIDANCE } from "./lib/tutorClosingGuidance";
 import { appendWhisper } from "./lib/teacherWhisper";
 import { retireClearedReceipts } from "./whisperReceipts";
@@ -172,10 +171,12 @@ import {
 import {
   endedWorkMode,
   isBuiltAppSession,
+  sessionSentApp,
   startedWorkMode,
   type AssignmentWithSchedule,
 } from "./lib/homeOrigin";
 import { rehearsalBuildRequest } from "./lib/appActivity";
+import { flushObserverRun } from "./analysisHelpers";
 import { missionTitleFromGate } from "./lib/mission";
 import {
   assertProposalIsOpen,
@@ -589,11 +590,10 @@ export const openOfflineHomework = authedMutation({
     const now = Date.now();
     // Homework, or an open-until give: the scholar's own-time work. Offline
     // work given "In that class" is the teacher's to run.
-    const timeZone = await timeZoneForAssignment(ctx, assignment);
     const entry = (await readSchedule(ctx, assignment)).find(
       (candidate) =>
         String(candidate.activityId) === String(args.activityId) &&
-        isOnOwnTime(candidate, timeZone) &&
+        isOnOwnTime(candidate) &&
         isLiveEntry(candidate, now) &&
         entryTargetsScholar(candidate, ownerUserId),
     );
@@ -975,6 +975,20 @@ export const finishedForScholar = authedQuery({
         if (!(await hasRealDocument(session._id))) continue;
         finished.push({ session, finishedKind: "ended", questRetracted: false });
         continue;
+      }
+      // An app the scholar sent to their teacher stays under Apps on Home
+      // (scholarPlate's Apps-only row), never here as "Completed": sending
+      // changes no rules. Only while its assignment still reaches them, as
+      // the plate requires; otherwise it lists here as before.
+      if (session.assignmentId && (await sessionSentApp(ctx, session))) {
+        const assignment = await assignmentFor(session.assignmentId);
+        if (
+          assignment &&
+          !assignment.archivedAt &&
+          assignment.scholarIds.some((id) => String(id) === String(targetUserId))
+        ) {
+          continue;
+        }
       }
       // Only when the plate has actually dropped the row (no next incomplete
       // activity in the unit for this caller's surface); otherwise the session
@@ -2625,6 +2639,7 @@ export const markActivityComplete = teacherMutation({
       activityCompletedAt: args.complete ? Date.now() : undefined,
       activityCompletionMessageId: undefined,
     });
+    if (args.complete) await flushObserverRun(ctx, args.sessionId);
   },
 });
 
@@ -2651,6 +2666,8 @@ export const archive = authedMutation({
       return;
     }
     await ctx.db.patch(args.id, { isArchived: true });
+    // Putting a session away ends it: read what is unread now.
+    await flushObserverRun(ctx, args.id);
   },
 });
 
@@ -2665,8 +2682,13 @@ export const finishOpenExploration = internalMutation({
   args: { sessionId: v.id("sessions") },
   handler: async (ctx, args) => {
     const session = await ctx.db.get(args.sessionId);
-    if (!session || session.activityId || session.isArchived) return;
-    await ctx.db.patch(args.sessionId, { isArchived: true });
+    if (!session) return;
+    if (!session.activityId && !session.isArchived) {
+      await ctx.db.patch(args.sessionId, { isArchived: true });
+    }
+    // Wrap up ends the session: read any turn nobody has read yet. (A Wrap up
+    // that already has growth lines runs no read of its own.)
+    await flushObserverRun(ctx, args.sessionId);
   },
 });
 
@@ -2768,62 +2790,6 @@ export const restoreApp = authedMutation({
     return await setTeacherArchive(ctx, args.id, "restore");
   },
 });
-
-// One scholar's free-play lineage is tiny (prod 2026-10-17: one copy, no
-// copy-of-a-copy); these bounds only stop a corrupt chain from running away.
-const FREE_PLAY_LINEAGE_MAX_HOPS = 20;
-const FREE_PLAY_LINEAGE_MAX_SESSIONS = 200;
-
-/**
- * The whole free-play lineage of `session`: walk `freePlayOf` up to the root,
- * then every session of the same scholar that chains back down to it (via
- * the by_free_play_of index). Root first. Archiving only one copy would leave
- * the same app playable in its source (or vice versa), so archive/restore
- * always act on all of them.
- */
-export async function freePlayLineage(
-  ctx: { db: QueryCtx["db"] },
-  session: Doc<"sessions">,
-): Promise<Doc<"sessions">[]> {
-  const root = await freePlayRoot(ctx, session);
-  const lineage: Doc<"sessions">[] = [root];
-  const inLineage = new Set<string>([String(root._id)]);
-  for (
-    let i = 0;
-    i < lineage.length && lineage.length < FREE_PLAY_LINEAGE_MAX_SESSIONS;
-    i++
-  ) {
-    const copies = await ctx.db
-      .query("sessions")
-      .withIndex("by_free_play_of", (q) => q.eq("freePlayOf", lineage[i]._id))
-      .take(FREE_PLAY_LINEAGE_MAX_SESSIONS);
-    for (const copy of copies) {
-      if (copy.userId !== session.userId) continue;
-      if (inLineage.has(String(copy._id))) continue;
-      inLineage.add(String(copy._id));
-      lineage.push(copy);
-    }
-  }
-  return lineage;
-}
-
-/** The root of `session`'s free-play lineage: `freePlayOf` walked up while it
- *  stays the same scholar's. */
-export async function freePlayRoot(
-  ctx: { db: QueryCtx["db"] },
-  session: Doc<"sessions">,
-): Promise<Doc<"sessions">> {
-  let root = session;
-  const seen = new Set<string>([String(root._id)]);
-  for (let hop = 0; hop < FREE_PLAY_LINEAGE_MAX_HOPS && root.freePlayOf; hop++) {
-    const parent = await ctx.db.get(root.freePlayOf);
-    if (!parent || parent.userId !== session.userId) break;
-    if (seen.has(String(parent._id))) break;
-    seen.add(String(parent._id));
-    root = parent;
-  }
-  return root;
-}
 
 async function setTeacherArchive(
   ctx: MutationCtx & { user: Doc<"users"> },
@@ -3888,11 +3854,11 @@ export const questFromParkedIdea = authedMutation({
 });
 
 /**
- * "Build it now" (TRA-519 B2): keep building a finished APP activity's app,
- * starting from a parked idea. One session, one app: the scholar carries on in
- * the assignment session itself, where the builder's contract steering treats
- * the gate as met and the scholar makes the rules (prompts.ts
- * buildDesignerContractSteering, SCHOLAR_RULES_STEERING). Owner only;
+ * "Build it now" (TRA-519 B2): keep building an APP activity's app, starting
+ * from a parked idea, whether or not the scholar has sent it to the teacher.
+ * One session, one app: the scholar carries on in the assignment session
+ * itself, under the same contract steering as every other build turn
+ * (prompts.ts buildDesignerContractSteering). Owner only;
  * eligibility is the one derivation in lib/freePlay.ts, which getWithMessages
  * also exposes as `freePlayEligible`. `idea` moves to the front of the lot.
  *
@@ -4378,162 +4344,6 @@ export const startActivityKickoff = authedMutation({
       streamId,
       assistantMsgId,
       sessionId: args.sessionId,
-    };
-  },
-});
-
-/**
- * List all active (non-archived) sessions grouped by unitId.
- * Used by teacher Activity View to show which scholars are working on which units.
- */
-export const listActiveByUnit = teacherQuery({
-  args: {},
-  handler: async (ctx) => {
-    // Get all non-archived, non-test-drive, non-offline sessions (offline
-    // sessions are scanned-deliverable containers with no live session).
-    // TODO: add isTestDrive to a composite index once volume warrants it.
-    const allSessions = (await ctx.db
-      .query("sessions")
-      .filter((q) => q.eq(q.field("isArchived"), false))
-      .collect())
-      .filter((session) => !session.isTestDrive && !session.isOffline);
-
-    // Group by unitId
-    const byUnit = new Map<string, typeof allSessions>();
-    const unassigned: typeof allSessions = [];
-    for (const session of allSessions) {
-      if (session.unitId) {
-        const key = String(session.unitId);
-        if (!byUnit.has(key)) byUnit.set(key, []);
-        byUnit.get(key)!.push(session);
-      } else {
-        unassigned.push(session);
-      }
-    }
-
-    // Resolve each unit group
-    const unitGroups = await Promise.all(
-      Array.from(byUnit.entries()).map(async ([unitIdStr, sessions]) => {
-        const unitId = unitIdStr as Id<"units">;
-        const unit = await ctx.db.get(unitId);
-        if (!unit) return null;
-
-        const process = unit.processId
-          ? await ctx.db.get(unit.processId)
-          : null;
-
-        const scholars = await Promise.all(
-          sessions.map(async (session) => {
-            const scholar = await ctx.db.get(session.userId);
-            // Get process state
-            const procState = await ctx.db
-              .query("processState")
-              .withIndex("by_session", (q) => q.eq("sessionId", session._id))
-              .first();
-
-            return {
-              scholarId: session.userId,
-              sessionId: session._id,
-              sessionCreatedAt: session._creationTime,
-              name: scholar?.name ?? null,
-              image: scholar?.image ?? null,
-              readingLevel: talkLevelOf(scholar?.readingLevel),
-              dateOfBirth: scholar?.dateOfBirth ?? null,
-              pulseScore: session.pulseScore ?? null,
-              lastMessageAt: session.lastMessageAt ?? null,
-              lastMessageContent: session.lastMessagePreview ?? null,
-              lastMessageRole: session.lastMessageRole ?? null,
-              processStep: procState?.currentStep ?? null,
-              sessionTitle: session.title,
-              analysisSummary: session.analysisSummary ?? null,
-              assignmentId: session.assignmentId
-                ? String(session.assignmentId)
-                : null,
-              activityCompletedAt: session.activityCompletedAt ?? null,
-            };
-          })
-        );
-
-        return {
-          unitId: unit._id,
-          unitTitle: unit.title,
-          unitEmoji: unit.emoji ?? null,
-          unitDescription: unit.description ?? null,
-          processId: unit.processId ?? null,
-          process: process
-            ? {
-                title: process.title,
-                emoji: process.emoji ?? null,
-                steps: process.steps,
-              }
-            : null,
-          durationMinutes: unit.durationMinutes ?? null,
-          scholars,
-        };
-      })
-    );
-
-    // Resolve unassigned scholars (sessions with no unit)
-    const unassignedScholars = await Promise.all(
-      unassigned.map(async (session) => {
-        const scholar = await ctx.db.get(session.userId);
-        return {
-          scholarId: session.userId,
-          sessionId: session._id,
-          sessionCreatedAt: session._creationTime,
-          name: scholar?.name ?? null,
-          image: scholar?.image ?? null,
-          readingLevel: talkLevelOf(scholar?.readingLevel),
-          dateOfBirth: scholar?.dateOfBirth ?? null,
-          pulseScore: session.pulseScore ?? null,
-          lastMessageAt: session.lastMessageAt ?? null,
-          lastMessageContent: session.lastMessagePreview ?? null,
-          lastMessageRole: session.lastMessageRole ?? null,
-          processStep: null,
-          sessionTitle: session.title,
-          analysisSummary: session.analysisSummary ?? null,
-          assignmentId: session.assignmentId
-            ? String(session.assignmentId)
-            : null,
-          activityCompletedAt: session.activityCompletedAt ?? null,
-        };
-      })
-    );
-
-    // Include scholars with no active sessions at all
-    const allScholars = await ctx.db
-      .query("users")
-      .withIndex("by_role", (q) => q.eq("role", ROLES.SCHOLAR))
-      .collect();
-    const scholarsWithSessions = new Set(
-      allSessions.map((session) => String(session.userId)),
-    );
-    const noSessionScholars = allScholars
-      .filter((s) => !scholarsWithSessions.has(String(s._id)))
-      .map((s) => ({
-        scholarId: s._id,
-        sessionId: "" as Id<"sessions">, // placeholder — no session yet
-        sessionCreatedAt: s._creationTime,
-        name: s.name ?? null,
-        image: s.image ?? null,
-        readingLevel: talkLevelOf(s.readingLevel),
-        dateOfBirth: s.dateOfBirth ?? null,
-        pulseScore: null,
-        lastMessageAt: null,
-        lastMessageContent: null,
-        lastMessageRole: null,
-        processStep: null,
-        sessionTitle: "",
-        analysisSummary: null,
-        assignmentId: null,
-        activityCompletedAt: null,
-      }));
-
-    return {
-      unitGroups: unitGroups.filter(
-        (g): g is NonNullable<typeof g> => g !== null
-      ),
-      unassigned: { scholars: [...unassignedScholars, ...noSessionScholars] },
     };
   },
 });

@@ -71,6 +71,7 @@ import { makePracticePoolTools } from "./practicePoolTools";
 import { makePracticeSkillTreeTools } from "./practiceSkillTreeTools";
 import { makeMathPlanTools } from "./mathPlanTools";
 import { makeCodeItTools } from "./codeItTools";
+import { makeQuestOfferTools } from "./questOfferTools";
 import { makeMasterScheduleTools } from "./masterScheduleTools";
 import { makeExternalAppsTools } from "./externalAppsTools";
 import { makeAuditLogTools } from "./auditLogTools";
@@ -357,6 +358,9 @@ export async function assembleCurriculumTools(
     hasSchoolOperationsAccess,
     allowedScholarIds,
     institutionScope,
+    // A connector client holds its files itself: it gets a one-time upload
+    // link (convex/mcpUploads.ts) instead of a turn attachment.
+    fileIntake: transport === "mcp" ? "uploadLink" : "attached",
   });
   const healthRecordTools = await makeHealthRecordTools(ctx, emit, {
     role,
@@ -480,6 +484,14 @@ export async function assembleCurriculumTools(
   // tied to an Algebra 2 skill) — the same teacher/admin audience and scholar
   // lens as the Math-plan tools.
   const codeItTools = await makeCodeItTools(ctx, emit, {
+    role,
+    callerUserId,
+    allowedScholarIds,
+  });
+  // A teacher's Quest offer (offer_scholar_quest: one Quest the scholar makes,
+  // arriving approved with the teacher as advisor) — the same teacher/admin
+  // audience and scholar lens; spread with the other Quest tools below.
+  const questOfferTools = await makeQuestOfferTools(ctx, emit, {
     role,
     callerUserId,
     allowedScholarIds,
@@ -904,99 +916,15 @@ export async function assembleCurriculumTools(
     },
   });
 
-  const createScholarQuestTool = betaTool({
-    name: "create_scholar_quest",
-    description:
-      "Create a QUEST — an independent study owned by ONE scholar. This is NOT the general unit-creation tool; use create_unit for anything a class, cohort, pod, or group will do. Ownership is real and visible: the unit becomes that scholar's personal property (teacherId and authorScholarId are both set to them), it is hidden from every other scholar's unit picker, and it gets an automatic \"<title> — completed\" badge. Only reach for it when the teacher explicitly asks for a Quest (independent study) for one named scholar (e.g., \"set Maya up with her own Word Detective study\"). Having a scholar's page open, or naming the cohort a unit is for, is NOT such a request. Idempotent by (scholarName, title) — if a unit with the same title already exists for this scholar, returns the existing unitId without creating a duplicate. OUTCOME — tell the teacher exactly what the scholar will see: creating a quest leaves it DORMANT — it appears as a not-started card on the scholar's Home and on the teacher Quests board, but it is NOT an invitation star on their Sky (use offer_scholar_quest for that), and it is an empty container with nothing inside to do until you add lessons with create_scholar_lesson. A complete setup is usually create → populate → offer; if the teacher's ask is ambiguous (e.g. \"add these to X's quests\"), ask which they want, and always end by stating the visibility outcome in these terms. If you create one by mistake, clean it up with delete_empty_unit rather than leaving it on the scholar's board.",
-    inputSchema: {
-      type: "object" as const,
-      properties: {
-        scholarName: {
-          type: "string" as const,
-          description: "The scholar's name (case-insensitive partial match)",
-        },
-        title: {
-          type: "string" as const,
-          description: "Unit title (e.g., \"Word Detective\", \"Fractions Deep Dive\")",
-        },
-        emoji: {
-          type: "string" as const,
-          description: "Optional emoji to represent the unit in the UI",
-        },
-        description: {
-          type: "string" as const,
-          description: "Short description of what this unit is about",
-        },
-        bigIdea: {
-          type: "string" as const,
-          description: "The enduring big idea of the unit (PCM curriculum field)",
-        },
-        essentialQuestions: {
-          type: "array" as const,
-          items: { type: "string" as const },
-          description: "Essential questions driving inquiry",
-        },
-        enduringUnderstandings: {
-          type: "array" as const,
-          items: { type: "string" as const },
-          description: "Enduring understandings scholars should take away",
-        },
-        subject: {
-          type: "string" as const,
-          description: "Broad subject (e.g., \"Language Arts\", \"Mathematics\")",
-        },
-        gradeLevel: {
-          type: "string" as const,
-          description: "Grade level (e.g., \"3\", \"K-2\")",
-        },
-      },
-      required: ["scholarName", "title"] as const,
-    },
-    run: async (input) => {
-      const scholar = await resolveScholar(input.scholarName);
-      if (!scholar) return `No scholar found matching "${input.scholarName}".`;
-      const result = await ctx.runMutation(
-        internal.teacherAide.createScholarQuest,
-        {
-          scholarId: scholar.id as Id<"users">,
-          authorId: callerUserId,
-          title: input.title,
-          emoji: input.emoji,
-          description: input.description,
-          bigIdea: input.bigIdea,
-          essentialQuestions: input.essentialQuestions,
-          enduringUnderstandings: input.enduringUnderstandings,
-          subject: input.subject,
-          gradeLevel: input.gradeLevel,
-        },
-      );
-      emit({
-        toolComplete: {
-          name: "create_scholar_quest",
-          result: result.existed
-            ? `Quest "${input.title}" already exists for ${scholar.name}`
-            : `Created quest "${input.title}" for ${scholar.name}`,
-        },
-      });
-      return JSON.stringify({
-        unitId: result.unitId,
-        existed: result.existed,
-        scholarName: scholar.name,
-        title: input.title,
-        url: withBase(linkBase, unitPath(result.unitId)),
-      });
-    },
-  });
-
   // General curriculum unit (NOT scholar-scoped) — the Curriculum landing's
   // generative entry point ("describe a unit and I'll build it"). The unit
   // appears in the general curriculum index for every teacher, owned by the
-  // caller. Use create_scholar_quest instead only when a unit should be
-  // private to one scholar's independent study.
+  // caller. A Quest for one scholar is not a unit the bot builds: it is
+  // offer_scholar_quest (lib/questOfferTools.ts).
   const createUnitTool = betaTool({
     name: "create_unit",
     description:
-      "Create a new GENERAL curriculum unit (visible to all teachers in the curriculum index, owned by you). THIS IS THE DEFAULT unit-creation tool: use it whenever a teacher describes a unit they want to build, including every unit meant for a class, cohort, pod, or group — translate their description into a real unit. Idempotent by title for this author — re-running with the same title returns the existing unitId instead of duplicating. A new unit is UNPUBLISHED: teachers see it, scholars do not, until it is given (give publishes it) or published with publish_unit. Always set subject to the broad school subject the unit teaches; if the teacher didn't say, infer it from the topic. IMPORTANT: a unit is an empty container; after creating it, populate it with create_scholar_lesson (pass the returned unitId) — or tell the teacher to open the unit and keep designing with the unit's Curriculum Bot. Use create_scholar_quest instead ONLY when the teacher explicitly asks for a Quest (independent study) owned by one named scholar.",
+      "Create a new GENERAL curriculum unit (visible to all teachers in the curriculum index, owned by you). THIS IS THE DEFAULT unit-creation tool: use it whenever a teacher describes a unit they want to build, including every unit meant for a class, cohort, pod, or group — translate their description into a real unit. Idempotent by title for this author — re-running with the same title returns the existing unitId instead of duplicating. A new unit is UNPUBLISHED: teachers see it, scholars do not, until it is given (give publishes it) or published with publish_unit. Always set subject to the broad school subject the unit teaches; if the teacher didn't say, infer it from the topic. IMPORTANT: a unit is an empty container; after creating it, populate it with create_scholar_lesson (pass the returned unitId) — or tell the teacher to open the unit and keep designing with the unit's Curriculum Bot. A Quest for one named scholar is not built here: offer_scholar_quest makes the whole Quest.",
     inputSchema: {
       type: "object" as const,
       properties: {
@@ -1107,22 +1035,24 @@ export async function assembleCurriculumTools(
     },
   });
 
-  // SELF-UNDO for a unit created by mistake — above all a `create_scholar_quest`
-  // call that should have been `create_unit`, which leaves a stray Quest on a
-  // real child's board (prod, 2026-07-31). Intentionally EMPTY-ONLY: the
-  // backing mutation refuses a unit with any lesson, assignment, session,
-  // completion, or badge, so this can never cascade away real work.
+  // SELF-UNDO for a unit created by mistake. The prod case that motivated it
+  // (2026-07-31) was a per-scholar Quest unit that should have been a
+  // `create_unit`, left on a real child's board; that tool is gone (Quests
+  // are offer_scholar_quest now), and the undo stays for create_unit.
+  // Intentionally EMPTY-ONLY: the backing mutation refuses a unit with any
+  // lesson, assignment, session, completion, badge or Quest offer, so this
+  // can never cascade away real work.
   const deleteEmptyUnitTool = betaTool({
     name: "delete_empty_unit",
     description:
-      "Delete an EMPTY unit — your undo for a unit created by mistake, above all a create_scholar_quest call that should have been create_unit (that mistake leaves a stray Quest sitting on a real child's board, so clean it up rather than abandoning it). Refuses unless the unit is genuinely untouched: any lesson, assignment, session, completion, earned badge, offer seed, or recorded review blocks the delete, and the unit must be archived (or, for a quest that was offered to a scholar, retracted) instead. Deletion is permanent and not reversible. Use it freely and immediately to take back a unit YOU just created in this conversation; for anything the teacher authored, name the exact unit and get an explicit yes first.",
+      "Delete an EMPTY unit — your undo for a unit created by mistake (for example a create_unit you made twice, or one the teacher didn't want). Refuses unless the unit is genuinely untouched: any lesson, assignment, session, completion, earned badge, offer seed, Quest offer or proposal, or recorded review blocks the delete, and the unit must be archived (or, for a scholar's Quest, retracted with retract_scholar_quest) instead. Deletion is permanent and not reversible. Use it freely and immediately to take back a unit YOU just created in this conversation; for anything the teacher authored, name the exact unit and get an explicit yes first.",
     inputSchema: {
       type: "object" as const,
       properties: {
         unitId: {
           type: "string" as const,
           description:
-            "The unit's id — normally the one a create_unit / create_scholar_quest call just returned to you.",
+            "The unit's id — normally the one a create_unit call just returned to you.",
         },
       },
       required: ["unitId"] as const,
@@ -1324,7 +1254,7 @@ export async function assembleCurriculumTools(
   const createScholarLessonTool = betaTool({
     name: "create_scholar_lesson",
     description:
-      "Create a lesson inside a unit. Provide EITHER a direct unitId (returned from create_unit or create_scholar_quest) OR a unitTitle + scholarName pair that will be resolved to a scholar-scoped unit. Idempotent by (unitId, title) — if a lesson with the same title already exists under this unit, returns the existing lessonId without creating a duplicate. Strand is an OPTIONAL pedagogical tag (core = main concept, connections = interdisciplinary links, practice = application, identity = reflection / ownership) — omit it if the lesson doesn't cleanly fit one. Lessons form one freely-ordered list. When creating multiple lessons for the same unit, ALWAYS pass each lesson's zero-based position in the intended curriculum sequence (0, 1, 2, ...) because tool calls may run in parallel. Without position, a new lesson appends. If position is already occupied, the lesson inserts there and shifts the consecutive occupied slots after it by one — but when the unit ALREADY has lessons, prefer positions continuing after the existing ones (existing count, +1, +2, ...): parallel insert-at into occupied slots can land relative to pre-existing lessons in arrival order.",
+      "Create a lesson inside a unit. Provide EITHER a direct unitId (returned from create_unit) OR a unitTitle + scholarName pair that will be resolved to a scholar-scoped unit. Idempotent by (unitId, title) — if a lesson with the same title already exists under this unit, returns the existing lessonId without creating a duplicate. Strand is an OPTIONAL pedagogical tag (core = main concept, connections = interdisciplinary links, practice = application, identity = reflection / ownership) — omit it if the lesson doesn't cleanly fit one. Lessons form one freely-ordered list. When creating multiple lessons for the same unit, ALWAYS pass each lesson's zero-based position in the intended curriculum sequence (0, 1, 2, ...) because tool calls may run in parallel. Without position, a new lesson appends. If position is already occupied, the lesson inserts there and shifts the consecutive occupied slots after it by one — but when the unit ALREADY has lessons, prefer positions continuing after the existing ones (existing count, +1, +2, ...): parallel insert-at into occupied slots can land relative to pre-existing lessons in arrival order.",
     inputSchema: {
       type: "object" as const,
       properties: {
@@ -1773,65 +1703,10 @@ export async function assembleCurriculumTools(
     },
   });
 
-  const offerScholarQuestTool = betaTool({
-    name: "offer_scholar_quest",
-    description:
-      "Offer a quest to a scholar — plants the invitation star on their Sky/Home pointing at an existing unit (state becomes `offered`; the scholar taps the star to begin). This is the step that makes a quest VISIBLE AS AN INVITATION: create_scholar_quest alone leaves a quest dormant (a not-started card, no star). Idempotent per (scholar, unit) — re-offering while an offer is open returns the existing star. Needs the unit id (from create_scholar_quest, list_units, or a scholar read) plus the scholar's name.",
-    inputSchema: {
-      type: "object" as const,
-      properties: {
-        scholarName: {
-          type: "string" as const,
-          description: "The scholar receiving the quest (case-insensitive partial match)",
-        },
-        unitId: {
-          type: "string" as const,
-          description: "The quest's unit id (e.g. from create_scholar_quest or list_units)",
-        },
-        topic: {
-          type: "string" as const,
-          description: "Optional invitation-star topic; defaults to the unit title",
-        },
-        rationale: {
-          type: "string" as const,
-          description: "Optional teacher-facing note on why you're offering it. The scholar never sees it.",
-        },
-      },
-      required: ["scholarName", "unitId"] as const,
-    },
-    run: async (input: {
-      scholarName: string;
-      unitId: string;
-      topic?: string;
-      rationale?: string;
-    }) => {
-      const scholar = await resolveScholar(input.scholarName);
-      if (!scholar) return `No scholar found matching "${input.scholarName}".`;
-      try {
-        const res = await ctx.runMutation(internal.quests.aideOfferScholarQuest, {
-          callerUserId,
-          scholarId: scholar.id as Id<"users">,
-          unitId: input.unitId as Id<"units">,
-          topic: input.topic,
-          rationale: input.rationale,
-        });
-        const title = res.unitTitle;
-        const outcome = res.existed
-          ? `invitation star already open (state: ${res.state ?? "unknown"})`
-          : `invitation star planted (state: ${res.state ?? "unknown"})`;
-        const result = `Offered "${title}" to ${scholar.name} — ${outcome}.`;
-        emit({ toolComplete: { name: "offer_scholar_quest", result } });
-        return result;
-      } catch (e) {
-        return `Could not offer: ${e instanceof Error ? e.message : String(e)}`;
-      }
-    },
-  });
-
   const retractScholarQuestTool = betaTool({
     name: "retract_scholar_quest",
     description:
-      "Retract a scholar's quest (an independent-study unit / teacher-offered quest) in ONE action: it deactivates the unit, dismisses its open offer stars, and archives its sessions — clearing it from the scholar's Home and Sky. Nothing is deleted and it's fully reversible with reopen_scholar_quest (the unit is deactivated, sessions soft-archived). You need the unit's id (from list_units or a scholar read) plus the scholar's name. ALWAYS confirm the specific scholar + quest with the teacher before retracting.",
+      "Take one of a scholar's Quests off their Quests tab, in ONE action: it deactivates the Quest, dismisses any older-style starter pointing at it, and archives its sessions. It works on any Quest of theirs: one you offered (started or not), one they proposed, and older Quests. Nothing is deleted: their work and the Quest's conversation in Messages stay, and reopen_scholar_quest undoes it. You need the Quest's unitId (offer_scholar_quest returns it; list_units or a scholar read also find it) plus the scholar's name. ALWAYS confirm the specific scholar and Quest with the teacher before retracting.",
     inputSchema: {
       type: "object" as const,
       properties: {
@@ -1841,7 +1716,7 @@ export async function assembleCurriculumTools(
         },
         unitId: {
           type: "string" as const,
-          description: "The quest's unit id (e.g. from list_units or create_scholar_quest)",
+          description: "The Quest's unit id (e.g. the unitId offer_scholar_quest returned, or from list_units)",
         },
       },
       required: ["scholarName", "unitId"] as const,
@@ -1871,7 +1746,7 @@ export async function assembleCurriculumTools(
   const reopenScholarQuestTool = betaTool({
     name: "reopen_scholar_quest",
     description:
-      "Reopen a previously retracted scholar quest — the inverse of retract_scholar_quest. It reactivates the unit and unarchives its sessions, so the scholar can pick the quest back up. The offer stars stay dismissed, so use offer_scholar_quest if you want a fresh star on the scholar's Sky. Needs the unit's id and the scholar's name. Confirm the specific scholar + quest with the teacher first.",
+      "Put a retracted Quest back on the scholar's Quests tab, the inverse of retract_scholar_quest. It reactivates the Quest and unarchives its sessions, so the scholar can pick it back up; a Quest you offered that they had not started shows as an offer again, including one they set aside. Starters it dismissed stay dismissed. Needs the Quest's unitId and the scholar's name. Confirm the specific scholar and Quest with the teacher first.",
     inputSchema: {
       type: "object" as const,
       properties: {
@@ -1881,7 +1756,7 @@ export async function assembleCurriculumTools(
         },
         unitId: {
           type: "string" as const,
-          description: "The quest's unit id",
+          description: "The Quest's unit id",
         },
       },
       required: ["scholarName", "unitId"] as const,
@@ -2468,14 +2343,14 @@ export async function assembleCurriculumTools(
           parentViewLinkTool,
           upsertTeacherDirectiveTool,
           createScholarSeedTool,
-          createScholarQuestTool,
           // Assignment scheduling (create / read / schedule / push / roster /
           // archive) — the SHARED group from lib/assignmentTools.ts, which the
           // unit-page Curriculum Bot registers too. It re-checks the same
           // isTeacherRole gate internally, so the set here is unchanged.
           ...assignmentTools,
-          // Quest lifecycle transitions (offer / retract / reopen).
-          offerScholarQuestTool,
+          // Quest tools: offer (lib/questOfferTools.ts), retract, reopen,
+          // award the badge.
+          ...questOfferTools,
           retractScholarQuestTool,
           reopenScholarQuestTool,
           awardQuestBadgeTool,
@@ -2546,3 +2421,4 @@ export async function assembleCurriculumTools(
 // Re-export the role constants the streams branch on, so callers can import
 // the ACL surface from one module.
 export { ROLES, isTeacherRole, type Role };
+

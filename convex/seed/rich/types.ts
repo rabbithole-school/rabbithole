@@ -45,9 +45,6 @@ export interface SeedScholar {
   grade: string;
   /** Reading level string (may differ from grade — mixed-level school). */
   readingLevel?: string;
-  readingLevelSuggestion?: string;
-  /** Typed words the suggestion was drawn from (the profile line states it). */
-  readingLevelSuggestionWords?: number;
   /** ISO date string, e.g. "2018-03-15". */
   dateOfBirth?: string;
   preferredFont?: string;
@@ -451,15 +448,12 @@ export interface SeedAngle {
 
 export interface SeedAnalysis {
   sessionKey: Key;
-  /** All three scores are 0–1, matching the observer's scales (observerShared.ts). */
-  engagementScore?: number;
-  complexityLevel?: number;
+  /** 0–1, matching the observer's scale (observerShared.ts). */
   onTaskScore?: number;
   topics?: string[];
   learningIndicators?: string[];
   concernFlags?: string[];
   summary?: string;
-  suggestedIntervention?: string;
 }
 
 // ── Practice engine (math practice graph) ──────────────────────────────────

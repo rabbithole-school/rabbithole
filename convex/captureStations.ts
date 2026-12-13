@@ -1951,7 +1951,14 @@ export const updateCaptureScholars = mutation({
       }
     }
     await ctx.db.patch(capture._id, { scholarIds });
-    await ctx.db.patch(capture.portfolioItemId, { scholarId: scholarIds[0] });
+    // The kiosk names the scholars by hand, as at capture time. Confirm the
+    // match too: staff clearing every scholar in the queue leaves the item
+    // "unmatched", and a retag that set only scholarId kept it waiting in
+    // the upload queue's To review with a scholar on it.
+    await ctx.db.patch(capture.portfolioItemId, {
+      scholarId: scholarIds[0],
+      matchStatus: "confirmed",
+    });
     return { ok: true as const };
   },
 });

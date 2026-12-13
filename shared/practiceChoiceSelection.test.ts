@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   deriveStartCta,
+  domainSwitcherPick,
   effectiveDomainSet,
   expandMoreLabel,
   needsCheckInGate,
@@ -32,6 +33,41 @@ describe("nextTileSelection", () => {
   it("tapping the blend tile always resets to the default, from any state", () => {
     expect(nextTileSelection(null, "blend")).toBeNull();
     expect(nextTileSelection(cardA, "blend")).toBeNull();
+  });
+});
+
+describe("domainSwitcherPick", () => {
+  const algebra2Tile = { domain: "algebra-2", strand: "functions", isNew: true };
+  const algebra1Pick = { domain: "algebra-1", strand: "quadratics" };
+  const discretePick = { domain: "discrete-math", strand: "counting" };
+  const cards = [algebra1Pick, discretePick, algebra2Tile];
+  const startedDomains = ["algebra-1", "early-algebra"];
+  const shown = { cards, startedDomains, tileRowShown: true };
+
+  it("selects the tile for a domain the scholar hasn't started", () => {
+    expect(domainSwitcherPick("algebra-2", shown)).toEqual({ kind: "tile", card: algebra2Tile });
+  });
+
+  it("selects an unstarted domain's card even when it isn't tagged new", () => {
+    expect(domainSwitcherPick("discrete-math", shown)).toEqual({ kind: "tile", card: discretePick });
+  });
+
+  it("switches for a started domain even when a card offers it", () => {
+    expect(domainSwitcherPick("algebra-1", shown)).toEqual({ kind: "switch" });
+  });
+
+  it("switches for an unstarted domain the tile row doesn't offer", () => {
+    expect(domainSwitcherPick("geometry-measurement", shown)).toEqual({ kind: "switch" });
+  });
+
+  it("switches while the tile row is hidden (before the first check-in)", () => {
+    expect(domainSwitcherPick("algebra-2", { ...shown, tileRowShown: false })).toEqual({
+      kind: "switch",
+    });
+  });
+
+  it("switches while the cards are still loading", () => {
+    expect(domainSwitcherPick("algebra-2", { ...shown, cards: [] })).toEqual({ kind: "switch" });
   });
 });
 

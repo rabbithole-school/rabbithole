@@ -45,11 +45,10 @@ import {
   ScrollView,
   StyleSheet,
   Text,
-  TextInput,
   useWindowDimensions,
   View,
 } from "react-native";
-import type { StyleProp, TextStyle } from "react-native";
+import type { ScrollViewInstance, StyleProp, TextInputInstance, TextStyle } from "react-native";
 import Reanimated, {
   FadeInDown,
   Keyframe,
@@ -144,9 +143,17 @@ import {
   challengeOfferBody,
   type PracticeVerdict,
   HANDOFF_OPENER,
-  SPIRAL_HANDOFF_OPENER,
   SPIRAL_COACH_COMPLETE_BODY,
   breakerBody,
+  breakerHandoffOpener,
+  handoffTurnOutcome,
+  HANDOFF_FETCH_TIMEOUT_MS,
+  withAbortTimeout,
+  PERSISTENT_FRESH_FAILED_LINE,
+  breakerChatEndsOnReply,
+  persistentChatFreshOffered,
+  persistentChatFreshDisabled,
+  persistentOpenerArg,
   breakerCloseLine,
   breakerControlLabel,
   breakerEasySubmitArgs,
@@ -160,12 +167,16 @@ import {
   PLACEMENT_SLIP_PROMPT,
   PLACEMENT_SLIP_RETRY_LABEL,
   PLACEMENT_SLIP_CONCEDE_LABEL,
+  SELF_REPORT_KINDS,
+  SELF_REPORT_LABELS,
+  type SelfReportKind,
 } from "../../vendor/shared/practiceLoop";
 import { nextTeachingMove, stillStuckAvailable } from "../../vendor/shared/teachingLadder";
 import {
   completedHintLadderText,
   hintLadderBlocksMainSubmit,
   resolveHintLadderAttempt,
+  stepOperatorKeys,
   type CompletedHintLadderRung,
   type HintLadderRung,
 } from "../../vendor/shared/hintLadder";
@@ -254,6 +265,8 @@ import {
 import {
   newPracticeState,
   breakerCommandId,
+  breakerRecoveryNeeded,
+  openerAwaitingFresh,
 } from "../../vendor/shared/practiceMachine";
 import {
   initialQueueState,
@@ -445,7 +458,7 @@ type ChatMsg = { role: "user" | "assistant"; content: string };
 type ChatMode = "handoff" | "dialogue";
 type HandoffState = {
   mode: ChatMode;
-  entryMode?: "stuck" | "spiral" | "ladder";
+  entryMode?: "stuck" | "spiral" | "ladder" | "persistent";
   dialogueItemId?: string;
   dialogueSessionToken?: string;
   messages: ChatMsg[];
@@ -669,7 +682,7 @@ function PracticeScreen({ scholarId }: { scholarId: Id<"users"> }) {
   // handoff; the ScrollView ref + reduce-motion flag drive the auto-scroll and
   // the rise-in enter motion. "Calm, not confetti" — real Reduce-Motion respect.
   const wrongAnswersRef = useRef<string[]>([]);
-  const scrollRef = useRef<ScrollView>(null);
+  const scrollRef = useRef<ScrollViewInstance>(null);
   // Landscape iPad lays an algebra item out in two columns (stage below).
   const { width: windowWidth, height: windowHeight } = useWindowDimensions();
   const [reduceMotion, setReduceMotion] = useState(false);
@@ -837,8 +850,9 @@ function PracticeScreen({ scholarId }: { scholarId: Id<"users"> }) {
   const done = machine.state.terminal;
   const breakerLifecycleBlocked =
     (breaker?.lifecycle.pending.length ?? 0) > 0;
-  const breakerLifecycleRecoveryNeeded =
-    breaker?.lifecycle.pending[0]?.status === "recoverable";
+  // A lifecycle write that could not be saved, or an opener's fresh-problem
+  // request that threw: the card's Try again / Keep practicing (shared rule).
+  const breakerLifecycleRecoveryNeeded = breakerRecoveryNeeded(machine.state);
   // The rendered phase — DERIVED, not owned state: breaker close/repair and
   // the handoff/dialogue lane outrank everything, the mapping band's own
   // "confirm before you cap" retry is lane-local, and otherwise the item's
@@ -855,7 +869,7 @@ function PracticeScreen({ scholarId }: { scholarId: Id<"users"> }) {
         ? "handoff"
         : breakerLifecycleRecoveryNeeded
           ? "breakerRepair"
-        : breaker?.flow.stage === "repair"
+        : breaker?.flow.stage === "repair" || openerAwaitingFresh(machine.state)
           ? "breakerRepair"
           : mappingRetry
             ? "retry"
@@ -940,7 +954,9 @@ function PracticeScreen({ scholarId }: { scholarId: Id<"users"> }) {
   // value used for the RECORDED first attempt so the feedback mismatch reveal
   // reflects that attempt only. Both reset per new item.
   const [predictedConfidence, setPredictedConfidence] = useState<ConfidenceLevel | null>(null);
-  const [helpReported, setHelpReported] = useState(false);
+  // Which honest admission (help or a lucky guess) the scholar made on this
+  // correct answer — at most one. Resets per item.
+  const [selfReport, setSelfReport] = useState<SelfReportKind | null>(null);
   // In-flight guard so a fast double-tap can't race the press against its undo.
   const [helpPending, setHelpPending] = useState(false);
   // The item the current admission queued, so an un-press can withdraw exactly
@@ -1202,7 +1218,7 @@ function PracticeScreen({ scholarId }: { scholarId: Id<"users"> }) {
     streakRef.current = 0;
     setReprobeResolved(false);
     setPredictedConfidence(null);
-    setHelpReported(false);
+    setSelfReport(null);
     setRevealPrediction(null);
     setDialogueVerdict(null);
     setFirstPostPlacementBlock(false);
@@ -1235,7 +1251,7 @@ function PracticeScreen({ scholarId }: { scholarId: Id<"users"> }) {
     setHandoffInput("");
     setDialogueVerdict(null);
     setPredictedConfidence(null);
-    setHelpReported(false);
+    setSelfReport(null);
     setRevealPrediction(null);
     setMappingRetry(false);
   }, []);
@@ -1247,7 +1263,11 @@ function PracticeScreen({ scholarId }: { scholarId: Id<"users"> }) {
   // bonus-more serve. `inputKey` is accepted but not re-derived here — the
   // caller (the effect below) is the one place `sessionInputKey` is built.
   const loadRun = useCallback(
-    async (inputKey: string, forceFresh: boolean): Promise<LoadedPracticeRun> => {
+    async (
+      inputKey: string,
+      forceFresh: boolean,
+      declinedOpenerIds: readonly string[] = [],
+    ): Promise<LoadedPracticeRun> => {
       resetHostRun();
       let discardResume = forceFresh;
       const seed = Math.floor(Math.random() * 2_000_000_000);
@@ -1394,6 +1414,16 @@ function PracticeScreen({ scholarId }: { scholarId: Id<"users"> }) {
         // §4/finding-4: this IS the native client — a Launchpad authored
         // web-only (or native-only) must be gated accordingly.
         platform: "native" as const,
+        // This build runs the persistent-skill opener (`res.opener` below).
+        // Same rule as web (`persistentOpenerArg`); native has no rehearsal
+        // or remote view, and the server excludes more.
+        // Never one the scholar left on this mount (`declinedOpenerIds`).
+        ...persistentOpenerArg({
+          rehearse: false,
+          scoped: !!activeKeys,
+          stretch: isStretchHint,
+          declinedTriggerIds: declinedOpenerIds as readonly Id<"practiceAttempts">[],
+        }),
       };
       // `questionFraming`: this build renders the frame as the "Can you
       // already do this?" pill. The server no longer branches on the flag
@@ -1405,6 +1435,44 @@ function PracticeScreen({ scholarId }: { scholarId: Id<"users"> }) {
           if (!String(error).includes("questionFraming")) throw error;
           return convex.query(api.practiceSkills.practiceSession, serveArgs);
         });
+      const opener = "opener" in res ? res.opener : undefined;
+      if (opener) {
+        if (!res.scopeKey || !res.dayKey) {
+          throw new Error("Practice run is missing its scope/day identity");
+        }
+        // The persistent-skill opener: its trigger item is the whole run, and
+        // the breaker cards own the screen (never the empty-run screen). No
+        // trigger-item cache entry: `activeBreakerEpisode` never reports an
+        // opener, so a cold relaunch restores it from this same serve, which
+        // re-derives the trigger item server-side (web twin).
+        dispatchQueue({
+          type: "loaded",
+          items: [opener.triggerItem as ServedItem],
+          segments: [],
+          mappingProgressOffset: 0,
+          mappedDomainLabel: null,
+          challengeItems: [],
+          stretchItems: [],
+        });
+        setLaunchpad(null);
+        setFrameStage("ask");
+        setGameBeat(null);
+        setGameBeatDone(false);
+        setFirstPostPlacementBlock(false);
+        setScopeBlocked(false);
+        return {
+          itemCount: 1,
+          itemId: opener.triggerItem.itemId,
+          scopeKey: res.scopeKey,
+          dayKey: res.dayKey,
+          allMapping: false,
+          tuneupId: tuneupIdRef.current,
+          opener: {
+            ...opener.episode,
+            triggerAttemptId: String(opener.episode.triggerAttemptId),
+          },
+        };
+      }
       dispatchQueue({
         type: "loaded",
         items: res.items as ServedItem[],
@@ -1816,7 +1884,7 @@ function PracticeScreen({ scholarId }: { scholarId: Id<"users"> }) {
     setError(null);
     streakRef.current = 0;
     setPredictedConfidence(null);
-    setHelpReported(false);
+    setSelfReport(null);
     setRevealPrediction(null);
     setComesBackText(null);
     machine.send({
@@ -1838,7 +1906,7 @@ function PracticeScreen({ scholarId }: { scholarId: Id<"users"> }) {
       setError(null);
       streakRef.current = 0;
       setPredictedConfidence(null);
-      setHelpReported(false);
+      setSelfReport(null);
       setRevealPrediction(null);
       setComesBackText(null);
       machine.send({
@@ -2243,12 +2311,15 @@ function PracticeScreen({ scholarId }: { scholarId: Id<"users"> }) {
     onCheckGuarded();
   }, [checkEnabled, current, unitReady, onCheckGuarded]);
 
-  const onReportHelpUsed = useCallback(async () => {
+  // Pressing the lit pill takes the admission back; pressing the other pill
+  // switches the reason (help ↔ lucky guess) and leaves the queued retry alone.
+  const onReportHelpUsed = useCallback(async (kind: SelfReportKind) => {
     const attemptId = result?.attemptId;
     if (!attemptId || busy || helpPending) return;
-    const undoing = helpReported;
+    const previous = selfReport;
+    const undoing = previous === kind;
     setHelpPending(true);
-    setHelpReported(!undoing);
+    setSelfReport(undoing ? null : kind);
     try {
       if (undoing) {
         const res = await convex.mutation(api.practiceSkills.undoHelpUsed, {
@@ -2256,7 +2327,7 @@ function PracticeScreen({ scholarId }: { scholarId: Id<"users"> }) {
           attemptId,
         });
         if (!res.undone) {
-          setHelpReported(true);
+          setSelfReport(previous);
           return;
         }
         const retryItemId = helpRetryItemIdRef.current;
@@ -2277,8 +2348,11 @@ function PracticeScreen({ scholarId }: { scholarId: Id<"users"> }) {
       const res = await convex.mutation(api.practiceSkills.reportHelpUsed, {
         scholarId,
         attemptId,
+        kind,
         seed: Math.floor(Math.random() * 2_000_000_000),
       });
+      // A switch only re-labels; the first press already queued the retry.
+      if (previous !== null) return;
       const retry = res.items[0] as ServedItem | undefined;
       helpRetryItemIdRef.current = retry?.itemId ?? null;
       if (retry) {
@@ -2288,11 +2362,11 @@ function PracticeScreen({ scholarId }: { scholarId: Id<"users"> }) {
       }
     } catch (error) {
       console.error("[practice] report help used failed", error);
-      setHelpReported(undoing);
+      setSelfReport(previous);
     } finally {
       setHelpPending(false);
     }
-  }, [busy, convex, helpPending, helpReported, idx, items, machine, result?.attemptId, scholarId]);
+  }, [busy, convex, helpPending, selfReport, idx, items, machine, result?.attemptId, scholarId]);
 
   // "I haven't learned this yet" — an honest don't-know (drill parity with web +
   // placement). Recorded as a MISS for spaced repetition, but flagged distinctly:
@@ -2522,14 +2596,17 @@ function PracticeScreen({ scholarId }: { scholarId: Id<"users"> }) {
   // `server:coachOpened`/`ui:hintLadderPulled`) and by the one SCHOLAR-
   // initiated open below, which has nothing else driving the lane transition
   // and so dispatches it explicitly.
-  const installHandoff = useCallback((entryMode: "stuck" | "spiral" | "ladder") => {
+  const installHandoff = useCallback((entryMode: "stuck" | "spiral" | "ladder" | "persistent") => {
     setHandoff({
       mode: "handoff",
       entryMode,
       messages: [
         {
           role: "assistant",
-          content: entryMode === "spiral" ? SPIRAL_HANDOFF_OPENER : HANDOFF_OPENER,
+          content:
+            entryMode === "spiral" || entryMode === "persistent"
+              ? breakerHandoffOpener(entryMode === "persistent" ? "persistent" : undefined)
+              : HANDOFF_OPENER,
         },
       ],
       ended: false,
@@ -2624,6 +2701,10 @@ function PracticeScreen({ scholarId }: { scholarId: Id<"users"> }) {
   const onBreakerControl = useCallback(
     (control: BreakerControl) => {
       if (control === "checkStep") return;
+      if (control === "continue") {
+        machine.send({ type: "ui:breakerContinue" });
+        return;
+      }
       if (control === "coach") {
         machine.send({ type: "ui:breakerCoach" });
         return;
@@ -2667,10 +2748,12 @@ function PracticeScreen({ scholarId }: { scholarId: Id<"users"> }) {
     chatImage.clear();
     const token = authTokenRef.current;
     try {
-      const res = await expoFetch(
+      // Bounded: a stalled request drops into the catch below.
+      const res = await withAbortTimeout((signal) => expoFetch(
         `${convexSiteUrl}${isDialogue ? "/practice-dialogue" : "/practice-handoff"}`,
         {
           method: "POST",
+          signal,
           headers: {
             "Content-Type": "application/json",
             ...(token ? { Authorization: `Bearer ${token}` } : {}),
@@ -2688,36 +2771,43 @@ function PracticeScreen({ scholarId }: { scholarId: Id<"users"> }) {
               : {
                   itemId: current.itemId,
                   scholarId,
-                  wrongAnswers: wrongAnswersRef.current,
+                  // The opener sends no tries: the earlier sitting's stay behind.
+                  wrongAnswers:
+                    handoff.entryMode === "persistent" ? [] : wrongAnswersRef.current,
                   messages: nextMessages,
                   ...(handoff.entryMode ? { entryMode: handoff.entryMode } : {}),
                   ...(imageId ? { imageId } : {}),
                 },
           ),
         },
+      ), HANDOFF_FETCH_TIMEOUT_MS);
+      // Only a reply is a tutor turn: the server's failure body also says
+      // `ended`, and must not end the chat (shared handoffTurnOutcome).
+      const turn = handoffTurnOutcome(
+        (await res.json()) as { reply?: unknown; ended?: unknown; error?: unknown },
       );
-      const data = (await res.json()) as { reply?: string; ended?: boolean; error?: string };
-      if (typeof data.reply === "string") {
+      if (turn.kind === "reply") {
         setHandoff((h) =>
           h
             ? {
                 ...h,
-                messages: [...nextMessages, { role: "assistant", content: data.reply as string }],
+                messages: [...nextMessages, { role: "assistant", content: turn.reply }],
                 loading: false,
-                ended: !!data.ended,
-                error: data.error ?? null,
+                ended: turn.ended,
+                error: turn.error,
               }
             : h,
         );
-        if (data.ended && handoff.entryMode === "spiral") {
+        // The opener's last reply waits on screen for its button (shared rule).
+        if (turn.ended && breakerChatEndsOnReply(handoff.entryMode)) {
           machine.send({ type: "lane:coachEnded" });
         }
       } else {
-        setHandoff((h) =>
-          h ? { ...h, loading: false, error: data.error ?? "Something hiccuped — try again." } : h,
-        );
+        setHandoff((h) => (h ? { ...h, loading: false, error: turn.error } : h));
       }
     } catch {
+      // Like the step-in's chat, an error keeps the chat open with its line,
+      // and the scholar can resend or move on to the fresh problem (web twin).
       setHandoff((h) =>
         h ? { ...h, loading: false, error: "Couldn't reach the tutor — check your connection." } : h,
       );
@@ -3200,7 +3290,8 @@ function PracticeScreen({ scholarId }: { scholarId: Id<"users"> }) {
       onHintRung: installHintRung,
       onHintError: setHintStepError,
       onGrade,
-      onCoach: () => installHandoff("spiral"),
+      onCoach: (entry) =>
+        installHandoff(entry === "persistent" ? "persistent" : "spiral"),
       onHandoff: installHandoff,
       buildResumeSnapshot,
       // Native completion remains silent: the machine's `terminate()` ALSO
@@ -3678,8 +3769,8 @@ function PracticeScreen({ scholarId }: { scholarId: Id<"users"> }) {
   // at every step (never a low-contrast afterthought). Mirrors web exactly.
   if (phase === "breakerRepair" && breaker) {
     const freshAvailable = breaker.recoveryAvailable;
-    const controls = breakerControls(breaker.flow, freshAvailable);
-    const body = breakerBody(breaker.flow, freshAvailable);
+    const controls = breakerControls(breaker.flow, freshAvailable, breaker.entry);
+    const body = breakerBody(breaker.flow, freshAvailable, breaker.entry);
     const showRung =
       breaker.flow.repair === "open" || breaker.flow.repair === "done";
     return (
@@ -3717,7 +3808,9 @@ function PracticeScreen({ scholarId }: { scholarId: Id<"users"> }) {
             {breakerLifecycleRecoveryNeeded ? (
               <View style={{ gap: 8, marginTop: 12 }}>
                 <Text style={styles.doneSubtle}>
-                  That step couldn’t be saved yet. Your work is still here.
+                  {breaker.freshFailed
+                    ? PERSISTENT_FRESH_FAILED_LINE
+                    : "That step couldn’t be saved yet. Your work is still here."}
                 </Text>
                 <Pressable
                   onPress={() =>
@@ -3733,6 +3826,24 @@ function PracticeScreen({ scholarId }: { scholarId: Id<"users"> }) {
                 >
                   <Text style={styles.secondaryBtnText}>Try again</Text>
                 </Pressable>
+                {/* An opener that cannot save its next step must still let the
+                    scholar go on into the day's practice (web twin). */}
+                {breaker.entry === "persistent" ? (
+                  <Pressable
+                    onPress={() => machine.send({ type: "ui:breakerStop" })}
+                    style={({ pressed }) => [
+                      styles.ghostBtn,
+                      { alignSelf: "flex-start" },
+                      pressed && styles.ghostBtnPressed,
+                    ]}
+                    accessibilityRole="button"
+                    accessibilityLabel={breakerControlLabel("continue")}
+                  >
+                    <Text style={styles.ghostBtnText}>
+                      {breakerControlLabel("continue")}
+                    </Text>
+                  </Pressable>
+                ) : null}
               </View>
             ) : null}
             <View style={[styles.twoBtnRow, { marginTop: 20 }]}>
@@ -3800,10 +3911,14 @@ function PracticeScreen({ scholarId }: { scholarId: Id<"users"> }) {
   }
 
   if (phase === "breakerClose" && breaker) {
-    const controls = breakerControls(breaker.flow);
+    const controls = breakerControls(breaker.flow, true, breaker.entry);
     // Recognition requires the server's linked fresh-result verdict; matching
-    // client state alone can never produce this close.
-    const recovered = RECOVERY_CLOSURE_ENABLED && breakerRecovered(breaker.flow);
+    // client state alone can never produce this close. The opener has its own
+    // two lines instead (web twin).
+    const recovered =
+      RECOVERY_CLOSURE_ENABLED &&
+      breaker.entry !== "persistent" &&
+      breakerRecovered(breaker.flow);
     const recoverySignal: PracticeSignal = {
       wrap: "session",
       skills: [],
@@ -3839,11 +3954,22 @@ function PracticeScreen({ scholarId }: { scholarId: Id<"users"> }) {
                 />
               </>
             ) : (
-              <Text style={styles.doneTitle}>{breakerCloseLine(breaker.flow)}</Text>
+              <Text style={styles.doneTitle}>
+                {breakerCloseLine(breaker.flow, breaker.entry)}
+              </Text>
             )}
             {/* After a missed fresh item the one remaining move is the quiet easy
-                finish — never another hard problem or a duplicate stop action. */}
-            {controls.primary === "easyFinish" ? (
+                finish — never another hard problem or a duplicate stop action.
+                The opener's one move, right or wrong, is Keep practicing. */}
+            {controls.primary === "continue" ? (
+              <PracticePrimaryAction
+                label={breakerControlLabel("continue")}
+                accessibilityLabel={breakerControlLabel("continue")}
+                styles={styles}
+                indicatorColor={colors.white}
+                onAction={() => onBreakerControl("continue")}
+              />
+            ) : controls.primary === "easyFinish" ? (
               <Pressable
                 disabled={busy}
                 onPress={() => onBreakerControl("easyFinish")}
@@ -4491,6 +4617,9 @@ function PracticeScreen({ scholarId }: { scholarId: Id<"users"> }) {
                 comesBackText={comesBackText}
                 stretchLane={current?.lane === "stretch"}
                 mappingReveal={isMapping}
+                openerFreshItem={
+                  breaker?.entry === "persistent" && breaker.flow.stage === "fresh"
+                }
                 styles={styles}
                 colors={colors}
               />
@@ -4666,6 +4795,18 @@ function PracticeScreen({ scholarId }: { scholarId: Id<"users"> }) {
                 readAlong={questionVoice !== "none"}
                 big={!!current?.isFactSprint}
               />
+              {/* The opener's tutor opens straight after its worked step, so
+                  the step's own result ("Not quite — here's that step") would
+                  never show; keep it above the chat (web twin). */}
+              {handoff?.entryMode === "persistent" && hintRungs.length > 0 ? (
+                <HintLadderSteps
+                  completed={hintRungs}
+                  active={null}
+                  styles={styles}
+                  colors={colors}
+                  onComplete={() => {}}
+                />
+              ) : null}
               {current ? (
                 <HandoffChat
                   handoff={handoff}
@@ -4681,9 +4822,13 @@ function PracticeScreen({ scholarId }: { scholarId: Id<"users"> }) {
                   // the lane with outcome "retry-same"; the answer was never
                   // revealed).
                   onFreshVariant={
-                    current?.lane === "stretch"
-                      ? onHandoffRetry
-                      : () => void onFreshVariant()
+                    handoff?.entryMode === "persistent"
+                      ? // The opener's "I've got it" ends the chat; the machine
+                        // then serves its one fresh problem (web twin).
+                        () => machine.send({ type: "lane:coachEnded" })
+                      : current?.lane === "stretch"
+                        ? onHandoffRetry
+                        : () => void onFreshVariant()
                   }
                   breakerFreshAvailable={breaker?.recoveryAvailable}
                   {...(handoff?.entryMode === "spiral"
@@ -4775,9 +4920,9 @@ function PracticeScreen({ scholarId }: { scholarId: Id<"users"> }) {
               confidence={predictedConfidence}
               onConfidenceChange={setPredictedConfidence}
               helpUsedVisible={helpUsedVisible}
-              helpReported={helpReported}
+              selfReport={selfReport}
               helpPending={helpPending}
-              onReportHelpUsed={() => void onReportHelpUsed()}
+              onReportHelpUsed={(kind) => void onReportHelpUsed(kind)}
               exampleVisible={exampleVisible}
               onExamplePress={() => setExampleSheetOpen(true)}
               // The honest "I haven't learned this yet" escape — offered on a first
@@ -4843,6 +4988,7 @@ function PracticeScreen({ scholarId }: { scholarId: Id<"users"> }) {
               onRecoveryDone={finishBreakerItem}
               showBreakerEasyExit={
                 breaker?.flow.stage === "fresh" &&
+                breakerControls(breaker.flow, true, breaker.entry).peers.includes("easyFinish") &&
                 (phase === "answering" ||
                   (phase === "feedback" && result?.correct === false))
               }
@@ -5342,6 +5488,8 @@ function TeachingStep({
   const onCheck = () => {
     if (attempt) return;
     const submittedInput = inputBuffer.current.trim();
+    // Return on an empty field does nothing, like the disabled button.
+    if (!submittedInput) return;
     const correct = teachingBlankCorrect(
       submittedInput,
       answer,
@@ -5432,11 +5580,14 @@ function TeachingStep({
             onKey={onKey}
             onSubmit={onCheck}
           />
+          {/* No `captureReturn`: the answer field above already checks on
+              Return. Its off-screen Return catcher mounts the moment the
+              button enables (the first key), takes keyboard focus from the
+              field, and swallowed every later hardware key. */}
           <PracticePrimaryAction
             label="Check this step"
             accessibilityLabel="Check this step"
             disabled={!input.trim()}
-            captureReturn
             styles={styles}
             indicatorColor={colors.white}
             onAction={onCheck}
@@ -5487,7 +5638,8 @@ function HintLadderSteps({
     [],
   );
   const check = () => {
-    if (!active) return;
+    // Return on an empty field does nothing, like the disabled button.
+    if (!active || !inputBuffer.current.trim()) return;
     const result = resolveHintLadderAttempt(
       active,
       inputBuffer.current.trim(),
@@ -5531,6 +5683,7 @@ function HintLadderSteps({
         <View style={styles.answerBlock}>
           <PracticePadAnswer
             answerType={active.answerType as PadAnswerType}
+            operatorKeys={stepOperatorKeys(active)}
             value={input}
             enabled
             focusKey={`hint:${active.stepIndex}`}
@@ -5540,11 +5693,14 @@ function HintLadderSteps({
             onKey={onKey}
             onSubmit={check}
           />
+          {/* No `captureReturn`: the answer field above already checks on
+              Return. Its off-screen Return catcher mounts the moment the
+              button enables (the first key), takes keyboard focus from the
+              field, and swallowed every later hardware key. */}
           <PracticePrimaryAction
             label="Check this step"
             accessibilityLabel="Check this step"
             disabled={!input.trim()}
-            captureReturn
             styles={styles}
             indicatorColor={colors.white}
             onAction={check}
@@ -5593,7 +5749,7 @@ function PracticeHelpRow({
   confidence,
   onConfidenceChange,
   helpUsedVisible,
-  helpReported,
+  selfReport,
   helpPending,
   onReportHelpUsed,
   exampleVisible,
@@ -5619,9 +5775,9 @@ function PracticeHelpRow({
   confidence: ConfidenceLevel | null;
   onConfidenceChange: (v: ConfidenceLevel | null) => void;
   helpUsedVisible: boolean;
-  helpReported: boolean;
+  selfReport: SelfReportKind | null;
   helpPending: boolean;
-  onReportHelpUsed: () => void;
+  onReportHelpUsed: (kind: SelfReportKind) => void;
   /** Whether the "See an example" idea-shelf pill is offered — phase
    *  `answering` and the current item's strand has verified content. */
   exampleVisible: boolean;
@@ -5670,110 +5826,121 @@ function PracticeHelpRow({
         </View>
       ) : null}
       <View style={styles.helpRow}>
-        {/* The prediction slot does double duty across the two phases of one
-            item: while answering it holds the Predict-then-Check chips; once the
-            verdict lands on a correct answer it holds the honest "I did this
-            with help". Same slot, never both — this row is width-budgeted and every
-            other member still reserves its footprint, so a FIFTH pill would wrap
-            it onto a second line and shift the CTA under the kid's finger. */}
-        {confidenceSlotActive || helpUsedVisible ? (
-          helpUsedVisible ? (
-            <Pressable
-              onPress={onReportHelpUsed}
-              // A toggle, not a latch: owning up to help is a claim a scholar
-              // may take back, and a mis-tap here shouldn't cost them a fluency
-              // claim they actually earned.
-              disabled={busy || helpPending}
-              style={({ pressed }) => [
-                styles.helpPill,
-                helpReported && styles.helpPillActive,
-                pressed && !helpReported && { opacity: 0.85 },
-              ]}
-              accessibilityRole="button"
-              accessibilityState={{ selected: helpReported, disabled: busy || helpPending }}
-              accessibilityLabel="I did this with help"
-            >
-              <Text style={[styles.helpPillText, helpReported && styles.helpPillTextActive]}>
-                I did this with help
-              </Text>
-            </Pressable>
-          ) : (
+        {/* After a CORRECT verdict the row holds only the two honest
+            admissions, "I did this with help" and "That was a lucky guess".
+            Every other member is answering-only, so in this state each was an
+            invisible reserved footprint, and the run moves to a new item next,
+            so that reservation protects no position. Dropping them is what lets
+            two pills sit side by side and keep the row one line tall, so the CTA
+            below never moves. Twin of web PracticeSession. */}
+        {helpUsedVisible ? (
+          SELF_REPORT_KINDS.map((kind) => {
+            const on = selfReport === kind;
+            return (
+              <Pressable
+                key={kind}
+                onPress={() => onReportHelpUsed(kind)}
+                // A toggle, not a latch: owning up is a claim a scholar may
+                // take back, and a mis-tap here shouldn't cost them a fluency
+                // claim they actually earned.
+                disabled={busy || helpPending}
+                style={({ pressed }) => [
+                  styles.helpPill,
+                  on && styles.helpPillActive,
+                  pressed && !on && { opacity: 0.85 },
+                ]}
+                accessibilityRole="button"
+                accessibilityState={{ selected: on, disabled: busy || helpPending }}
+                accessibilityLabel={SELF_REPORT_LABELS[kind]}
+              >
+                <Text style={[styles.helpPillText, on && styles.helpPillTextActive]}>
+                  {SELF_REPORT_LABELS[kind]}
+                </Text>
+              </Pressable>
+            );
+          })
+        ) : (
+          <>
+            {/* While answering, the first slot holds the optional
+                Predict-then-Check chips. */}
+            {confidenceSlotActive ? (
+              <View
+                style={!confidenceInteractive && styles.helpHidden}
+                pointerEvents={confidenceInteractive ? "auto" : "none"}
+                accessibilityElementsHidden={!confidenceInteractive}
+                importantForAccessibility={confidenceInteractive ? "auto" : "no-hide-descendants"}
+              >
+                <ConfidenceSegments
+                  value={confidence}
+                  onChange={onConfidenceChange}
+                  disabled={busy || !confidenceInteractive}
+                  styles={styles}
+                />
+              </View>
+            ) : null}
+            {hint ? (
+              <View
+                style={!hintVisible && styles.helpHidden}
+                pointerEvents={hintVisible ? "auto" : "none"}
+                accessibilityElementsHidden={!hintVisible}
+                importantForAccessibility={hintVisible ? "auto" : "no-hide-descendants"}
+              >
+                {/* The label stays "Hint" in BOTH states — a wider "Hide hint"
+                    re-flows every pill beside it and can push the row onto a second
+                    line, i.e. a layout shift under the kid's finger from the very
+                    control they just tapped (Andy, 2026-07-26). Only the chrome
+                    changes, reusing the confidence group's selected tint so "on"
+                    has one vocabulary across the row. */}
+                <Pressable
+                  onPress={onHintPress}
+                  disabled={!hintVisible || hintStepLoading || activeHintRung !== null}
+                  style={({ pressed }) => [
+                    styles.helpPill,
+                    hintLadderOpen && styles.helpPillActive,
+                    pressed && { opacity: 0.85 },
+                  ]}
+                  accessibilityRole="button"
+                  accessibilityState={{ expanded: hintLadderOpen }}
+                >
+                  <Text style={[styles.helpPillText, hintLadderOpen && styles.helpPillTextActive]}>
+                    💡  {hintLabel}
+                  </Text>
+                </Pressable>
+              </View>
+            ) : null}
             <View
-              style={!confidenceInteractive && styles.helpHidden}
-              pointerEvents={confidenceInteractive ? "auto" : "none"}
-              accessibilityElementsHidden={!confidenceInteractive}
-              importantForAccessibility={confidenceInteractive ? "auto" : "no-hide-descendants"}
+              style={!exampleVisible && styles.helpHidden}
+              pointerEvents={exampleVisible ? "auto" : "none"}
+              accessibilityElementsHidden={!exampleVisible}
+              importantForAccessibility={exampleVisible ? "auto" : "no-hide-descendants"}
             >
-              <ConfidenceSegments
-                value={confidence}
-                onChange={onConfidenceChange}
-                disabled={busy || !confidenceInteractive}
-                styles={styles}
-              />
+              <Pressable
+                onPress={onExamplePress}
+                disabled={!exampleVisible}
+                style={({ pressed }) => [styles.helpPill, pressed && { opacity: 0.85 }]}
+                accessibilityRole="button"
+                accessibilityLabel="See an example"
+              >
+                <Text style={styles.helpPillText}>🧭  Example</Text>
+              </Pressable>
             </View>
-          )
-        ) : null}
-        {hint ? (
-          <View
-            style={!hintVisible && styles.helpHidden}
-            pointerEvents={hintVisible ? "auto" : "none"}
-            accessibilityElementsHidden={!hintVisible}
-            importantForAccessibility={hintVisible ? "auto" : "no-hide-descendants"}
-          >
-            {/* The label stays "Hint" in BOTH states — a wider "Hide hint"
-                re-flows every pill beside it and can push the row onto a second
-                line, i.e. a layout shift under the kid's finger from the very
-                control they just tapped (Andy, 2026-07-26). Only the chrome
-                changes, reusing the confidence group's selected tint so "on"
-                has one vocabulary across the row. */}
-            <Pressable
-              onPress={onHintPress}
-              disabled={!hintVisible || hintStepLoading || activeHintRung !== null}
-              style={({ pressed }) => [
-                styles.helpPill,
-                hintLadderOpen && styles.helpPillActive,
-                pressed && { opacity: 0.85 },
-              ]}
-              accessibilityRole="button"
-              accessibilityState={{ expanded: hintLadderOpen }}
+            <View
+              style={!showSkip && styles.helpHidden}
+              pointerEvents={showSkip ? "auto" : "none"}
+              accessibilityElementsHidden={!showSkip}
+              importantForAccessibility={showSkip ? "auto" : "no-hide-descendants"}
             >
-              <Text style={[styles.helpPillText, hintLadderOpen && styles.helpPillTextActive]}>
-                💡  {hintLabel}
-              </Text>
-            </Pressable>
-          </View>
-        ) : null}
-        <View
-          style={!exampleVisible && styles.helpHidden}
-          pointerEvents={exampleVisible ? "auto" : "none"}
-          accessibilityElementsHidden={!exampleVisible}
-          importantForAccessibility={exampleVisible ? "auto" : "no-hide-descendants"}
-        >
-          <Pressable
-            onPress={onExamplePress}
-            disabled={!exampleVisible}
-            style={({ pressed }) => [styles.helpPill, pressed && { opacity: 0.85 }]}
-            accessibilityRole="button"
-            accessibilityLabel="See an example"
-          >
-            <Text style={styles.helpPillText}>🧭  Example</Text>
-          </Pressable>
-        </View>
-        <View
-          style={!showSkip && styles.helpHidden}
-          pointerEvents={showSkip ? "auto" : "none"}
-          accessibilityElementsHidden={!showSkip}
-          importantForAccessibility={showSkip ? "auto" : "no-hide-descendants"}
-        >
-          <Pressable
-            onPress={onDontKnow}
-            disabled={busy || !showSkip}
-            style={({ pressed }) => [styles.helpPill, pressed && { opacity: 0.85 }]}
-            accessibilityRole="button"
-          >
-            <Text style={styles.helpPillText}>{DONT_KNOW_LABEL}</Text>
-          </Pressable>
-        </View>
+              <Pressable
+                onPress={onDontKnow}
+                disabled={busy || !showSkip}
+                style={({ pressed }) => [styles.helpPill, pressed && { opacity: 0.85 }]}
+                accessibilityRole="button"
+              >
+                <Text style={styles.helpPillText}>{DONT_KNOW_LABEL}</Text>
+              </Pressable>
+            </View>
+          </>
+        )}
       </View>
     </View>
   );
@@ -5977,6 +6144,7 @@ function FeedbackNote({
   comesBackText,
   stretchLane = false,
   mappingReveal = false,
+  openerFreshItem = false,
   styles,
   colors,
 }: {
@@ -5991,6 +6159,9 @@ function FeedbackNote({
    *  measurement, so a miss REVEALS the answer (locked; showing it teaches, never
    *  offloads) with warm copy, never the retry nudge. */
   mappingReveal?: boolean;
+  /** The persistent opener's one fresh problem: answered once, then Finish,
+   *  so the retry nudge would invite a retry that is not offered. */
+  openerFreshItem?: boolean;
   styles: Styles;
   colors: ColorSet;
 }) {
@@ -6080,6 +6251,8 @@ function FeedbackNote({
   // lane offers the action (try-again on the 1st miss, Continue / Walk-me-through
   // on the 2nd).
   if (verdict === "retry") {
+    // Under the opener's fresh problem only a unit/form near-miss is named.
+    if (openerFreshItem && !nearMiss) return null;
     return (
       <View style={styles.noteBlock}>
         <Text style={styles.noteMiss}>
@@ -6198,8 +6371,11 @@ function CtaLane({
     fbRecovery && !busy,
     `recovery-done:${phase}:${result?.repetition ?? "none"}`,
   );
+  // A breaker's own item saved offline finishes the breaker (its close card,
+  // which carries the opener's "Saved." line), as on web; advancing would end
+  // the run with the breaker still open.
   const guardedQueuedNext = useGuardedPracticeAction(
-    onNext,
+    recoveryMode ? onRecoveryDone : onNext,
     phase === "queued" && !busy,
     `queued-next:${phase}`,
   );
@@ -6466,7 +6642,7 @@ function HandoffChat({
     !voice.isRecording &&
     !voice.isTranscribing &&
     !handoff.loading;
-  const composerRef = useRef<TextInput>(null);
+  const composerRef = useRef<TextInputInstance>(null);
   useEffect(() => {
     if (!composerFocusable) return;
     const t = setTimeout(() => composerRef.current?.focus(), 0);
@@ -6594,11 +6770,25 @@ function HandoffChat({
             <Text style={styles.primaryBtnText}>{isLast ? "Finish" : "Next"}  →</Text>
           </Pressable>
         </View>
+      ) : !showComposer && handoff.entryMode === "persistent" ? (
+        // The opener's last reply stays readable, composer closed, until the
+        // scholar moves on (no timer; web twin). `onFreshVariant` is the
+        // opener's lane:coachEnded.
+        <View style={styles.handoffEnded}>
+          <Pressable
+            disabled={busy}
+            onPress={onFreshVariant}
+            style={({ pressed }) => [styles.primaryBtn, pressed && { opacity: 0.85 }]}
+            accessibilityRole="button"
+          >
+            <Text style={styles.primaryBtnText}>{"I\u2019ve got it — try a fresh one →"}</Text>
+          </Pressable>
+        </View>
       ) : !showComposer ? (
         // Socratic handoff the server marked done — nudge back to solo practice.
         <View style={styles.handoffEnded}>
           <Text style={styles.handoffEndedText}>
-            {handoff.entryMode === "spiral"
+            {handoff.entryMode === "spiral" || handoff.entryMode === "persistent"
               ? breakerFreshAvailable
                 ? breakerBody(
                     { stage: "coach", repair: "done", coachUsed: true },
@@ -6609,7 +6799,7 @@ function HandoffChat({
               ? "Good thinking — now take another run at it."
               : "Good thinking — now try a fresh one on your own."}
           </Text>
-          {handoff.entryMode !== "spiral" ? (
+          {handoff.entryMode !== "spiral" && handoff.entryMode !== "persistent" ? (
             <Pressable
               disabled={busy}
               onPress={onFreshVariant}
@@ -6793,9 +6983,19 @@ function HandoffChat({
                 </Pressable>
               ) : null}
             </View>
+          ) : handoff.entryMode === "persistent" && !persistentChatFreshOffered(handoff) ? (
+            // The opener's "I've got it" waits for the scholar's first message
+            // (or an error line); until then the composer is the way on (web twin).
+            null
           ) : (
             <Pressable
-              disabled={busy}
+              // The opener's waits out a reply in flight too (web twin): a tap
+              // then ended the chat and dropped the reply.
+              disabled={
+                handoff.entryMode === "persistent"
+                  ? persistentChatFreshDisabled(handoff, busy)
+                  : busy
+              }
               onPress={onFreshVariant}
               style={styles.linkBtn}
               accessibilityRole="button"

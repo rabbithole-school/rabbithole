@@ -29,6 +29,7 @@ import { Avatar } from "@/components/Avatar";
 import {
   groupMatchesParticipation,
   PRIMARY_GROUP_TYPE,
+  VISITOR_LABEL,
 } from "@/shared/scholarGroupRouting";
 import {
   EXTENDED_EDUCATION_LABEL,
@@ -690,6 +691,10 @@ function ScholarRow({
           s.enrollmentStanding === "program_guest" ? (
           <Text fontFamily="body" fontSize="xs" color="violet.600">
             {EXTENDED_EDUCATION_LABEL}
+          </Text>
+        ) : showEnrollmentStanding && s.enrollmentStanding === "visitor" ? (
+          <Text fontFamily="body" fontSize="xs" color="charcoal.400">
+            {VISITOR_LABEL}
           </Text>
         ) : talkLevelLabel(s.readingLevel) ? (
           // The TALK level (the stored field keeps its old name), labelled

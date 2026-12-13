@@ -16,10 +16,13 @@ import { vi } from "vitest";
  * would read as a same-day joiner.
  */
 export async function atClock<T>(ms: number, fn: () => Promise<T>): Promise<T> {
+  // A test that pins its own clock gets it back afterwards, not the real one.
+  const outer = vi.isFakeTimers() ? Date.now() : null;
   vi.useFakeTimers({ now: ms, toFake: ["Date"] });
   try {
     return await fn();
   } finally {
-    vi.useRealTimers();
+    if (outer === null) vi.useRealTimers();
+    else vi.useFakeTimers({ now: outer, toFake: ["Date"] });
   }
 }

@@ -6,11 +6,14 @@ import {
   needsReview,
   openFields,
   resolveAssignment,
+  staffOnlyWasChosen,
+  isHandCuratedSource,
   type ResolvableItem,
 } from "../lib/portfolioStatus";
 
-// Pure tests for the two-axis (scholar + assignment) resolution logic that
-// drives the scanner inbox's To Review / Processed split.
+// Pure tests for the two-axis (scholar + assignment) resolution logic. The
+// scanner inbox's To Review / Processed split keys off the scholar alone;
+// "filed" for content gating still needs both axes.
 
 const item = (over: Partial<ResolvableItem>): ResolvableItem => ({
   matchStatus: "unmatched",
@@ -51,10 +54,23 @@ describe("isProcessed / needsReview", () => {
     expect(isProcessed(item({ matchStatus: "matched", scholarId: "s1", assignmentStatus: "unresolved" }))).toBe(false);
     expect(isProcessed(item({ matchStatus: "unmatched", scholarId: null, assignmentStatus: "none" }))).toBe(false);
   });
-  test("needsReview is the inverse", () => {
+  test("needsReview asks only whether a scholar is settled", () => {
     const filed = item({ matchStatus: "confirmed", scholarId: "s1", assignmentStatus: "confirmed" });
     expect(needsReview(filed)).toBe(false);
     expect(needsReview(item({}))).toBe(true);
+  });
+  test("a scholar with no assignment is finished, not waiting for review", () => {
+    for (const assignmentStatus of ["unresolved", undefined] as const) {
+      const scholarOnly = item({ matchStatus: "matched", scholarId: "s1", assignmentStatus });
+      expect(needsReview(scholarOnly)).toBe(false);
+      // ...but it is not "filed" for content gating until both axes resolve.
+      expect(isProcessed(scholarOnly)).toBe(false);
+    }
+  });
+  test("no settled scholar needs review whatever the assignment says", () => {
+    expect(needsReview(item({ matchStatus: "ambiguous", scholarId: "s1", assignmentStatus: "confirmed" }))).toBe(true);
+    expect(needsReview(item({ matchStatus: "unmatched", scholarId: null, assignmentStatus: "none" }))).toBe(true);
+    expect(needsReview(item({ matchStatus: "matched", scholarId: null, assignmentStatus: "none" }))).toBe(true);
   });
 });
 
@@ -85,5 +101,45 @@ describe("resolveAssignment", () => {
     expect(resolveAssignment(null, "kai", A)).toEqual({ assignmentStatus: "unresolved" });
     expect(resolveAssignment("a1", null, A)).toEqual({ assignmentStatus: "unresolved" });
     expect(resolveAssignment("ghost", "kai", A)).toEqual({ assignmentStatus: "unresolved" });
+  });
+});
+
+describe("staffOnlyWasChosen", () => {
+  test("the default staff-only of an unfiled or old scan is not a choice", () => {
+    expect(staffOnlyWasChosen({ familyVisibility: "staff_only" })).toBe(false);
+  });
+  test("staff-only set with the share button is a choice, with or without an assignment", () => {
+    expect(
+      staffOnlyWasChosen({
+        familyVisibility: "staff_only",
+        familyVisibilitySetAt: 1,
+      }),
+    ).toBe(true);
+  });
+  test("on an old row, staff-only on an assignment was set by hand", () => {
+    expect(
+      staffOnlyWasChosen({
+        familyVisibility: "staff_only",
+        assignmentId: "assignment-1",
+      }),
+    ).toBe(true);
+  });
+  test("a shared scan has no staff-only choice to keep", () => {
+    expect(
+      staffOnlyWasChosen({
+        familyVisibility: "attributed_families",
+        familyVisibilitySetAt: 1,
+        assignmentId: "assignment-1",
+      }),
+    ).toBe(false);
+  });
+});
+
+describe("isHandCuratedSource", () => {
+  test("captures and talks are curated by hand; scans are not", () => {
+    expect(isHandCuratedSource("capture_station")).toBe(true);
+    expect(isHandCuratedSource("decibel_meter")).toBe(true);
+    expect(isHandCuratedSource("google_drive")).toBe(false);
+    expect(isHandCuratedSource("photo")).toBe(false);
   });
 });

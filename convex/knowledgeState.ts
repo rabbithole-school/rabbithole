@@ -1,6 +1,6 @@
 /**
  * Teacher-facing composed read model over practice state, observer evidence,
- * teacher corrections, and recurring practice misconceptions.
+ * and teacher corrections.
  */
 
 import { v } from "convex/values";
@@ -13,7 +13,6 @@ import {
   proficiencyFromReps,
   retention as retainedProbability,
 } from "./lib/practice/scheduler";
-import { openPracticeFlags } from "./lib/practiceFlags";
 import { normalizeLabel } from "./lib/nodeDepthHelpers";
 import { strandHeadlineFor } from "../shared/practiceDomainLabels";
 
@@ -97,7 +96,7 @@ export const subjectRollup = teacherQuery({
     await requireActiveScholarAccess(ctx, ctx.user, args.scholarId);
     const now = Date.now();
 
-    const [nodes, masteryRows, practiceFlags, allObservations] = await Promise.all([
+    const [nodes, masteryRows, allObservations] = await Promise.all([
       ctx.db
         .query("knowledgeNodes")
         .withIndex("by_domain", (q) => q.eq("domain", args.domain))
@@ -108,14 +107,12 @@ export const subjectRollup = teacherQuery({
           q.eq("scholarId", args.scholarId).eq("domain", args.domain),
         )
         .collect(),
-      openPracticeFlags(ctx, args.scholarId, { domain: args.domain }, now),
       ctx.db
         .query("masteryObservations")
         .withIndex("by_scholar", (q) => q.eq("scholarId", args.scholarId))
         .collect(),
     ]);
 
-    const nodeByKey = new Map(nodes.map((node) => [node.nodeKey, node]));
     const masteryByKey = new Map(masteryRows.map((row) => [row.skillKey, row]));
     const nodesByStrand = new Map<string, typeof nodes>();
     for (const node of nodes) {
@@ -167,19 +164,6 @@ export const subjectRollup = teacherQuery({
         confirmingCount: summary.confirmingCount,
       }));
 
-    const openMisconceptions = practiceFlags
-      .flatMap(({ nodeKey, patterns }) =>
-        patterns.map((open) => ({
-          nodeKey,
-          skillLabel: nodeByKey.get(nodeKey)?.label ?? nodeKey,
-          pattern: open.pattern,
-          phrasing: open.phrasing,
-          count14d: open.count,
-          lastAt: open.lastAt,
-        })),
-      )
-      .sort((a, b) => b.lastAt - a.lastAt);
-
     const domainNodeKeys = new Set(nodes.map((node) => node.nodeKey));
     const normalizedDomain = normalizeLabel(args.domain);
     const highlightByIdentity = new Map<
@@ -212,7 +196,6 @@ export const subjectRollup = teacherQuery({
 
     return {
       strands,
-      openMisconceptions,
       observerHighlights,
     };
   },

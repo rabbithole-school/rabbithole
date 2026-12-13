@@ -35,6 +35,8 @@ import {
 } from "./portfolioAssess";
 import { requireActiveLearnerInstitution } from "./lib/scholarEnrollment";
 import { assertProposedQuestIsOwn } from "./lib/questStructure";
+import { portfolioWorkTime } from "./lib/scanWorkDate";
+import { reconsolidateMovedNote } from "./masteryObservations";
 
 /** Resolve an activity's lesson + unit ancestors (best-effort). */
 async function activityAncestors(
@@ -123,6 +125,7 @@ async function ensureCompletion(
   activityId: Id<"activities">,
   assignmentId: Id<"assignments"> | undefined,
   sessionId: Id<"sessions">,
+  completedAt: number,
 ): Promise<void> {
   const rows = await ctx.db
     .query("activityCompletions")
@@ -145,10 +148,69 @@ async function ensureCompletion(
     activityId,
     lessonId,
     unitId,
-    completedAt: Date.now(),
+    completedAt,
     sessionId,
     assignmentId,
   });
+}
+
+/**
+ * When a scanned offline session's work was done: the day its latest page
+ * says (`portfolioWorkTime`). Undefined when the session holds no scanned
+ * page, or holds work that didn't come through the scanner, which keeps its
+ * own times.
+ */
+export async function offlineSessionWorkTime(
+  ctx: MutationCtx,
+  sessionId: Id<"sessions">,
+): Promise<number | undefined> {
+  let latest: number | undefined;
+  for (const deliverable of await ctx.db
+    .query("deliverables")
+    .withIndex("by_session", (q) => q.eq("sessionId", sessionId))
+    .collect()) {
+    if (!deliverable.portfolioItemId) return undefined;
+    const item = await ctx.db.get(deliverable.portfolioItemId);
+    if (!item) continue;
+    const at = portfolioWorkTime(item);
+    if (latest === undefined || at > latest) latest = at;
+  }
+  return latest;
+}
+
+/**
+ * Date what a scanned offline session holds by its pages: its completion and
+ * its rubric notes take `offlineSessionWorkTime`. Without this, September
+ * sheets scanned on a December day mark that December day's activities done.
+ */
+export async function dateOfflineSessionByPages(
+  ctx: MutationCtx,
+  sessionId: Id<"sessions">,
+): Promise<void> {
+  const at = await offlineSessionWorkTime(ctx, sessionId);
+  if (at === undefined) return;
+  const session = await ctx.db.get(sessionId);
+  if (session?.activityId) {
+    const completions = await ctx.db
+      .query("activityCompletions")
+      .withIndex("by_scholar_activity", (q) =>
+        q.eq("scholarId", session.userId).eq("activityId", session.activityId as Id<"activities">),
+      )
+      .collect();
+    for (const completion of completions) {
+      if (completion.sessionId === sessionId && completion.completedAt !== at) {
+        await ctx.db.patch(completion._id, { completedAt: at });
+      }
+    }
+  }
+  for (const note of await ctx.db
+    .query("masteryObservations")
+    .withIndex("by_session", (q) => q.eq("sessionId", sessionId))
+    .collect()) {
+    if (note.evidenceType !== "rubricCheck" || note.observedAt === at) continue;
+    await ctx.db.patch(note._id, { observedAt: at });
+    await reconsolidateMovedNote(ctx, note._id);
+  }
 }
 
 /**
@@ -238,6 +300,7 @@ export async function reconcilePortfolioMaterialization(
       const oldProjectId = row.sessionId as Id<"sessions">;
       await ctx.db.delete(row._id);
       await clearOfflineSessionIfEmpty(ctx, oldProjectId);
+      await dateOfflineSessionByPages(ctx, oldProjectId);
     }
     // Nothing materializes here — but a scan filed to a scholar with no
     // activity is still the kid's work, and the observer can read it directly
@@ -271,6 +334,7 @@ export async function reconcilePortfolioMaterialization(
     if (!remaining.has(existingRow.scholarId)) {
       await ctx.db.delete(existingRow._id);
       await clearOfflineSessionIfEmpty(ctx, existingRow.sessionId as Id<"sessions">);
+      await dateOfflineSessionByPages(ctx, existingRow.sessionId as Id<"sessions">);
     }
   }
   for (const scholarId of scholarIds) {
@@ -285,6 +349,7 @@ export async function reconcilePortfolioMaterialization(
       });
       if (oldProjectId !== targetProjectId) {
         await clearOfflineSessionIfEmpty(ctx, oldProjectId);
+        await dateOfflineSessionByPages(ctx, oldProjectId);
       }
       if (scholarIds.length === 1) {
         await maybeScheduleArtifactAssessment(ctx, existingRow._id);
@@ -292,12 +357,17 @@ export async function reconcilePortfolioMaterialization(
     } else {
       const deliverableId = await ctx.db.insert("deliverables", {
         activityId, scholarId, sessionId: targetProjectId, assignmentId,
+        // The hand-in time, and the row's version for rubric checks
+        // (deliverables.applyCheckResult), so never re-dated.
         portfolioItemId: itemId, submittedAt: Date.now(),
       });
       if (scholarIds.length === 1) {
         await maybeScheduleArtifactAssessment(ctx, deliverableId);
       }
     }
-    await ensureCompletion(ctx, scholarId, activityId, assignmentId, targetProjectId);
+    await ensureCompletion(
+      ctx, scholarId, activityId, assignmentId, targetProjectId, portfolioWorkTime(item),
+    );
+    await dateOfflineSessionByPages(ctx, targetProjectId);
   }
 }

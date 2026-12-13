@@ -11,8 +11,8 @@
  * REDACTION (why we do NOT also write a mastery observation): the rubric is
  * teacher-facing analysis. A masteryObservations row carries numeric
  * masteryLevel + confidenceScore that ARE returned by scholar-/parent-readable
- * reads (masteryObservations.listForScholar, parents.childMastery, rendered in
- * MasteryTab / the parent portrait). Deriving those numbers from the rubric —
+ * reads (masteryObservations.listForScholar, the parent aide's mastery read,
+ * rendered in MasteryTab). Deriving those numbers from the rubric —
  * or even stamping fixed ones off a teach-back — leaks a teacher-only assessment
  * into a kid/parent surface and risks over-claiming mastery off a single viva.
  * So teach-back scoring lives EXCLUSIVELY on the teacher-only teachBacks row

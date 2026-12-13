@@ -59,7 +59,12 @@ import {
   breakerLegacyOffer,
   breakerLegacyRecovery,
   breakerRecovered,
+  breakerControlLabel,
+  breakerHandoffOpener,
   newBreakerFlow,
+  PERSISTENT_CONTINUE_LABEL,
+  PERSISTENT_OPENER_BODY,
+  SPIRAL_HANDOFF_OPENER,
   requestBreakerEasyFinish,
   type BreakerEvent,
   type BreakerFlow,
@@ -1363,5 +1368,72 @@ describe("breakerEpisodeAppliesToRun", () => {
         mixedDomains: ["probability", "geometry-measurement"],
       }),
     ).toBe(false);
+  });
+});
+
+// ── The persistent-skill opener (entry "persistent") ───────────────────────
+
+describe("persistent opener copy and controls", () => {
+  const all: BreakerFlow[] = [
+    newBreakerFlow("opening"),
+    newBreakerFlow("unavailable"),
+    advanceBreakerFlow(newBreakerFlow("opening"), { type: "repairOpened" }),
+    advanceBreakerFlow(
+      advanceBreakerFlow(newBreakerFlow("opening"), { type: "repairOpened" }),
+      { type: "repairDone" },
+    ),
+    advanceBreakerFlow(newBreakerFlow("unavailable"), { type: "coachOpened" }),
+    { stage: "fresh", repair: "done", coachUsed: true },
+    { stage: "close", repair: "done", coachUsed: true, fresh: { correct: false, assisted: false, verified: true } },
+    { stage: "close", repair: "done", coachUsed: true, fresh: { correct: true, assisted: false, verified: true } },
+  ];
+
+  it("never offers an easy way out or a coach button", () => {
+    for (const flow of all) {
+      const controls = breakerControls(flow, true, "persistent");
+      const offered = [controls.primary, ...controls.peers];
+      expect(offered).not.toContain("easyFinish");
+      expect(offered).not.toContain("coach");
+    }
+  });
+
+  it("after the fresh problem, right or wrong, the one control is Keep practicing", () => {
+    for (const flow of all.filter((f) => f.stage === "close")) {
+      expect(breakerControls(flow, true, "persistent")).toEqual({ primary: "continue", peers: [] });
+    }
+    expect(breakerControlLabel("continue")).toBe(PERSISTENT_CONTINUE_LABEL);
+    expect(PERSISTENT_CONTINUE_LABEL).toBe("Keep practicing");
+  });
+
+  it("uses its own copy, never the step-in's", () => {
+    const stepInOnly = [
+      SPIRAL_REPAIR_BODY,
+      SPIRAL_REPAIR_NO_STEP_BODY,
+      SPIRAL_HANDOFF_OPENER,
+      SPIRAL_WARM_CLOSE,
+    ];
+    for (const flow of all) {
+      const body = breakerBody(flow, true, "persistent");
+      expect(stepInOnly).not.toContain(body);
+      expect(stepInOnly).not.toContain(breakerCloseLine(flow, "persistent"));
+    }
+    expect(breakerBody(newBreakerFlow("opening"), true, "persistent")).toBe(
+      "This one was tricky last time. Let's look at it together.",
+    );
+    expect(breakerHandoffOpener("persistent")).toBe(PERSISTENT_OPENER_BODY);
+    expect(breakerHandoffOpener()).toBe(SPIRAL_HANDOFF_OPENER);
+    expect(breakerCloseLine(all[7], "persistent")).toBe("Nice. That one's coming along.");
+    expect(breakerCloseLine(all[6], "persistent")).toBe(
+      "Not yet. We'll come back to it another day.",
+    );
+  });
+
+
+  it("leaves every step-in answer exactly as it was", () => {
+    for (const flow of all) {
+      expect(breakerControls(flow, true, undefined)).toEqual(breakerControls(flow, true));
+      expect(breakerBody(flow, true, undefined)).toEqual(breakerBody(flow, true));
+      expect(breakerCloseLine(flow, undefined)).toEqual(breakerCloseLine(flow));
+    }
   });
 });

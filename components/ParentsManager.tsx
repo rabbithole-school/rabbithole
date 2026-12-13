@@ -15,8 +15,11 @@ import {
   Text,
   VStack,
 } from "@chakra-ui/react";
-import { Trash, Plus, Link, Check } from "@phosphor-icons/react";
+import { Trash, Plus, Link, Check, EnvelopeSimple } from "@phosphor-icons/react";
 import { StyledDialogContent } from "@/components/ui/StyledDialogContent";
+import { useCurrentUser } from "@/hooks/useCurrentUser";
+import { isTeacherRole } from "@/convex/lib/roles";
+import { serverErrorMessage } from "@/lib/serverErrorMessage";
 
 /**
  * Scholar-admin (teacher / admin / operations staff) panel for a scholar's linked
@@ -24,12 +27,22 @@ import { StyledDialogContent } from "@/components/ui/StyledDialogContent";
  * generating a one-time sign-in link are both modals (the inline forms were
  * too cramped). A parent opens the link, sets up a passkey, and from then on
  * signs in passwordless — no email needed.
+ *
+ * The link signs whoever opens it in as that parent, and a linked parent sees
+ * this child's records, so only teachers and admins copy links or add parents
+ * (server: lib/auth.mayHoldParentSignIn, parents.createParent). Operations
+ * staff email the parent an invite instead, to the address on file.
  */
 export function ParentsManager({ scholarId }: { scholarId: Id<"users"> }) {
   const parents = useQuery(api.parents.listForScholar, { scholarId }) ?? [];
   const createParent = useMutation(api.parents.createParent);
   const unlinkGuardian = useMutation(api.parents.unlinkGuardian);
   const issueEnrollLink = useMutation(api.enrollment.issueParentEnrollLink);
+  const sendInvite = useMutation(api.parents.sendClaimInvite);
+  const { user } = useCurrentUser();
+  // Teachers and admins only: a sign-in link signs its holder in as the
+  // parent, and a newly linked parent sees this child's records.
+  const canGrantParentAccess = isTeacherRole(user?.role);
 
   // Add-parent modal
   const [addOpen, setAddOpen] = useState(false);
@@ -44,6 +57,10 @@ export function ParentsManager({ scholarId }: { scholarId: Id<"users"> }) {
   const [link, setLink] = useState<{ name: string; url: string } | null>(null);
   const [linkBusy, setLinkBusy] = useState(false);
   const [copied, setCopied] = useState(false);
+  // Result of an emailed invite, shown under the header.
+  const [inviteNote, setInviteNote] = useState<{ ok: boolean; text: string } | null>(
+    null,
+  );
 
   const resetAdd = () => {
     setName("");
@@ -72,7 +89,7 @@ export function ParentsManager({ scholarId }: { scholarId: Id<"users"> }) {
       resetAdd();
       setAddOpen(false);
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      setError(serverErrorMessage(e, "Couldn't add the parent. Try again."));
       setBusy(false);
     }
   };
@@ -80,13 +97,35 @@ export function ParentsManager({ scholarId }: { scholarId: Id<"users"> }) {
   const handleMakeLink = async (parentId: Id<"users">, parentName: string) => {
     setLinkBusy(true);
     setCopied(false);
+    setInviteNote(null);
     try {
       const res = await issueEnrollLink({ parentId });
       const url =
         (typeof window !== "undefined" ? window.location.origin : "") + res.path;
       setLink({ name: parentName, url });
     } catch (e) {
-      console.error("Issue enroll link failed:", e);
+      // A teacher who can't see every child linked to this parent is refused;
+      // the refusal says what to do instead, so show it.
+      setInviteNote({
+        ok: false,
+        text: serverErrorMessage(e, "Couldn't make the link. Try again."),
+      });
+    } finally {
+      setLinkBusy(false);
+    }
+  };
+
+  const handleInvite = async (parentId: Id<"users">) => {
+    setLinkBusy(true);
+    setInviteNote(null);
+    try {
+      const res = await sendInvite({ parentId });
+      setInviteNote({ ok: true, text: `Invite sent to ${res.email}.` });
+    } catch (e) {
+      setInviteNote({
+        ok: false,
+        text: serverErrorMessage(e, "Couldn't send the invite. Try again."),
+      });
     } finally {
       setLinkBusy(false);
     }
@@ -98,19 +137,32 @@ export function ParentsManager({ scholarId }: { scholarId: Id<"users"> }) {
         <Text fontWeight="600" fontFamily="heading" color="navy.500" fontSize="sm">
           Parents
         </Text>
-        <Button
-          size="2xs"
-          variant="outline"
-          fontFamily="heading"
-          borderColor="gray.200"
-          onClick={() => {
-            resetAdd();
-            setAddOpen(true);
-          }}
-        >
-          <Plus style={{ marginRight: "4px" }} /> Add parent
-        </Button>
+        {canGrantParentAccess && (
+          <Button
+            size="2xs"
+            variant="outline"
+            fontFamily="heading"
+            borderColor="gray.200"
+            onClick={() => {
+              resetAdd();
+              setAddOpen(true);
+            }}
+          >
+            <Plus style={{ marginRight: "4px" }} /> Add parent
+          </Button>
+        )}
       </HStack>
+
+      {inviteNote && (
+        <Text
+          fontFamily="body"
+          fontSize="sm"
+          color={inviteNote.ok ? "charcoal.500" : "red.500"}
+          mb={3}
+        >
+          {inviteNote.text}
+        </Text>
+      )}
 
       {parents.length === 0 ? (
         <Text fontFamily="body" fontSize="xs" color="charcoal.300">
@@ -139,16 +191,34 @@ export function ParentsManager({ scholarId }: { scholarId: Id<"users"> }) {
                 )}
               </Box>
               <HStack gap={1} flexShrink={0}>
-                <Button
-                  size="2xs"
-                  variant="outline"
-                  fontFamily="heading"
-                  borderColor="gray.200"
-                  disabled={linkBusy}
-                  onClick={() => handleMakeLink(p._id, p.name ?? "the parent")}
-                >
-                  <Link style={{ marginRight: "4px" }} /> Sign-in link
-                </Button>
+                {canGrantParentAccess ? (
+                  <Button
+                    size="2xs"
+                    variant="outline"
+                    fontFamily="heading"
+                    borderColor="gray.200"
+                    disabled={linkBusy}
+                    onClick={() => handleMakeLink(p._id, p.name ?? "the parent")}
+                  >
+                    <Link style={{ marginRight: "4px" }} /> Sign-in link
+                  </Button>
+                ) : (
+                  <Button
+                    size="2xs"
+                    variant="outline"
+                    fontFamily="heading"
+                    borderColor="gray.200"
+                    disabled={linkBusy || !p.email}
+                    title={
+                      p.email
+                        ? `Email ${p.email} an invite to sign in`
+                        : "No email on file for this parent"
+                    }
+                    onClick={() => handleInvite(p._id)}
+                  >
+                    <EnvelopeSimple style={{ marginRight: "4px" }} /> Invite
+                  </Button>
+                )}
                 <IconButton
                   aria-label="Unlink parent"
                   size="xs"
@@ -217,8 +287,7 @@ export function ParentsManager({ scholarId }: { scholarId: Id<"users"> }) {
                       fontFamily="body"
                     />
                     <Text fontFamily="body" fontSize="2xs" color="charcoal.400" mt={1}>
-                      Used to identify the account. They&apos;ll sign in with a
-                      passkey via a link you generate next.
+                      Used to identify the account and to email them a sign-in.
                     </Text>
                   </Box>
                   <Box>

@@ -13,9 +13,10 @@
  * until auth is ready).
  */
 import { useCallback, useEffect, useRef, useState } from "react";
-import { useQuery } from "convex/react";
 import { useConvexAuth } from "@convex-dev/auth/react";
 
+import { useContainedQuery } from "@/hooks/useContainedQuery";
+import { nextRetained } from "@/hooks/useSmoothedQuery";
 import { api } from "@/lib/convex";
 
 /** A single hydrated row from `scholarUnitBadges.myEarnedBadges` (live). */
@@ -26,10 +27,18 @@ export type EarnedBadge = NonNullable<
 function useEarnedBadges() {
   const { isAuthenticated } = useConvexAuth();
   // Skip the query when not authenticated to avoid throwing an unhandled error.
-  return useQuery(
+  // Contained: BadgeAwardOverlay sits at the app root, beside every screen's
+  // boundary, so a plain useQuery would rethrow a failed read here and abort
+  // the app. While a read is failing, the last list stands, so an open
+  // celebration stays up; signing out drops it.
+  const live = useContainedQuery(
     api.scholarUnitBadges.myEarnedBadges,
     isAuthenticated ? {} : "skip",
-  );
+  ).data;
+  const [last, setLast] = useState(live);
+  const badges = nextRetained(live, last, !isAuthenticated);
+  if (badges !== last) setLast(badges);
+  return badges;
 }
 
 type HookResult = {

@@ -17,7 +17,7 @@ prompt — what's scored is what ships.
 
 ```bash
 bash evals/physical-task/run.sh --samples 3        # regression gate (exits non-zero on regression)
-ANTHROPIC_API_KEY=... npx tsx evals/physical-task/run.ts --samples 3 --no-gate   # report only
+ANTHROPIC_API_KEY=... pnpm eval:tsx evals/physical-task/run.ts --samples 3 --no-gate   # report only
 ```
 
 Flags: `--samples N` (per case, default 3), `--out DIR`, `--no-gate` (report

@@ -5,6 +5,7 @@ import { api, internal } from "../_generated/api";
 import type { Id } from "../_generated/dataModel";
 import schema from "../schema";
 import { emptyHealthRecordFields } from "../lib/healthRecord";
+import { needsReview } from "../lib/portfolioStatus";
 import { sha256Hex } from "../lib/oauthCrypto";
 
 const modules = (
@@ -1900,6 +1901,43 @@ describe("capture stations", () => {
         scholarIds: [scholarA],
       }),
     ).rejects.toThrow(/already been curated/i);
+  });
+
+  test("a kiosk retag after staff cleared the scholars confirms the match again", async () => {
+    const { t, session, scholarA } = await setup();
+    const upload = await reserveUploadedBlob(t, session.sessionToken);
+    const capture = await t.mutation(api.captureStations.registerCapture, {
+      sessionToken: session.sessionToken,
+      deviceId: "capture-ipad-01",
+      reservationId: upload.reservationId,
+      scholarIds: [scholarA],
+    });
+    // What clearing every scholar in the upload queue leaves behind
+    // (portfolio.setAttributions with an empty list).
+    await t.run(async (ctx) => {
+      const rows = await ctx.db
+        .query("portfolioAttributions")
+        .withIndex("by_item", (q) =>
+          q.eq("portfolioItemId", capture.portfolioItemId),
+        )
+        .collect();
+      for (const row of rows) await ctx.db.delete(row._id);
+      await ctx.db.patch(capture.portfolioItemId, {
+        scholarId: undefined,
+        matchStatus: "unmatched",
+      });
+    });
+
+    await t.mutation(api.captureStations.updateCaptureScholars, {
+      sessionToken: session.sessionToken,
+      deviceId: "capture-ipad-01",
+      captureId: capture.captureId,
+      scholarIds: [scholarA],
+    });
+
+    const item = await t.run((ctx) => ctx.db.get(capture.portfolioItemId));
+    expect(item).toMatchObject({ scholarId: scholarA, matchStatus: "confirmed" });
+    expect(needsReview(item!)).toBe(false);
   });
 
   test("setCaptureLabel names a capture the kiosk session owns", async () => {

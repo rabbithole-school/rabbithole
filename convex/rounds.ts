@@ -1,5 +1,5 @@
 import { v } from "convex/values";
-import { isWithdrawn } from "./lib/enrollmentStanding";
+import { isEnrolledScholar, isWithdrawn } from "./lib/enrollmentStanding";
 import type { Doc, Id } from "./_generated/dataModel";
 import type { MutationCtx, QueryCtx } from "./_generated/server";
 import { teacherMutation, teacherQuery } from "./lib/customFunctions";
@@ -9,8 +9,8 @@ import {
 } from "./lib/access";
 import { resolveInstitutionLens } from "./lib/institutionLens";
 import { currentReportingPeriod } from "./reportingPeriods";
-import { rosterPulseForScholarIds } from "./scholars";
-import type { ScholarPulse } from "./lib/rosterPulse";
+import { observerReadsForScholarIds } from "./scholars";
+import type { ObserverRead } from "./lib/rosterPulse";
 import {
   roundsAnchorFor,
   roundsWeekKey,
@@ -143,7 +143,8 @@ function anchorFor(
  *
  * Read through the institution+role index and then narrowed by the canonical
  * access boundary, so a roster row this caller could not open individually
- * never lands on their agenda either.
+ * never lands on their agenda either. Enrolled scholars only: a program guest
+ * or a visitor is not on a staff meeting's agenda.
  */
 async function rosterForInstitution(
   ctx: ScopeCtx,
@@ -158,7 +159,7 @@ async function rosterForInstitution(
   return inInstitution
     .filter(
       (scholar) =>
-        scholar.enrollmentStanding !== "program_guest" && !isWithdrawn(scholar),
+        isEnrolledScholar(scholar) && !isWithdrawn(scholar),
     )
     .sort(
       (a, b) =>
@@ -455,7 +456,7 @@ export type RoundsWeekScholar = {
   observations: RoundsWeekObservation[];
   mastery: RoundsWeekMastery[];
   practice: RoundsWeekPractice;
-  pulse: ScholarPulse | null;
+  pulse: ObserverRead | null;
   guidance: RoundsWeekGuidance[];
 };
 
@@ -552,7 +553,7 @@ export const week = teacherQuery({
 
     const loadMeeting = meetingLoader(ctx);
     const loadUser = userLoader(ctx);
-    const pulses = await rosterPulseForScholarIds(
+    const pulses = await observerReadsForScholarIds(
       ctx,
       roster.map((scholar) => scholar._id),
       window.startMs,

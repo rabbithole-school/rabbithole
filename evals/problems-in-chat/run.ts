@@ -1,7 +1,7 @@
 /**
  * ⑮ problems-in-chat eval — main runner.
  *
- *   ANTHROPIC_API_KEY=... npx tsx evals/problems-in-chat/run.ts [flags]
+ *   ANTHROPIC_API_KEY=... pnpm eval:tsx evals/problems-in-chat/run.ts [flags]
  *   ./evals/problems-in-chat/run.sh [flags]
  *
  * Flags:

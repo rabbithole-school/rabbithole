@@ -4,6 +4,8 @@ import { breakerHydrationEvent } from "@/lib/breakerHydration";
 
 import {
   newPracticeState,
+  openerHydrationEvent,
+  persistentOpenerStopTarget,
   practiceReduce,
   type PracticeState,
 } from "../../../vendor/shared/practiceMachine";
@@ -343,5 +345,43 @@ describe("breakerHydrationEvent (native binding seam)", () => {
   it("passes the run input key the screen is serving through to the machine", () => {
     expect(breakerHydrationEvent(serverEpisode(), "inputs-k").inputKey).toBe("inputs-k");
     expect(breakerHydrationEvent(serverEpisode())).not.toHaveProperty("inputKey");
+  });
+});
+
+// ── The persistent-skill opener (practiceSession.opener) ──────────────────
+// `activeBreakerEpisode` never reports an opener, so it reaches the iPad only
+// through the run load (`openerHydrationEvent`). The subscription's null that
+// follows must not drop it: the vendored reducer keeps a persistent breaker on
+// `hydrate:noBreakerForRun`, and a cold relaunch simply re-serves it.
+
+describe("persistent opener hydration (native)", () => {
+  function opened() {
+    return practiceReduce(
+      start(),
+      openerHydrationEvent(
+        {
+          entry: "persistent",
+          triggerAttemptId: "attempt-opener",
+          triggerItemId: "count_to_10#1000",
+          triggerNodeKey: "count_to_10",
+          domain: "whole-number-arithmetic",
+          missStreak: 0,
+          flow: newBreakerFlow("opening"),
+          confirmedLifecycle: [],
+        },
+        "inputs-a",
+      ),
+    ).state;
+  }
+
+  it("lands the opener with its entry and survives the subscription's null", () => {
+    const state = opened();
+    expect(state.breaker?.entry).toBe("persistent");
+    const after = practiceReduce(state, { type: "hydrate:noBreakerForRun" });
+    expect(after.state.breaker?.entry).toBe("persistent");
+  });
+
+  it("has nothing to stop before it started", () => {
+    expect(persistentOpenerStopTarget(opened())).toBeNull();
   });
 });

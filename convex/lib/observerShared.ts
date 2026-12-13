@@ -16,8 +16,9 @@ import { withoutAppStateDefaults } from "../../shared/appStateDefaults";
 import { OBSERVER_ORIGIN_LABELS, type ObserverOrigin } from "./observerOrigin";
 import type { AppAiContextTurn } from "./appUpdateTools";
 import type { ImageContentPart } from "./imageBytes";
-import { isTypedScholarText, type InputModality } from "./inputModality";
+import type { InputModality } from "./inputModality";
 import { countWords } from "./readingLevels";
+import type { HiddenTruths } from "./spottedFlair";
 import { scholarNamePronounHint } from "./scholarPronouns";
 import {
   SESSION_SIGNAL_TYPES,
@@ -33,23 +34,16 @@ export const OBSERVER_TOOL = {
     // talkLevel is required (TRA-515): as an optional field the model skipped it
     // on ~40% of sessions in the spot eval, including fluent ones. Thin samples
     // are discarded downstream by the 100-word floor (`validTalkJudgment`).
-    required: ["pulse", "observations", "sessionSignals", "interests", "crossDomainConnections", "seeds", "talkLevel", "spottedFlair"],
+    required: ["pulse", "observations", "sessionSignals", "interests", "crossDomainConnections", "seeds", "talkLevel", "spottedFlair", "comeOver"],
     properties: {
-      inferredReadingLevel: {
-        type: "string" as const,
-        description: "Estimated grade level of the scholar's TYPED writing. Use only lines labelled SCHOLAR:; ignore SCHOLAR (spoken) and APP BUTTON lines. A grade 1-12 with an optional tenth (e.g. 7 or 7.3), K, or college. Omit if insufficient evidence.",
-      },
       talkLevel: {
         type: "string" as const,
-        description: "The grade at which a typical child would produce the LANGUAGE the scholar used this session — vocabulary and sentence complexity, not how sophisticated the ideas are (section 7b). SCHOLAR and SCHOLAR (spoken) lines both count; ignore spelling, punctuation and capitalisation. K, a whole grade 1-12, or college. Always give your best estimate, even from a short session; when torn between two grades, give the lower.",
+        description: "The grade at which a typical child would produce the LANGUAGE the scholar used this session — vocabulary and sentence complexity, not how sophisticated the ideas are (section 7). SCHOLAR and SCHOLAR (spoken) lines both count; ignore spelling, punctuation and capitalisation. K, a whole grade 1-12, or college. Always give your best estimate, even from a short session; when torn between two grades, give the lower.",
       },
       pulse: {
         type: "object" as const,
-        required: ["engagementScore", "complexityLevel", "onTaskScore", "topics", "learningIndicators", "concernFlags", "summary", "pulseScore"],
+        required: ["topics", "learningIndicators", "concernFlags", "summary", "pulseScore"],
         properties: {
-          engagementScore: { type: "number" as const, description: "0-1 engagement level" },
-          complexityLevel: { type: "number" as const, description: "0-1 intellectual depth" },
-          onTaskScore: { type: "number" as const, description: "0-1 focus and productivity" },
           topics: { type: "array" as const, items: { type: "string" as const } },
           learningIndicators: { type: "array" as const, items: { type: "string" as const } },
           concernFlags: { type: "array" as const, items: { type: "string" as const } },
@@ -73,9 +67,7 @@ export const OBSERVER_TOOL = {
             studentInitiated: { type: "boolean" as const },
             transcriptExcerpt: { type: "string" as const, description: "Short exact quote of the SCHOLAR turn that evidences this observation." },
             sourceMessageId: { type: "string" as const, description: "Optional: the exact id inside brackets on the SCHOLAR transcript line the excerpt comes from. Never cite a TUTOR line." },
-            standardNotations: { type: "array" as const, items: { type: "string" as const }, description: "Optional formal standard codes" },
             fluencyLevel: { type: "integer" as const, enum: [1, 2, 3], description: "OPTIONAL automaticity. Set ONLY when the exchange genuinely shows speed/ease — a quick-recall or routine sub-skill answered instantly and correctly (automatic), smoothly with a little thought (fluent), or correctly but slowly/haltingly (effortful). 1=effortful, 2=fluent, 3=automatic. OMIT for almost every observation: a normal chat is a weak fluency sensor, and a wrong/absent answer says nothing about fluency. Never guess." },
-            pcmDimension: { type: "string" as const, enum: ["core", "connections", "practice", "identity"], description: "OPTIONAL PCM dimension tag — set ONLY when this evidence clearly belongs to one: core = grasp of essential knowledge/skills; connections = an interdisciplinary link or systems view; practice = working like a practitioner (designed an investigation, revised on evidence, cited a source); identity = self-awareness/interest/meaning (chose the harder path, tied it to their own life). Omit when it's not clear-cut." },
             supersedesObservationId: { type: "string" as const, description: "ID of observation being replaced, or omit for new" },
           },
         },
@@ -144,7 +136,6 @@ export const OBSERVER_TOOL = {
             description: { type: "string" as const },
             studentInitiated: { type: "boolean" as const },
             transcriptExcerpt: { type: "string" as const },
-            pcmDimension: { type: "string" as const, enum: ["core", "connections", "practice", "identity"], description: "OPTIONAL PCM tag — a cross-domain connection is almost always connections-dimension evidence; set it when clear, omit otherwise." },
           },
         },
       },
@@ -267,6 +258,25 @@ export const OBSERVER_TOOL = {
           },
         },
       },
+      comeOver: {
+        type: "object" as const,
+        description:
+          "REQUIRED on every pass (section 1e): does an adult need to come over to this child now, judged at the END of the transcript? Usually \"no\". A \"yes\" needs why and quote; without a scholar line to quote, answer \"no\".",
+        required: ["answer"],
+        properties: {
+          answer: { type: "string" as const, enum: ["yes", "no"] },
+          why: {
+            type: "string" as const,
+            description:
+              "For \"yes\": one plain sentence for the teacher saying what the child needs and why. Omit for \"no\".",
+          },
+          quote: {
+            type: "string" as const,
+            description:
+              "For \"yes\": the child's own words, copied exactly from one SCHOLAR line (prefer a typed line): at least three words, or the whole line when it is shorter. Never the tutor's words. Omit for \"no\".",
+          },
+        },
+      },
       spottedFlair: {
         type: "object" as const,
         description:
@@ -317,6 +327,42 @@ export const OBSERVER_TOOL = {
   },
 };
 
+/**
+ * The observer tool for a session whose app has a world contract with truths
+ * still to find (convex/lib/spottedFlair.ts → found truths): the spottedFlair
+ * decision gains `truth`. Every other session sends {@link OBSERVER_TOOL}
+ * itself, byte-identical to before.
+ */
+export function observerTool(
+  options: { foundTruths?: boolean } = {},
+): typeof OBSERVER_TOOL {
+  if (!options.foundTruths) return OBSERVER_TOOL;
+  const props = OBSERVER_TOOL.input_schema.properties;
+  // Built as a value first, so the extra `truth` property widens nothing:
+  // every caller keeps OBSERVER_TOOL's exact type.
+  const withTruth = {
+    ...OBSERVER_TOOL,
+    input_schema: {
+      ...OBSERVER_TOOL.input_schema,
+      properties: {
+        ...props,
+        spottedFlair: {
+          ...props.spottedFlair,
+          properties: {
+            ...props.spottedFlair.properties,
+            truth: {
+              type: "integer" as const,
+              description:
+                "Section 5c: set ONLY when the award is a found truth, to that truth's number in the Hidden truths list. Omit for an idea of the scholar's own.",
+            },
+          },
+        },
+      },
+    },
+  };
+  return withTruth;
+}
+
 // ─── Request ─────────────────────────────────────────────────────────
 
 /**
@@ -347,6 +393,8 @@ export function buildObserverRequest<S, U>(args: {
   system: S;
   userContent: U;
   model?: string;
+  /** A world app with truths still to find (see {@link observerTool}). */
+  foundTruths?: boolean;
 }) {
   const model = args.model ?? OBSERVER_MODEL;
   return {
@@ -356,7 +404,7 @@ export function buildObserverRequest<S, U>(args: {
       ? { output_config: { effort: OBSERVER_EFFORT } }
       : {}),
     system: args.system,
-    tools: [OBSERVER_TOOL],
+    tools: [observerTool({ foundTruths: args.foundTruths })],
     tool_choice: { type: "auto" as const },
     messages: [{ role: "user" as const, content: args.userContent }],
   };
@@ -456,27 +504,9 @@ function isScholarAuthoredTurn(message: ObserverHistoryMessage): boolean {
 }
 
 /**
- * Words the scholar TYPED in `history` — the only text the observer's
- * writing-derived grade estimate may be drawn from (TRA-513). Same
- * `isTypedScholarText` filter as the teacher-run estimator and the
- * Flesch-Kincaid trend; a tutor row, a generated image and an app button are
- * not the scholar's typing either.
- */
-export function typedScholarWordCount(
-  history: Pick<ObserverHistoryMessage, "sourceRole" | "generatedImage" | "inputModality" | "content">[],
-): number {
-  return history
-    .filter(
-      (m) => m.sourceRole === "user" && !m.generatedImage && isTypedScholarText(m),
-    )
-    .reduce((sum, m) => sum + countWords(m.content), 0);
-}
-
-/**
  * Words the scholar said OR typed in `history` — the sample the observer's
  * talk judgment (grade of the language used, TRA-515) is drawn from. Spoken turns
- * count here, unlike `typedScholarWordCount`: talk is how the child expresses
- * ideas, whatever way the words got in. App buttons, generated images and a
+ * count here: talk is how the child expresses ideas, whatever way the words got in. App buttons, generated images and a
  * turn a staff member typed in the scholar's session are not the scholar's words.
  */
 export function scholarWordCount(
@@ -757,9 +787,6 @@ export function parseObserverResponse(
     typeof rawPulse.summary === "string" &&
     rawPulse.summary.trim() !== ""
       ? {
-          engagementScore: rawPulse.engagementScore ?? 0.5,
-          complexityLevel: rawPulse.complexityLevel ?? 0.5,
-          onTaskScore: rawPulse.onTaskScore ?? 0.5,
           topics: rawPulse.topics ?? [],
           learningIndicators: rawPulse.learningIndicators ?? [],
           concernFlags: rawPulse.concernFlags ?? [],
@@ -769,7 +796,6 @@ export function parseObserverResponse(
         }
       : null;
   return {
-    inferredReadingLevel: parsed.inferredReadingLevel ?? undefined,
     // The schema asks for a string, but the model sometimes answers a bare
     // number (5); saveAnalysis validates whatever comes through.
     talkLevel:
@@ -782,6 +808,7 @@ export function parseObserverResponse(
     socialRelianceAlert: parsed.socialRelianceAlert ?? undefined,
     stuckAlert: parsed.stuckAlert ?? undefined,
     overwhelmAlert: parsed.overwhelmAlert ?? undefined,
+    comeOver: parseComeOver((parsed as { comeOver?: unknown }).comeOver),
     // Only an "award" with its scholar-facing text becomes a proposal; the
     // "none" decision and its reason are logged by the observer and dropped.
     ...parseSpottedFlairDecision(
@@ -805,6 +832,33 @@ export function parseObserverResponse(
   };
 }
 
+/**
+ * The come-over answer (section 1e), reduced to what the code acts on. The
+ * tool input is not strict, so a boolean answer and stray whitespace are
+ * accepted; anything that is not a yes or a no reads as no answer at all.
+ */
+export function parseComeOver(raw: unknown): ObserverResult["comeOver"] {
+  if (!raw || typeof raw !== "object") return undefined;
+  const r = raw as Record<string, unknown>;
+  const answer =
+    r.answer === true
+      ? "yes"
+      : r.answer === false
+        ? "no"
+        : typeof r.answer === "string"
+          ? r.answer.trim().toLowerCase()
+          : "";
+  if (answer === "no") return { answer: "no" };
+  if (answer !== "yes") return undefined;
+  const why = typeof r.why === "string" ? r.why.trim() : "";
+  const quote = typeof r.quote === "string" ? r.quote.trim() : "";
+  return {
+    answer: "yes",
+    ...(why ? { why } : {}),
+    ...(quote ? { quote } : {}),
+  };
+}
+
 /** The observer's spotted-flair decision, reduced to what the code acts on. */
 function parseSpottedFlairDecision(
   raw: unknown,
@@ -817,9 +871,24 @@ function parseSpottedFlairDecision(
   const sourceMessageId = field("sourceMessageId");
   const label = field("label");
   const note = field("note");
+  // A found truth's number; the model sometimes sends a numeric string.
+  const rawTruth = (raw as Record<string, unknown>).truth;
+  const truth =
+    typeof rawTruth === "number"
+      ? rawTruth
+      : typeof rawTruth === "string" && /^\d+$/.test(rawTruth.trim())
+        ? Number(rawTruth.trim())
+        : undefined;
   return {
     ...(field("decision") === "award" && sourceMessageId && label && note
-      ? { spottedFlair: { sourceMessageId, label, note } }
+      ? {
+          spottedFlair: {
+            sourceMessageId,
+            label,
+            note,
+            ...(truth !== undefined && Number.isInteger(truth) ? { truth } : {}),
+          },
+        }
       : {}),
     ...(field("reason") ? { spottedFlairReason: field("reason") } : {}),
   };
@@ -936,6 +1005,30 @@ export interface ObserverContext {
   listedGoals?: string | null;
   /** False once the session or weekly spotted-flair cap is spent. */
   spottedFlairOpen?: boolean;
+  /**
+   * A world app's hidden truths (convex/lib/spottedFlair.ts → found truths):
+   * the ones still to find and the ones already found. Null or absent for
+   * every other session, which renders exactly as before.
+   */
+  hiddenTruths?: HiddenTruths | null;
+  /**
+   * An app activity whose session has no app the scholar can play or change
+   * yet (no code artifact). Renders an "## App: none yet" header line, since
+   * a scholar with nothing to work on is a come-over yes (section 1e).
+   */
+  appMissing?: boolean;
+  /**
+   * The session's documents, as getSessionContext returns them. Only the
+   * writing boxes render (buildObserverWritingBoxSection): a scholar who types
+   * or dictates into the box beside the chat leaves no chat line, so without
+   * them the observer read only the tutor's side of the work.
+   */
+  artifactData?: ReadonlyArray<{
+    title: string;
+    content: string;
+    type?: string;
+    fixedApp?: string;
+  }> | null;
 }
 
 type ObserverMessageContext = Omit<ObserverContext, "origin"> & {
@@ -1005,6 +1098,43 @@ export function buildObserverAppStateSection(
   return lines.join("\n");
 }
 
+/** Characters of one writing box the observer reads; the rest is cut. */
+const OBSERVER_WRITING_BOX_CHAR_LIMIT = 4_000;
+
+/**
+ * The scholar's writing boxes, as they stand now. Writing that goes into a box
+ * never appears as a SCHOLAR line, so a session worked in the box (dictated
+ * paragraphs, with the tutor replying to each edit) read as tutor-only, the
+ * observer wrote nothing, and the day summary built from its observations came
+ * out blank. Apps are left out: their code is not the scholar's writing, and
+ * what they did renders as app state above.
+ */
+function buildObserverWritingBoxSection(
+  docs: ObserverContext["artifactData"],
+): string {
+  const boxes = (docs ?? []).filter(
+    (doc) =>
+      (doc.type === undefined || doc.type === "text") &&
+      !doc.fixedApp &&
+      doc.content.trim().length > 0,
+  );
+  if (boxes.length === 0) return "";
+  const lines = [
+    `\n## Writing boxes (${boxes.length})`,
+    `The scholar's own writing, typed or dictated into a box beside the chat. The tutor cannot write in a writing box, so this is evidence of the scholar's work just as their SCHOLAR lines are. Dictated text can carry speech-to-text errors: judge what the writing shows, not its spelling.`,
+  ];
+  for (const box of boxes) {
+    const text = box.content.trim();
+    lines.push(`### "${box.title}"`);
+    lines.push(
+      text.length <= OBSERVER_WRITING_BOX_CHAR_LIMIT
+        ? text
+        : `${text.slice(0, OBSERVER_WRITING_BOX_CHAR_LIMIT)}… [truncated]`,
+    );
+  }
+  return lines.join("\n");
+}
+
 /**
  * Build the observer user-message PREAMBLE (everything above the transcript):
  * scholar/project/unit headers, unit granules, current mastery, seeds, and the
@@ -1035,6 +1165,13 @@ function buildObserverHeader(
   parts.push(
     `## Origin: ${context.origin?.label ?? OBSERVER_ORIGIN_LABELS.assigned}`,
   );
+  // An app activity with no app yet: the transcript alone can't show it, and
+  // it decides the come-over question (section 1e).
+  if (context.appMissing) {
+    parts.push(
+      `## App: none yet. This is an app activity, and the session has no app for the scholar to play or change.`,
+    );
+  }
 
   // Unit granules — the EQ/EU attribution targets. Keys are what the
   // model must echo back in granuleAttributions.
@@ -1090,9 +1227,16 @@ function buildObserverHeader(
   );
   if (appStateSection) parts.push(appStateSection);
 
+  const writingBoxSection = buildObserverWritingBoxSection(
+    context.artifactData,
+  );
+  if (writingBoxSection) parts.push(writingBoxSection);
+
   // Spotted flair (section 5b): what is already listed, and whether the cap
   // leaves room. Callers that predate the field get "closed", so a fixture
   // or eval can never mint one by accident.
+  const truths = context.hiddenTruths ?? null;
+  const truthsOpen = (truths?.unfound.length ?? 0) > 0;
   if (context.spottedFlairOpen === true) {
     parts.push(`\n## Spotted flair: open`);
     parts.push(
@@ -1100,8 +1244,32 @@ function buildObserverHeader(
         ? `Already-listed goals (flair for these is paid elsewhere; never spot one of them):\n${context.listedGoals.trim()}`
         : `Already-listed goals: none.`,
     );
+  } else if (truthsOpen) {
+    parts.push(
+      `\n## Spotted flair: open for found truths only — an idea of the scholar's own cannot be spotted this pass.`,
+    );
   } else {
     parts.push(`\n## Spotted flair: closed — omit spottedFlair.`);
+  }
+  // A world app's hidden truths (section 5c). Absent for every other session.
+  if (truths && (truthsOpen || context.spottedFlairOpen === true)) {
+    parts.push(
+      `\n## Hidden truths (the teacher's, never shown to the scholar${truthsOpen ? "; section 5c" : ""})`,
+    );
+    parts.push(`The world the app is a model of: ${truths.world}`);
+    if (truths.question) {
+      parts.push(`The question the scholar sees: ${truths.question}`);
+    }
+    parts.push(
+      truthsOpen
+        ? `Not yet found:\n${truths.unfound.map((t) => `${t.number}. ${t.text}`).join("\n")}`
+        : `Not yet found: none — no found-truth award this pass.`,
+    );
+    if (truths.found.length > 0) {
+      parts.push(
+        `Already found in this session (no second flair, and never spot one as an idea of the scholar's own):\n${truths.found.map((t) => `- ${t}`).join("\n")}`,
+      );
+    }
   }
 
   return parts.join("\n");
@@ -1179,7 +1347,6 @@ export function buildObserverUserMessageBlocks(
 // ─── Result Type ─────────────────────────────────────────────────────
 
 export interface ObserverResult {
-  inferredReadingLevel?: string;
   /**
    * The grade a typical child would produce the scholar's language at
    * (TRA-515) — raw model output; `analysisHelpers.saveAnalysis` validates it.
@@ -1244,13 +1411,23 @@ export interface ObserverResult {
     sourceMessageId: string;
     label: string;
     note: string;
+    /** A found truth: its number in the Hidden truths list (section 5c). */
+    truth?: number;
   };
   /** The observer's one-sentence reason for its spotted-flair decision. */
   spottedFlairReason?: string;
+  /**
+   * Does an adult need to come over to this child now (section 1e)? The only
+   * observer reading that pages a teacher about the work itself; a yes is
+   * raised by convex/comeOverAlert.ts once `resolveComeOver` grounds its
+   * quote. Replaced the on-task score and its pages (Dec 2026).
+   */
+  comeOver?: {
+    answer: "yes" | "no";
+    why?: string;
+    quote?: string;
+  };
   pulse: {
-    engagementScore: number;
-    complexityLevel: number;
-    onTaskScore: number;
     topics: string[];
     learningIndicators: string[];
     concernFlags: string[];
@@ -1268,10 +1445,8 @@ export interface ObserverResult {
     studentInitiated: boolean;
     transcriptExcerpt: string;
     sourceMessageId?: string | null;
-    standardNotations?: string[];
     supersedesObservationId?: string | null;
     fluencyLevel?: number | null;
-    pcmDimension?: "core" | "connections" | "practice" | "identity";
   }>;
   sessionSignals: Array<{
     signalType: string;
@@ -1293,7 +1468,6 @@ export interface ObserverResult {
     description: string;
     studentInitiated: boolean;
     transcriptExcerpt?: string;
-    pcmDimension?: "core" | "connections" | "practice" | "identity";
   }>;
   seeds: Array<{
     suggestionType: string;
@@ -1377,6 +1551,8 @@ export interface GroundedAlertExcerpt {
   excerpt: string;
   /** How the scholar turn it came from was entered. */
   inputModality?: InputModality;
+  /** When that turn was written (come-over only; see `resolveComeOver`). */
+  turnAt?: number;
 }
 
 /**
@@ -1662,6 +1838,166 @@ export function alertEvidenceWatermark(
   return newest;
 }
 
+// ─── Come over (section 1e) ───────────────────────────────────────────
+
+/**
+ * Why a come-over answer did or did not become a page. Only `raise` reaches a
+ * teacher; every other reason is logged and dropped.
+ */
+export type ComeOverDecision =
+  | { raise: true; why: string; quote: GroundedAlertExcerpt }
+  | {
+      raise: false;
+      reason:
+        | "absent"
+        | "no"
+        | "no_why"
+        | "no_quote"
+        | "short_quote"
+        | "ungrounded"
+        | "stale";
+    };
+
+/**
+ * The shortest come-over quote that may stand on its own: three words or
+ * twelve characters. A shorter one ("no", "ok", "it") turns up in almost any
+ * conversation, so it proves nothing about this moment. It still counts when
+ * it is the child's whole line and has at least two words ("Create it"),
+ * because then it is everything the child said.
+ */
+const COME_OVER_MIN_QUOTE_WORDS = 3;
+const COME_OVER_MIN_QUOTE_CHARS = 12;
+const COME_OVER_MIN_WHOLE_LINE_WORDS = 2;
+
+function isWordChar(ch: string | undefined): boolean {
+  return ch !== undefined && /[\p{L}\p{N}]/u.test(ch);
+}
+
+/**
+ * `needle` appears in `haystack` without cutting a word in half, so "no" is
+ * not found in "I know". Both are already normalized
+ * (`normalizeExcerptForMatch`).
+ */
+function containsOnWordBoundaries(haystack: string, needle: string): boolean {
+  const startsWithWord = isWordChar(needle[0]);
+  const endsWithWord = isWordChar(needle[needle.length - 1]);
+  for (let at = haystack.indexOf(needle); at >= 0; at = haystack.indexOf(needle, at + 1)) {
+    if (startsWithWord && isWordChar(haystack[at - 1])) continue;
+    if (endsWithWord && isWordChar(haystack[at + needle.length])) continue;
+    return true;
+  }
+  return false;
+}
+
+function countQuoteWords(text: string): number {
+  return text.split(" ").filter((word) => /[\p{L}\p{N}]/u.test(word)).length;
+}
+
+/** A line without the punctuation around it, so "Create it!" is the line "create it". */
+function withoutEdgePunctuation(text: string): string {
+  return text.replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, "");
+}
+
+/**
+ * Decide whether this pass's come-over answer pages a teacher. A yes pages
+ * only with a one-sentence why and a quote of the child's own words that is
+ * both real and new:
+ *
+ * - Real: after trimming surrounding quote marks and a leading or trailing
+ *   ellipsis (`trimQuoteFraming`), the quote appears in a scholar turn the
+ *   model read this pass, on word boundaries, and is long enough to stand on
+ *   its own (see `COME_OVER_MIN_QUOTE_WORDS`).
+ * - New: at least one of the turns it matched is newer than the last pass
+ *   that raised a conversational alert on this session
+ *   (`sessions.alertEvidenceThrough`), so a moment a teacher was already
+ *   paged about never pages again, however many later passes re-read it.
+ *   The check reads the same turns, normalized the same way, that the
+ *   grounding matched, so an ellipsis or a stray quote mark can't make the
+ *   two disagree. Same reading of the watermark as `classifyAlertEvidence`:
+ *   no watermark, or an undated turn, counts as new.
+ *
+ * Kept separate from `groundAlertExcerpt` on purpose: `chat_stuck` and
+ * `chat_overwhelm` still use that plain substring match, and this stricter
+ * rule has only been checked against come-over quotes.
+ *
+ * `history` must be the window the model read (`observerTranscriptWindow`):
+ * a quote can only come from what the model saw.
+ */
+export function resolveComeOver(
+  comeOver: ObserverResult["comeOver"],
+  history: ObserverHistoryMessage[],
+  observedThrough: number | null | undefined,
+): ComeOverDecision {
+  if (!comeOver) return { raise: false, reason: "absent" };
+  if (comeOver.answer !== "yes") return { raise: false, reason: "no" };
+  const why = comeOver.why?.trim() ?? "";
+  if (!why) return { raise: false, reason: "no_why" };
+  const excerpt = trimQuoteFraming(comeOver.quote ?? "");
+  const needle = normalizeExcerptForMatch(excerpt);
+  if (!needle) return { raise: false, reason: "no_quote" };
+  if (excerpt.length > MAX_ALERT_EXCERPT_LENGTH) {
+    return { raise: false, reason: "ungrounded" };
+  }
+
+  const words = countQuoteWords(needle);
+  const longEnough =
+    words >= COME_OVER_MIN_QUOTE_WORDS ||
+    (words > 0 && needle.length >= COME_OVER_MIN_QUOTE_CHARS);
+  const wholeLine =
+    words >= COME_OVER_MIN_WHOLE_LINE_WORDS ? withoutEdgePunctuation(needle) : null;
+
+  let matchedAnyTurn = false;
+  let shortFragmentOnly = false;
+  const fresh: ObserverHistoryMessage[] = [];
+  for (const message of history) {
+    if (!isScholarAuthoredTurn(message)) continue;
+    const content = normalizeExcerptForMatch(message.content);
+    if (!content || !containsOnWordBoundaries(content, needle)) continue;
+    if (!longEnough && withoutEdgePunctuation(content) !== wholeLine) {
+      shortFragmentOnly = true;
+      continue;
+    }
+    matchedAnyTurn = true;
+    if (
+      typeof observedThrough !== "number" ||
+      typeof message.createdAt !== "number" ||
+      message.createdAt > observedThrough
+    ) {
+      fresh.push(message);
+    }
+  }
+  if (!matchedAnyTurn) {
+    return { raise: false, reason: shortFragmentOnly ? "short_quote" : "ungrounded" };
+  }
+  // Label the page by the newest turn it quotes: that is the moment it is about.
+  const source = fresh[fresh.length - 1];
+  if (!source) return { raise: false, reason: "stale" };
+  return {
+    raise: true,
+    why,
+    quote: {
+      excerpt,
+      ...(source.inputModality ? { inputModality: source.inputModality } : {}),
+      // When the child wrote it: school hours are judged at this moment, not
+      // when a delayed read happens to get to it.
+      ...(typeof source.createdAt === "number" ? { turnAt: source.createdAt } : {}),
+    },
+  };
+}
+
+/**
+ * Whether the stuck and overwhelm notes on this pass stay off Slack. Only
+ * when this pass's come-over page actually went out: the teacher has just
+ * been told to come over, so a second message about the same moment is
+ * noise. When the come-over was deduped (`already_posted`, up to 12 hours
+ * old), recorded off-hours without a post (`recorded`), skipped or failed,
+ * the teacher heard nothing new from it, so a fresh stuck or overwhelm note
+ * posts as usual.
+ */
+export function comeOverSilencesChatAlerts(page: string | null): boolean {
+  return page === "posted";
+}
+
 // ─── Observation evidence time (TRA-101) ──────────────────────────────
 
 /**
@@ -1725,32 +2061,45 @@ export function resolveObservationEvidenceTime(
   return null;
 }
 
-// ─── Observer trigger debounce (TRA-152) ──────────────────────────────
+// ─── Observer cadence: one read per quiet stretch ─────────────────────
 
 /**
- * Trailing-edge debounce for the automatic per-turn observer trigger.
+ * When the automatic observer reads a session.
  *
- * `finalizeStream` used to schedule `observer.analyzeSession` after EVERY
- * assistant turn. Every run reads the same last-`OBSERVER_TRANSCRIPT_LIMIT`
- * window, so a burst of quick exchanges produces N near-identical analyses
- * where one — the last — would have seen every turn the others did. On prod the
- * observer was a quarter of all AI spend (2026-08-21 → 09-02: 909 runs, $81);
- * replaying these two constants against that real message timing keeps 481 runs
- * and 45% of the spend.
+ * History: TRA-152 replaced the per-turn trigger with a 60s idle / 180s
+ * max-wait debounce, chosen so the roster pulse trend had enough readings in
+ * one class block. That trend was retired in Dec 2026, so the constraint that
+ * set those numbers is gone. This is the "one read per quiet stretch" rule:
  *
- * IDLE is how long a session must go quiet before the pending run fires; every
- * new turn inside it pushes the run out again. MAX_WAIT caps that from the first
- * turn of the burst, so a scholar who never pauses still gets a reading every
- * three minutes. Not tunable per deployment on purpose — the binding constraint
- * is the roster pulse, not cost: `rosterPulse` refuses to draw a trend below
- * `TREND_MIN_POINTS` readings, and 60s/180s is the widest setting that still
- * clears that floor inside one class block (review/observer-cadence-plan.html).
- * Safety latency is NOT a constraint: welfare alerts ride the observer, but a
- * disclosure mid-burst is read by the run that fires at most three minutes
- * later, and the end-of-session `requestRecap` flush runs synchronously.
+ * - QUIET: the session has had no assistant turn for 5 minutes. Every new turn
+ *   pushes the pending read out again (trailing edge).
+ * - MAX_WAIT: a scholar who never pauses still gets a read 10 minutes after
+ *   the first unread turn, so nothing waits longer than that for a reader.
+ * - FLUSH: the session ended (completion, archive, Wrap up) or the unread turns
+ *   would no longer fit in the transcript window — read now.
+ *
+ * Every alert rides the same read (welfare, come-over, stuck, overwhelm), so
+ * MAX_WAIT is the worst-case alert latency during nonstop chat. Andy ruled
+ * that a few minutes does not matter for welfare (2026-08-19) and chose a
+ * 10 minute cap, checked on 25 days of real session timestamps: the 99th
+ * percentile wait before a read was about 10 minutes.
  */
-export const OBSERVER_DEBOUNCE_IDLE_MS = 60_000;
-export const OBSERVER_DEBOUNCE_MAX_WAIT_MS = 180_000;
+export const OBSERVER_DEBOUNCE_IDLE_MS = 5 * 60_000;
+export const OBSERVER_DEBOUNCE_MAX_WAIT_MS = 10 * 60_000;
+/**
+ * A flushed read waits this long, so the tutor turn that is still streaming
+ * when a completion tool fires has finalized before the observer reads.
+ */
+export const OBSERVER_FLUSH_DELAY_MS = 15_000;
+/**
+ * Flush once this many messages are unread. The observer reads the last
+ * `OBSERVER_TRANSCRIPT_LIMIT` (30) rows, so a fast talker could otherwise fill
+ * a 10-minute window with more turns than the read can see, and the oldest
+ * would never be read by anyone. 24 leaves six rows of already-read context.
+ * Raw message rows are counted, which is at least the transcript's row count,
+ * so the guard errs early.
+ */
+export const OBSERVER_UNREAD_FLUSH_MESSAGES = OBSERVER_TRANSCRIPT_LIMIT - 6;
 /**
  * Never cancel a job due within this margin. The trigger reads the job's state
  * and cancels it in one mutation, but a job that is due (or overdue because the
@@ -1769,20 +2118,91 @@ export interface PendingObserverRun {
   state: "pending" | "inProgress" | "success" | "failed" | "canceled" | "missing";
   /** When the pending job is due, if known. */
   scheduledTime?: number;
+  /** The job is a flush (session ended, or the window is full): never push it out. */
+  flush?: boolean;
 }
 
 export type ObserverRunPlan =
   | { kind: "leave" }
-  | { kind: "schedule"; runAt: number; since: number; cancelJobId: string | null };
+  | {
+      kind: "schedule";
+      runAt: number;
+      since: number;
+      cancelJobId: string | null;
+      flush: boolean;
+    };
+
+function isLivePending(
+  pending: PendingObserverRun | null,
+): pending is PendingObserverRun {
+  return pending !== null && pending.state === "pending";
+}
+
+/**
+ * The session ended: pull its pending read forward to just after the closing
+ * turn finalizes.
+ *
+ * Moves a read that is already queued. With nothing queued it schedules one
+ * only when a scholar turn is newer than the last read (`hasUnreadScholarTurn`),
+ * so archiving last month's sessions, all fully read, costs nothing.
+ *
+ * Leaves a job alone when it is already a flush, or already due no later than
+ * a flush would be (it reads everything a flush would). Otherwise cancels the
+ * queued quiet-stretch job and queues the flush in its slot, so a session
+ * keeps exactly one pending read.
+ */
+export function planObserverFlush(
+  now: number,
+  pending: PendingObserverRun | null,
+  hasUnreadScholarTurn = false,
+): ObserverRunPlan {
+  if (!isLivePending(pending)) {
+    // Nothing queued. Normally that means everything was read, but a scholar
+    // turn newer than the last read (the one still streaming when a completion
+    // tool fires, or a read that already started before it) has no job coming
+    // for it yet: queue the flush now instead of waiting out a quiet stretch.
+    if (!hasUnreadScholarTurn) return { kind: "leave" };
+    return {
+      kind: "schedule",
+      runAt: now + OBSERVER_FLUSH_DELAY_MS,
+      since: now,
+      cancelJobId: null,
+      flush: true,
+    };
+  }
+  return pullForward(now, pending);
+}
+
+function pullForward(now: number, pending: PendingObserverRun): ObserverRunPlan {
+  const runAt = now + OBSERVER_FLUSH_DELAY_MS;
+  if (
+    pending.flush ||
+    (typeof pending.scheduledTime === "number" &&
+      (pending.scheduledTime <= runAt ||
+        pending.scheduledTime <= now + OBSERVER_DEBOUNCE_CANCEL_GRACE_MS))
+  ) {
+    return { kind: "leave" };
+  }
+  return {
+    kind: "schedule",
+    runAt,
+    since: pending.since,
+    cancelJobId: pending.jobId,
+    flush: true,
+  };
+}
 
 /**
  * Decide what a new assistant turn does to the session's pending observer run.
  *
+ * - `unreadMessages` at or past `OBSERVER_UNREAD_FLUSH_MESSAGES`: flush, so no
+ *   turn ages out of the transcript window unread.
  * - No pending job, or one that has already started/finished/been canceled: it
- *   will never read this turn, so open a new window — schedule at `now + IDLE`.
- * - A genuinely pending job: push it out to `now + IDLE`, but never past the
- *   burst's `since + MAX_WAIT` deadline. If that would not move it any later —
- *   it already sits on the deadline — or it is due within
+ *   will never read this turn, so open a new window — schedule at `now + QUIET`.
+ * - A pending flush: leave it; it fires within seconds and reads this turn.
+ * - A genuinely pending quiet-stretch job: push it out to `now + QUIET`, but
+ *   never past the burst's `since + MAX_WAIT` deadline. If that would not move
+ *   it any later — it already sits on the deadline — or it is due within
  *   `OBSERVER_DEBOUNCE_CANCEL_GRACE_MS` (including overdue, when the scheduler
  *   lags), leave it: it fires soon and reads this turn, and cancelling a job
  *   that is about to run only risks racing its start (Convex does not treat
@@ -1793,15 +2213,28 @@ export type ObserverRunPlan =
 export function planObserverRun(
   now: number,
   pending: PendingObserverRun | null,
+  unreadMessages = 0,
 ): ObserverRunPlan {
-  if (!pending || pending.state !== "pending") {
+  if (unreadMessages >= OBSERVER_UNREAD_FLUSH_MESSAGES) {
+    if (isLivePending(pending)) return pullForward(now, pending);
+    return {
+      kind: "schedule",
+      runAt: now + OBSERVER_FLUSH_DELAY_MS,
+      since: now,
+      cancelJobId: null,
+      flush: true,
+    };
+  }
+  if (!isLivePending(pending)) {
     return {
       kind: "schedule",
       runAt: now + OBSERVER_DEBOUNCE_IDLE_MS,
       since: now,
       cancelJobId: null,
+      flush: false,
     };
   }
+  if (pending.flush) return { kind: "leave" };
   const deadline = pending.since + OBSERVER_DEBOUNCE_MAX_WAIT_MS;
   const runAt = Math.min(now + OBSERVER_DEBOUNCE_IDLE_MS, deadline);
   // Leave the job alone when we would not push it any later (it already sits
@@ -1820,5 +2253,44 @@ export function planObserverRun(
     runAt,
     since: pending.since,
     cancelJobId: pending.jobId,
+    flush: false,
   };
+}
+
+/**
+ * The read watermark a completed run leaves behind: the newest scholar turn in
+ * the window it read. Unlike `alertEvidenceWatermark` (advanced only by a pass
+ * that RAISED an alert), this moves on every pass that got a model answer, and
+ * it gates one thing: whether the next run has anything new to read.
+ * Scholar turns only — a run whose only new rows are tutor lines has no new
+ * evidence about the child. Null when no scholar turn is datable.
+ */
+export function observerReadWatermark(
+  window: ObserverHistoryMessage[],
+): number | null {
+  let newest: number | null = null;
+  for (const message of window) {
+    if (!isScholarAuthoredTurn(message)) continue;
+    if (typeof message.createdAt !== "number") continue;
+    if (newest === null || message.createdAt > newest) newest = message.createdAt;
+  }
+  return newest;
+}
+
+/**
+ * Does this window hold a scholar turn the last completed run did not read?
+ * Every ambiguity reads as new (no watermark yet, an undated scholar turn), so
+ * the skip can only save a run, never hide a turn.
+ */
+export function observerHasUnreadScholarTurn(
+  window: ObserverHistoryMessage[],
+  readThrough: number | null | undefined,
+): boolean {
+  for (const message of window) {
+    if (!isScholarAuthoredTurn(message)) continue;
+    if (typeof readThrough !== "number") return true;
+    if (typeof message.createdAt !== "number") return true;
+    if (message.createdAt > readThrough) return true;
+  }
+  return false;
 }

@@ -481,7 +481,7 @@ export function computeFrontierLines(
 // evidence is failure. TEACHER/PARENT-FACING ONLY: `missStreak` is redacted from
 // the scholar's own map server-side, so a scholar never derives it (they keep
 // seeing amber "frontier"). Distinct from "due" (time-decay, not error) and the
-// misconception flag (one classified Ashlock pattern, not generic repeated miss).
+// observer's misconception flag (an open misconception observation).
 export type MasteryState =
   | "locked"
   | "frontier"

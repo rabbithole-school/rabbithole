@@ -19,7 +19,7 @@ export function analyticsMeasurementId(
  * mount points: the Vercel script keeps listening after a client-side
  * navigation, so each of its events is checked against this list too.
  */
-const PUBLIC_PREFIXES = ["/math-worksheets", "/waitlist", "/davidson"];
+const PUBLIC_PREFIXES = ["/math-worksheets", "/math-art", "/waitlist", "/davidson", "/families"];
 
 export function isPublicAnalyticsPath(pathname: string): boolean {
   if (pathname === "/") return true;

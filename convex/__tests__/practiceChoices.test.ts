@@ -232,6 +232,117 @@ describe("practiceSkills — scholar practice choices", () => {
     }
   });
 
+  test("one selected domain offers every frontier strand, each servable through its choiceHint", async () => {
+    const t = sharedSeeded();
+    const scholar = await seedUser(t, "scholar", "single_domain_all_strands");
+    const asScholar = await withUser(t, scholar);
+    const domain = "discrete-math";
+
+    const cards = await asScholar.query(api.practiceSkills.choiceSetForSelf, {
+      domains: [domain],
+    });
+    // A fresh scholar's discrete-math frontier spans four strands (number
+    // theory waits on a whole-number prerequisite). The scheduler keeps only
+    // two of them active, so before this the chooser showed two.
+    expect(cards.map((card) => card.strand).sort()).toEqual([
+      "algorithms",
+      "counting",
+      "graph-theory",
+      "logic",
+    ]);
+    expect(cards.every((card) => card.domain === domain)).toBe(true);
+    expect(new Set(cards.map((card) => card.strand)).size).toBe(cards.length);
+
+    const combined = await asScholar.query(api.practiceSkills.choiceCardsForSelf, {
+      domains: [domain],
+    });
+    expect(combined.choiceSet).toEqual(cards);
+
+    const strandOf = new Map(
+      await t.run(async (ctx) => {
+        const nodes = await ctx.db
+          .query("knowledgeNodes")
+          .filter((q) => q.eq(q.field("domain"), domain))
+          .collect();
+        return nodes.map((node) => [node.nodeKey, node.strand ?? ""] as [string, string]);
+      }),
+    );
+    for (const card of cards) {
+      const session = await asScholar.query(api.practiceSkills.practiceSession, {
+        scholarId: scholar,
+        size: 12,
+        seed: 7,
+        domain,
+        choiceHint: { domain, strand: card.strand },
+      });
+      expect(
+        session.items.some((item) => strandOf.get(item.skillKey) === card.strand),
+      ).toBe(true);
+    }
+  });
+
+  test("a single-domain choice set keeps every frontier strand when due reviews outnumber a session", async () => {
+    const t = await freshSeeded();
+    const scholar = await seedUser(t, "scholar", "single_domain_due_reviews");
+    const asScholar = await withUser(t, scholar);
+    const domain = "discrete-math";
+    const longAgo = Date.now() - 120 * 86_400_000;
+    // Fluent but long-decayed, so each is a due review — far more than a
+    // six-item session holds — while their children open new frontier work.
+    const due: [string, string][] = [
+      ["count_list_outcomes", "counting"],
+      ["count_organized_count", "counting"],
+      ["addition_principle", "counting"],
+      ["multiplication_principle", "counting"],
+      ["gt_vertices_edges", "graph-theory"],
+      ["gt_vertex_degree", "graph-theory"],
+      ["gt_degree_sequence", "graph-theory"],
+      ["lg_truth_value", "logic"],
+      ["lg_and", "logic"],
+      ["lg_or", "logic"],
+      ["lg_not", "logic"],
+      ["algo_count_loop", "algorithms"],
+      ["algo_linear_search_steps", "algorithms"],
+    ];
+    await t.run(async (ctx) => {
+      for (const [skillKey, strand] of due) {
+        await ctx.db.insert("practiceMastery", {
+          scholarId: scholar,
+          skillKey,
+          domain,
+          strand,
+          repetition: FLUENT_REPS,
+          halfLifeDays: 1,
+          lastPracticedAt: longAgo,
+          lastAttemptAt: longAgo,
+          frontier: false,
+          source: "practice",
+          updatedAt: longAgo,
+        });
+      }
+    });
+
+    const queue = await asScholar.query(api.practiceSkills.nextForScholar, {
+      scholarId: scholar,
+      domain,
+      limit: 6,
+    });
+    // A six-item queue leaves due reviews all but two slots (the mix floor).
+    expect(queue.filter((entry) => entry.reason === "review")).toHaveLength(4);
+
+    const cards = await asScholar.query(api.practiceSkills.choiceSetForSelf, {
+      domains: [domain],
+    });
+    expect(cards.map((card) => card.strand).sort()).toEqual([
+      "algorithms",
+      "counting",
+      "graph-theory",
+      "logic",
+    ]);
+    const dueKeys = new Set(due.map(([key]) => key));
+    expect(cards.every((card) => !dueKeys.has(card.sampleSkillKey))).toBe(true);
+  });
+
   test("choiceCardsForSelf matches the standalone choice set and derives its new-territory exclusions", async () => {
     const t = await freshSeeded();
     const scholar = await seedUser(t, "scholar", "combined_choice_cards");
@@ -269,7 +380,8 @@ describe("practiceSkills — scholar practice choices", () => {
 
     // What the old all-domains computation returned: round-robin of every
     // domain's cards, first three. Each single-domain call is that domain's
-    // own card list (capped at 3, which is all three rounds can ever use).
+    // own card list; with three or more domains producing cards, only each
+    // list's first card (round 0) can reach the result.
     const perDomain = [];
     for (const { domain } of PRACTICE_DOMAINS) {
       perDomain.push(

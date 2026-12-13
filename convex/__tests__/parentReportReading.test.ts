@@ -1,7 +1,12 @@
 import { describe, expect, test } from "vitest";
 import {
+  buildElsewherePickRequest,
+  buildElsewhereReadingRequest,
   buildUnitExtract,
+  ELSEWHERE_KINDS,
   formatUnitNotes,
+  MAX_ELSEWHERE_UNITS,
+  parseElsewherePick,
   parseUnitReadingNotes,
   type ReadingSession,
   type UnitReadingInput,
@@ -134,6 +139,24 @@ describe("parseUnitReadingNotes", () => {
       expect(parseUnitReadingNotes(raw, input)).toEqual([]);
   });
 
+  test("a link from another class's unit stands on one verified quote; each reader keeps only its own kinds", () => {
+    const link = habit([{ turn: 3, quote: "I think it's 24 tiles" }], "link");
+    expect(parseUnitReadingNotes(link, input, ELSEWHERE_KINDS)).toEqual([
+      expect.objectContaining({ kind: "link", moments: [expect.objectContaining({ turn: 3, date: "Oct 21" })] }),
+    ]);
+    // An invented quote leaves the link with nothing, so it is dropped; so
+    // does a real one too short to say anything.
+    expect(parseUnitReadingNotes(habit([{ turn: 3, quote: "I think it's 36 tiles" }], "link"), input, ELSEWHERE_KINDS)).toEqual([]);
+    expect(parseUnitReadingNotes(habit([{ turn: 3, quote: "24 tiles" }], "link"), input, ELSEWHERE_KINDS)).toEqual([]);
+    // The other-classes reader returns links only, and a unit's own reader never does.
+    const habitNote = habit([
+      { turn: 1, quote: "half of a rectangle" },
+      { turn: 4, quote: "move the pieces back" },
+    ]);
+    expect(parseUnitReadingNotes(habitNote, input, ELSEWHERE_KINDS)).toEqual([]);
+    expect(parseUnitReadingNotes(link, input)).toEqual([]);
+  });
+
   test("format lists each note with its dated quotes, without turn numbers", () => {
     const notes = parseUnitReadingNotes(
       habit([
@@ -162,6 +185,33 @@ describe("dated evidence lines", () => {
 
   test("pickEvidence still returns the raw text (the fluency code reads it as skill keys)", () => {
     expect(pickEvidence([{ text: "add_fractions", at }, { text: "add_fractions", at: at - 1 }], 5)).toEqual(["add_fractions"]);
+  });
+});
+
+describe("the child's work for other classes", () => {
+  const candidates = [
+    { unitId: "u1", text: "Mole Day — a chemistry celebration of a very large number", fromClass: "Science", scholarMade: false },
+    { unitId: "u2", text: "My comic", fromClass: null, scholarMade: true },
+    { unitId: "u3", text: "Circuits", fromClass: null, scholarMade: false },
+    { unitId: "u4", text: "Maps", fromClass: "Humanities", scholarMade: false },
+  ];
+
+  test("the picker sees each unit with its class, and its answer is kept in range, once each, capped", () => {
+    const request = buildElsewherePickRequest("Math", candidates);
+    expect(request).toMatch(/subject: Math/);
+    expect(request).toContain("[1] Mole Day — a chemistry celebration of a very large number (Science class)");
+    expect(request).toContain("[2] My comic (own project)");
+    expect(request).toContain("[3] Circuits (enrichment work)");
+    expect(parseElsewherePick('{"units": [3, "1", 3, 9, 0]}', candidates.length)).toEqual([2, 0]);
+    expect(parseElsewherePick('{"units": [1, 2, 3, 4]}', candidates.length)).toHaveLength(MAX_ELSEWHERE_UNITS);
+    for (const raw of ["", "none", '{"units": "all"}', "[1]"]) expect(parseElsewherePick(raw, candidates.length)).toEqual([]);
+  });
+
+  test("the reader is told which class the unit is from and which subject to look for", () => {
+    const elsewhere: UnitReadingInput = { ...input, subject: "Math", elsewhere: { fromClass: "Science", scholarMade: false } };
+    const request = buildElsewhereReadingRequest(elsewhere, buildUnitExtract(elsewhere));
+    expect(request).toMatch(/from the child's Science class\. The report is about Math: look only for Math ideas\./);
+    expect(request).toMatch(/\[1\] Child \(Oct 1\): a triangle is always half/);
   });
 });
 
@@ -201,6 +251,27 @@ describe("drafting prompt", () => {
     expect(quote).toBeGreaterThan(units);
     expect(next).toBeGreaterThan(quote);
     expect(buildParentReportUserPrompt(evidence)).not.toMatch(/move the pieces back/);
+  });
+
+  test("links from other classes get their own section after the unit notes, each unit labelled with its class", () => {
+    const link = parseUnitReadingNotes(
+      JSON.stringify({ notes: [{ kind: "link", note: "Counted tiles to find an area.", moments: [{ turn: 3, quote: "it's 24 tiles" }] }] }),
+      input,
+      ELSEWHERE_KINDS,
+    );
+    const prompt = buildParentReportUserPrompt(evidence, [], [], [
+      { unitTitle: "Mosaics", notes: link, fromClass: "Art", scholarMade: false },
+      { unitTitle: "My comic", notes: link, fromClass: null, scholarMade: true },
+      { unitTitle: "Circuits", notes: link, fromClass: null, scholarMade: false },
+    ]);
+    const heading = prompt.indexOf("## Math in Rowan's work for other classes");
+    expect(heading).toBeGreaterThan(prompt.indexOf("- Area"));
+    expect(prompt.indexOf("### Mosaics (Art class)")).toBeGreaterThan(heading);
+    expect(prompt).toContain("### My comic (Rowan's own project)");
+    expect(prompt).toContain("### Circuits (enrichment)");
+    expect(prompt).toContain(`- Oct 21: "it's 24 tiles"`);
+    expect(prompt.indexOf("Area of triangles (Nov 13)")).toBeGreaterThan(heading);
+    expect(buildParentReportUserPrompt(evidence)).not.toMatch(/work for other classes/);
   });
 
   test("the draft check still passes a clean report", () => {

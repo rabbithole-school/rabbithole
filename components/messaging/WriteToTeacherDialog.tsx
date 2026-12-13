@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useId, useState } from "react";
 import { useMutation, useQuery } from "convex/react";
 import {
   Box,
@@ -41,6 +41,7 @@ export function WriteToTeacherDialog({
   const [body, setBody] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const messageLabelId = useId();
   // A school with one teacher has nobody to choose between.
   const chosen = teacherId ?? (teachers?.length === 1 ? teachers[0]._id : null);
   const hasDraft = !!body.trim() || teacherId !== null;
@@ -131,10 +132,17 @@ export function WriteToTeacherDialog({
                   )}
                 </Box>
                 <Box>
-                  <Text fontSize="sm" color="charcoal.500" mb={1} fontFamily="heading">
+                  <Text
+                    id={messageLabelId}
+                    fontSize="sm"
+                    color="charcoal.500"
+                    mb={1}
+                    fontFamily="heading"
+                  >
                     {COPY.messageLabel}
                   </Text>
                   <Textarea
+                    aria-labelledby={messageLabelId}
                     value={body}
                     onChange={(e) => setBody(e.target.value)}
                     onPaste={(e) => pasteKeepingLinks(e, setBody)}

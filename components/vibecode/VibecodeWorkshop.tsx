@@ -59,7 +59,6 @@ import {
   DotsThreeVertical,
   Hammer,
   List,
-  Lock,
   Microphone,
   PaperPlaneRight,
   ProjectorScreen,
@@ -102,6 +101,7 @@ import { convexSiteUrl } from "@/lib/convexUrls";
 import { ParkingLot } from "./ParkingLot";
 import { useSavedForLaterActions } from "../SavedForLaterBlock";
 import { toaster } from "@/lib/toaster";
+import { SEND_APP_SENT } from "@/shared/finishAndSend";
 import { MARK_NOT_DONE_COPY } from "@/shared/markNotDone";
 import { serverRefusal } from "@/lib/serverErrorMessage";
 import {
@@ -384,7 +384,7 @@ export function VibecodeWorkshop({
 
   // The Edit | Play screen mode (review/teacher-build-flow.html §2/§4). The
   // policy is the SERVER's verdict (`effectiveEditAccess`, derived from the
-  // activity's `editAccess`, the caller's role, and the scholar's completion)
+  // activity's `editAccess` and the caller's role)
   // — the client only renders it into the two booleans the bar needs, never
   // re-derives it. Computed early (before `onEvent`/`stream`, below) so the
   // stream's `workshopMode` clamp can call `setMode` without a forward
@@ -991,6 +991,16 @@ export function VibecodeWorkshop({
         // The check is a turn of the mode on screen (a side app has none).
         ...(builderStance ? { mode } : {}),
         ...openAppArg(),
+        // Sending the app itself says it reached the teacher (a document
+        // handed in from the Your work drawer keeps its own path).
+        ...(artifact._id === htmlArtifact?._id
+          ? {
+              sentNotice: {
+                title: SEND_APP_SENT.title,
+                description: SEND_APP_SENT.body,
+              },
+            }
+          : {}),
       }),
     );
     if (!prepared) return;
@@ -2202,36 +2212,16 @@ export function VibecodeWorkshop({
         onChange={handleModeChange}
         ariaLabel="App mode"
         items={[
-          editUnlocked
-            ? teacherEditOverride
-              ? {
-                  // Scholars never see this segment (or not yet): name it as
-                  // the teacher's own affordance so the rehearsal reads as
-                  // "what scholars see, plus my fix-it switch" (TRA-477).
-                  value: "edit",
-                  label: "Teacher edit",
-                  tooltip:
-                    data?.session?.editAccess === "afterCompletion"
-                      ? "Scholars can edit once they finish the activity."
-                      : "Scholars only play this app.",
-                }
-              : { value: "edit", label: "Edit" }
-            : {
-                // A locked Edit segment keeps its word, greyed by `disabled`,
-                // with a small lock in front of it so what is locked is named
-                // on the control itself (Andy, 2026-10-11: a bare lock beside
-                // "Play" read as a mystery icon). The unlock sentence survives
-                // as a hover tooltip.
+          teacherEditOverride
+            ? {
+                // Scholars never see this segment: name it as the teacher's
+                // own affordance so the rehearsal reads as "what scholars
+                // see, plus my fix-it switch" (TRA-477).
                 value: "edit",
-                label: (
-                  <Flex as="span" align="center" gap={1} aria-label="Edit locked">
-                    <Lock size={12} weight="fill" aria-hidden />
-                    Edit
-                  </Flex>
-                ),
-                disabled: true,
-                tooltip: "Edit unlocks when you finish the activity.",
-              },
+                label: "Teacher edit",
+                tooltip: "Scholars only play this app.",
+              }
+            : { value: "edit", label: "Edit" },
           { value: "play", label: "Play" },
         ]}
       />
@@ -2723,6 +2713,7 @@ export function VibecodeWorkshop({
             artifactId={htmlArtifact._id}
             deliverableSpec={appDeliverableContext.deliverableSpec}
             finishOnly={missionApp}
+            sendsApp
             onSubmit={
               isSessionOwner
                 ? () =>

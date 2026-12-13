@@ -178,6 +178,10 @@ export const reply = authedAction({
   args: {
     parentUserId: v.id("users"),
     messages: v.array(simulatedMessage),
+    /** Ignored. The old "Preview features" switch sent it; every parent now
+     *  gets those features. Accepted so a page loaded before this deploy
+     *  still works; remove after the next release. */
+    preview: v.optional(v.boolean()),
   },
   handler: async (ctx, args): Promise<{ content: string; sms: string }> => {
     // authedAction has already refused a signed-out or read-only caller.

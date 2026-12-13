@@ -1,4 +1,4 @@
-import { Component, type ReactNode } from "react";
+import { Component, type ErrorInfo, type ReactNode } from "react";
 
 /**
  * A resettable render-error wall. On a managed 1:1 iPad an uncaught render
@@ -17,17 +17,19 @@ import { Component, type ReactNode } from "react";
  * unmounted the subscription, so remounting subscribes afresh and the server
  * runs the query again.
  *
- * Callers: `GameHostBoundary` (keyed on the game request) and the scholar
+ * Callers: `GameHostBoundary` (keyed on the game request), the scholar
  * Home's Math tab (keyed on the refresh generation — the 2026-09-22 incident,
  * where `practiceSkills:choiceCardsForSelf` hit Convex's read limit and the
- * rethrow inside `PracticePlaylistCard` aborted the app).
+ * rethrow inside `PracticePlaylistCard` aborted the app), and the whole Home
+ * route plus its header menu (the 2026-11 "Convex server error" render crash
+ * on "/", where any one of Home's uncontained subscriptions aborted the app).
  */
 export class ContainmentBoundary extends Component<
   {
     children: ReactNode;
     resetKey: unknown;
     fallback?: ReactNode;
-    onCatch: (error: unknown) => void;
+    onCatch: (error: unknown, componentStack?: string) => void;
   },
   { crashed: boolean }
 > {
@@ -37,8 +39,8 @@ export class ContainmentBoundary extends Component<
     return { crashed: true };
   }
 
-  componentDidCatch(error: unknown) {
-    this.props.onCatch(error);
+  componentDidCatch(error: unknown, info?: ErrorInfo) {
+    this.props.onCatch(error, info?.componentStack ?? undefined);
   }
 
   componentDidUpdate(prevProps: { resetKey: unknown }) {

@@ -1,6 +1,7 @@
 "use node";
 
 import { v } from "convex/values";
+import type { FunctionReturnType } from "convex/server";
 import { action, internalAction } from "./_generated/server";
 import { api, internal } from "./_generated/api";
 import type { Id } from "./_generated/dataModel";
@@ -18,6 +19,8 @@ import {
   type RawSegment,
 } from "./lib/pdfSegments";
 import { resolveAssignment } from "./lib/portfolioStatus";
+import { scanSubjectFrom, subjectListText } from "./lib/scanSubject";
+import { normalizeWrittenDate } from "./lib/scanWorkDate";
 import { getAuthUserId } from "@convex-dev/auth/server";
 import { getValidAccessToken } from "./lib/googleTokens";
 import { isIngestibleMime, imageMediaType } from "./lib/ingestMimes";
@@ -52,6 +55,24 @@ function portfolioModel(): string {
 
 // ─── Vision prompts ─────────────────────────────────────────────────────
 
+/** How the intake read picks a page's subject (portfolioItems.subject). The
+ *  subject groups work the family portfolio can't place by its assignment. */
+const SUBJECT_FIELD_RULE = `Pick by the discipline of the work on the page (a
+    page of fractions is Math; a paragraph about a book is the reading or
+    writing class; a labelled plant diagram is Science). Prefer a broad academic
+    subject over a one-off program or event unless the page is clearly that
+    program's work. null when no subject on the list clearly fits (a name
+    survey, a blank page, a permission slip), or when no list is given.`;
+
+/** How the intake read copies the date a page was done
+ *  (portfolioItems.workDate, lib/scanWorkDate.ts). */
+const WRITTEN_DATE_FIELD_RULE = `the date the work was done, as written on
+    the page by the child or teacher (a 'Date:' line, a corner, the header):
+    {"year": <the year as written, or null if none is written>, "month": <1-12>,
+    "day": <1-31>}. Read a date like 9-17 or 9/17 month first. null when no date
+    is written. Not a date that is part of the worksheet's content (a historical
+    date, a due date in the instructions, a printing or copyright date).`;
+
 export const SINGLE_PROMPT = `You are looking at a single piece of a child's schoolwork scanned by a
 classroom printer. Return, as JSON only:
 {
@@ -77,7 +98,10 @@ classroom printer. Return, as JSON only:
   "assignmentId": <if a list of ASSIGNMENTS is given below, the id of the one
     this work is clearly FOR (the page's topic/task matches that assignment's
     unit), else null. Only pick an id when you're confident from the content;
-    when unsure, null.>
+    when unsure, null.>,
+  "subject": <if a list of SUBJECTS is given below, the one this work belongs
+    to, by its exact name from that list. ${SUBJECT_FIELD_RULE}>,
+  "writtenDate": <${WRITTEN_DATE_FIELD_RULE}>
 }
 Return ONLY the JSON. No prose, no code fences.`;
 
@@ -148,7 +172,10 @@ Return, as JSON only:
         when rotationDegreesByPage is absent>,
       "assignmentId": <if a list of ASSIGNMENTS is given below, the id of the
         one this submission is clearly FOR (topic/task matches), else null. Only
-        pick when confident from the content; when unsure, null.>
+        pick when confident from the content; when unsure, null.>,
+      "subject": <if a list of SUBJECTS is given below, the one this submission
+        belongs to, by its exact name from that list. ${SUBJECT_FIELD_RULE}>,
+      "writtenDate": <${WRITTEN_DATE_FIELD_RULE}>
     }
   ]
 }
@@ -186,10 +213,18 @@ type ClaudeBlock =
       };
     };
 
+// The portfolio model thinks before it answers (adaptive thinking is on by
+// default for Sonnet 5), and that thinking counts against max_tokens. Caps
+// sized for the JSON alone starved the reply: at 4,096 a 10-page scan spent
+// the whole budget thinking and returned no text, so the stack was never split
+// by scholar and a second scan was dropped after its retries (Nov 2026). One
+// shared cap for every call here; tokens the model doesn't use cost nothing.
+// 16,000 keeps a non-streaming request inside the SDK's timeout.
+const MAX_OUTPUT_TOKENS = 16_000;
+
 async function callClaude(
   ctx: ActionCtx,
   content: ClaudeBlock[],
-  maxTokens: number,
   source: string,
   institutionId: Id<"institutions"> | null = null,
   model: string = portfolioModel(),
@@ -198,7 +233,7 @@ async function callClaude(
   const anthropic = new Anthropic();
   const response = await anthropic.messages.create({
     model,
-    max_tokens: maxTokens,
+    max_tokens: MAX_OUTPUT_TOKENS,
     // No `temperature`: the current models (Sonnet 5+) reject it ("temperature is
     // deprecated for this model"). Matches the tutor/observer/scholar-doc calls.
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -217,6 +252,13 @@ async function callClaude(
   if (!text.trim()) {
     throw new Error(
       `Claude returned empty text (stop_reason: ${response.stop_reason ?? "unknown"})`
+    );
+  }
+  if (response.stop_reason === "max_tokens") {
+    // The JSON is cut off, so the caller's parse falls back (a PDF stack
+    // becomes one unsplit item in To review). Say why in the logs.
+    console.warn(
+      `[portfolio] ${source}: reply hit the ${MAX_OUTPUT_TOKENS}-token cap and is cut off`
     );
   }
   return text;
@@ -348,7 +390,6 @@ export const extractAndMatch = internalAction({
       const raw = await callClaude(
         ctx,
         [fileBlock, { type: "text", text: SINGLE_PROMPT }],
-        4096,
         "portfolio-caption",
         institutionId,
       );
@@ -371,6 +412,7 @@ export const extractAndMatch = internalAction({
         detectedName,
         documentHeading,
         title: newTitle,
+        writtenDate: normalizeWrittenDate(parsed.writtenDate) ?? undefined,
       });
 
       // Bake in rotation for PDFs scanned sideways.
@@ -464,7 +506,6 @@ export const repairPdfRotation = internalAction({
           { type: "document", source: { type: "base64", media_type: "application/pdf", data: blobToBase64(bytes) } },
           { type: "text", text: ROTATION_REPAIR_PROMPT },
         ],
-        1024,
         "portfolio-rotation-repair",
         item.institutionId ?? null,
       );
@@ -629,7 +670,15 @@ export const ingestScan = internalAction({
         internal.portfolio.activeAssignmentsForMatch,
         {},
       );
-      const assignmentBlock = assignmentListText(assignments);
+      // The school's subjects (its class names), so the read can say which
+      // one each page belongs to: the family portfolio groups work no
+      // assignment places by it (portfolioItems.subject).
+      const subjects = await ctx.runQuery(
+        internal.portfolio.subjectOptionsForIntake,
+        { institutionId: args.institutionId, at: Date.now() },
+      );
+      const assignmentBlock =
+        assignmentListText(assignments) + subjectListText(subjects);
 
       // Non-PDF (image): single item, no split, no rotation (v1).
       if (mimeType !== "application/pdf") {
@@ -637,7 +686,6 @@ export const ingestScan = internalAction({
         const raw = await callClaude(
           ctx,
           [fileBlock, { type: "text", text: SINGLE_PROMPT + assignmentBlock }],
-          4096,
           "portfolio-intake",
         );
         const parsed = JSON.parse(stripFences(raw));
@@ -678,7 +726,9 @@ export const ingestScan = internalAction({
             ? (assignment.assignmentId as Id<"assignments">)
             : undefined,
           assignmentStatus: assignment.assignmentStatus,
+          subject: scanSubjectFrom(parsed.subject, subjects),
           institutionId: args.institutionId,
+          writtenDate: normalizeWrittenDate(parsed.writtenDate) ?? undefined,
         });
         await dropPlaceholder();
         return { created: 1 };
@@ -695,7 +745,6 @@ export const ingestScan = internalAction({
           { type: "document", source: { type: "base64", media_type: "application/pdf", data: blobToBase64(bytes) } },
           { type: "text", text: SEGMENTS_PROMPT + assignmentBlock },
         ],
-        4096,
         "portfolio-intake",
       );
       let rawSegments: RawSegment[] = [];
@@ -773,7 +822,9 @@ export const ingestScan = internalAction({
             ? (assignment.assignmentId as Id<"assignments">)
             : undefined,
           assignmentStatus: assignment.assignmentStatus,
+          subject: scanSubjectFrom(seg.subjectGuess, subjects),
           institutionId: args.institutionId,
+          writtenDate: seg.writtenDate ?? undefined,
         });
         created++;
       }
@@ -791,8 +842,13 @@ export const ingestScan = internalAction({
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : String(err);
       console.error(`[portfolio.ingestDriveFile] FAILED ${args.driveFileId}: ${message}`);
-      // Leave nothing behind so the safety-net poll can retry cleanly.
-      await ctx.storage.delete(args.originalStorageId).catch(() => {});
+      // Folder sync: leave nothing behind, since a retry downloads the file
+      // again. An upload or Drive pick keeps its file: the errored placeholder
+      // still points at it, the inbox's "Try again" re-reads it, and deleting
+      // the placeholder deletes it (portfolio.deleteItem).
+      if (!args.placeholderItemId) {
+        await ctx.storage.delete(args.originalStorageId).catch(() => {});
+      }
       // Stamp the placeholder so the user sees the failure immediately instead
       // of waiting 10 min for the cron sweep.
       await markPlaceholder("error", message.slice(0, 500));
@@ -864,7 +920,6 @@ export const extractHeadingOnly = internalAction({
       const raw = await callClaude(
         ctx,
         [fileBlock, { type: "text", text: HEADING_ONLY_PROMPT }],
-        256,
         "portfolio-heading-backfill",
         institutionId,
         portfolioModel(),
@@ -888,6 +943,132 @@ export const extractHeadingOnly = internalAction({
       });
       return { ok: false };
     }
+  },
+});
+
+const SUBJECT_ONLY_PROMPT = `This is one piece of a child's schoolwork. Say which of the school's
+subjects it belongs to. Return JSON only:
+{
+  "subject": <the subject's exact name from the SUBJECTS list below.
+    ${SUBJECT_FIELD_RULE}>
+}
+Return ONLY the JSON.`;
+
+type SubjectPick =
+  | { itemId: Id<"portfolioItems">; title: string; subject: string }
+  | { itemId: Id<"portfolioItems">; title: string; error: string };
+
+/**
+ * Pick the subject of scans read before intake picked one
+ * (portfolioItems.subject). Reads up to `limit` pages with the same model as
+ * intake, a few at a time.
+ * - A dry run returns the picks and writes nothing, so an operator can look
+ *   at them first.
+ * - A failed read stores "" (no subject) and is listed with its error, as the
+ *   heading backfill does, so the next run moves on to newer scans instead of
+ *   retrying the same ones. Staff can still set the subject by hand.
+ * - `skippedNoSubjects` counts scans whose school has no classes yet (or is
+ *   unknown); they stay unread for a run after the timetable is set up.
+ * - `more` says there are candidates past `limit`: run it again.
+ */
+export const backfillScanSubjects = internalAction({
+  args: {
+    limit: v.optional(v.number()),
+    dryRun: v.optional(v.boolean()),
+  },
+  handler: async (
+    ctx,
+    args,
+  ): Promise<{
+    considered: number;
+    skippedNoSubjects: number;
+    more: boolean;
+    picks: SubjectPick[];
+  }> => {
+    const limit = Math.max(1, args.limit ?? 100);
+    const at = Date.now();
+    const items: FunctionReturnType<
+      typeof internal.portfolio.subjectBackfillCandidates
+    >["candidates"] = [];
+    let skippedNoSubjects = 0;
+    let cursor: string | null = null;
+    let isDone = false;
+    while (items.length <= limit && !isDone) {
+      const page: FunctionReturnType<
+        typeof internal.portfolio.subjectBackfillCandidates
+      > = await ctx.runQuery(internal.portfolio.subjectBackfillCandidates, {
+        at,
+        cursor,
+        numItems: 200,
+      });
+      items.push(...page.candidates);
+      skippedNoSubjects += page.noSubjects;
+      cursor = page.continueCursor;
+      isDone = page.isDone;
+    }
+    const batchItems = items.slice(0, limit);
+
+    const pickOne = async (
+      item: (typeof items)[number],
+    ): Promise<SubjectPick> => {
+      let result: SubjectPick;
+      try {
+        const blob = await ctx.storage.get(item.fileStorageId);
+        if (!blob) throw new Error("Storage blob missing");
+        const bytes = new Uint8Array(await blob.arrayBuffer());
+        const { block: fileBlock } = visionFileBlock(
+          bytes,
+          item.fileMimeType ?? "application/pdf",
+        );
+        const raw = await callClaude(
+          ctx,
+          [
+            fileBlock,
+            {
+              type: "text",
+              text: SUBJECT_ONLY_PROMPT + subjectListText(item.subjects),
+            },
+          ],
+          "portfolio-subject-backfill",
+          item.institutionId,
+          portfolioModel(),
+        );
+        const parsed = JSON.parse(stripFences(raw)) as { subject?: unknown };
+        result = {
+          itemId: item._id,
+          title: item.title,
+          subject: scanSubjectFrom(parsed.subject, item.subjects) ?? "",
+        };
+      } catch (err: unknown) {
+        const error = err instanceof Error ? err.message : String(err);
+        console.error(
+          `[portfolio.backfillScanSubjects] FAILED ${item._id}: ${error}`,
+        );
+        result = { itemId: item._id, title: item.title, error };
+      }
+      if (!args.dryRun) {
+        await ctx.runMutation(internal.portfolio.aiPatchSubject, {
+          itemId: item._id,
+          subject: "subject" in result ? result.subject : "",
+        });
+      }
+      return result;
+    };
+
+    // A few reads at a time keeps a full run inside the action time limit
+    // without a burst against the model's rate limit.
+    const picks: SubjectPick[] = [];
+    for (let start = 0; start < batchItems.length; start += 4) {
+      picks.push(
+        ...(await Promise.all(batchItems.slice(start, start + 4).map(pickOne))),
+      );
+    }
+    return {
+      considered: batchItems.length,
+      skippedNoSubjects,
+      more: items.length > limit || !isDone,
+      picks,
+    };
   },
 });
 

@@ -5,9 +5,13 @@ import {
   authedMutation,
 } from "./lib/customFunctions";
 import { ROLES, isPlatformAdminRole, isTeacherRole } from "./lib/roles";
+import {
+  aideDocumentKindValidator,
+  type AideDocumentKind,
+} from "./lib/aideDocumentKinds";
 import { internal } from "./_generated/api";
 import type { MutationCtx, QueryCtx } from "./_generated/server";
-import type { Doc } from "./_generated/dataModel";
+import type { Doc, Id } from "./_generated/dataModel";
 import { readScholarDocuments } from "./lib/scholarReads";
 import { requireActiveScholarAccess } from "./lib/access";
 import { institutionPromptProfileForScholar } from "./lib/institutionPromptProfile";
@@ -1156,60 +1160,69 @@ export const aideRegisterFromSlack = internalMutation({
     callerUserId: v.id("users"),
     scholarId: v.id("users"),
     storageId: v.id("_storage"),
-    kind: v.union(
-      v.literal("assessment"),
-      v.literal("iep"),
-      v.literal("parent_email"),
-      v.literal("observation"),
-      v.literal("other"),
-    ),
+    kind: aideDocumentKindValidator,
     title: v.string(),
     fileMimeType: v.optional(v.string()),
     fileSizeBytes: v.optional(v.number()),
   },
-  handler: async (
-    ctx,
-    args,
-  ): Promise<
-    | { ok: true; documentId: Doc<"scholarDocuments">["_id"]; message: string }
-    | { ok: false; message: string }
-  > => {
-    const caller = await ctx.db.get(args.callerUserId);
-    if (
-      !caller ||
-      (!isTeacherRole(caller.role))
-    ) {
-      return { ok: false, message: "Forbidden: teacher or admin role required" };
-    }
-    const scholar = await ctx.db.get(args.scholarId);
-    if (!scholar || scholar.role !== ROLES.SCHOLAR) {
-      return { ok: false, message: "Scholar not found" };
-    }
-
-    const documentId = await ctx.db.insert("scholarDocuments", {
-      scholarId: args.scholarId,
-      kind: args.kind,
-      title: args.title.trim() || "Untitled document",
-      fileStorageId: args.storageId,
-      fileMimeType: args.fileMimeType,
-      fileSizeBytes: args.fileSizeBytes,
-      uploadedBy: caller._id,
-      processingStatus: "pending",
-    });
-
-    await logAccess(ctx, {
-      documentId,
-      scholarId: args.scholarId,
-      userId: caller._id,
-      action: "upload",
-    });
-
-    await ctx.scheduler.runAfter(
-      0,
-      internal.scholarDocumentActions.extractAndRedact,
-      { documentId },
-    );
-
-    return { ok: true, documentId, message: "Document registered" };
-  },
+  handler: async (ctx, args) => await registerAideDocument(ctx, args),
 });
+
+/**
+ * The body of aideRegisterFromSlack, shared with the MCP upload link
+ * (convex/mcpUploads.ts), which registers inside the same transaction that
+ * spends its ticket.
+ */
+export async function registerAideDocument(
+  ctx: MutationCtx,
+  args: {
+    callerUserId: Id<"users">;
+    scholarId: Id<"users">;
+    storageId: Id<"_storage">;
+    kind: AideDocumentKind;
+    title: string;
+    fileMimeType?: string;
+    fileSizeBytes?: number;
+  },
+): Promise<
+  | { ok: true; documentId: Doc<"scholarDocuments">["_id"]; message: string }
+  | { ok: false; message: string }
+> {
+  const caller = await ctx.db.get(args.callerUserId);
+  if (
+    !caller ||
+    (!isTeacherRole(caller.role))
+  ) {
+    return { ok: false, message: "Forbidden: teacher or admin role required" };
+  }
+  const scholar = await ctx.db.get(args.scholarId);
+  if (!scholar || scholar.role !== ROLES.SCHOLAR) {
+    return { ok: false, message: "Scholar not found" };
+  }
+
+  const documentId = await ctx.db.insert("scholarDocuments", {
+    scholarId: args.scholarId,
+    kind: args.kind,
+    title: args.title.trim() || "Untitled document",
+    fileStorageId: args.storageId,
+    fileMimeType: args.fileMimeType,
+    fileSizeBytes: args.fileSizeBytes,
+    uploadedBy: caller._id,
+    processingStatus: "pending",
+  });
+
+  await logAccess(ctx, {
+    documentId,
+    scholarId: args.scholarId,
+    userId: caller._id,
+    action: "upload",
+  });
+
+  await ctx.scheduler.runAfter(
+    0,
+    internal.scholarDocumentActions.extractAndRedact,
+    { documentId },
+  );
+
+  return { ok: true, documentId, message: "Document registered" };
+}

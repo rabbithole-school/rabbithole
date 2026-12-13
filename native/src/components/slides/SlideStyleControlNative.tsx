@@ -21,6 +21,7 @@ import {
   Text,
   View,
 } from "react-native";
+import type { ViewInstance } from "react-native";
 import { Modal } from "@/components/FreezableModal";
 
 import { fonts, useColors } from "@/theme";
@@ -66,7 +67,7 @@ export function SlideStyleControlNative({
   colorLabel?: string;
 }) {
   const c = useColors();
-  const anchorRef = useRef<View>(null);
+  const anchorRef = useRef<ViewInstance>(null);
   const [open, setOpen] = useState(false);
   const [pos, setPos] = useState<{ left: number; top: number } | null>(null);
 

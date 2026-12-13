@@ -92,6 +92,7 @@ import { isStalledQuest, questsForScholar } from "./lib/questLifecycle";
 import {
   isUnansweredOrDeclinedProposal,
   withoutQuestApproval,
+  type QuestProposalKind,
 } from "./lib/questApproval";
 import { assertProposalTakesNoStructure } from "./lib/questStructure";
 import {
@@ -1443,6 +1444,13 @@ export const createAndOfferQuestForScholar = teacherMutation({
  * quest with the board-only presentation extras (scholar identity, total
  * lesson/activity counts, earned-badge art, and the `staleOffer`/`stalled`
  * nudge flags). The old inline lifecycle/lane/source math is gone.
+ *
+ * One addition the helper can't make: a teacher's offer the scholar hasn't
+ * started (TRA-696, `questApproval.state === "offered"`). `questsForScholar`
+ * leaves it out on purpose, so old BunnyPad builds never list it as a Quest
+ * (lib/questApproval.ts `isUnansweredOrDeclinedProposal`), but the teacher who
+ * made it should see it waiting here. Rows for those carry `offerThreadId`,
+ * the Quest's conversation in Messages, since it has no lessons to open yet.
  */
 export const listScholarAuthored = teacherQuery({
   args: {
@@ -1478,8 +1486,23 @@ export const listScholarAuthored = teacherQuery({
       );
     }
     const unitCreatedById = new Map<string, number>();
+    const unitById = new Map<string, Doc<"units">>();
+    // Active teacher offers not started yet, per scholar (see the doc comment).
+    const unstartedOffersByScholar = new Map<string, Doc<"units">[]>();
     for (const u of authoredUnits) {
       unitCreatedById.set(String(u._id), u._creationTime);
+      unitById.set(String(u._id), u);
+      if (
+        u.authorScholarId &&
+        u.isActive &&
+        u.questApproval?.state === "offered"
+      ) {
+        const k = String(u.authorScholarId);
+        unstartedOffersByScholar.set(k, [
+          ...(unstartedOffersByScholar.get(k) ?? []),
+          u,
+        ]);
+      }
     }
     // Per-scholar set of unit ids they AUTHOR. `questsForScholar` now also
     // returns CATALOG free-starts (teacher-authored units the scholar merely
@@ -1531,6 +1554,10 @@ export const listScholarAuthored = teacherQuery({
         artStatus: "ready" | "generating" | "failed";
       } | null;
       offeredAt: number | null;
+      /** What a Quest from the rebuild makes; null for an older Quest. */
+      questKind: QuestProposalKind | null;
+      /** An un-started teacher offer's conversation in Messages. */
+      offerThreadId: Id<"parentThreads"> | null;
     }> = [];
 
     // Per scholar (sequentially — no concurrent cache races), derive the
@@ -1625,6 +1652,53 @@ export const listScholarAuthored = teacherQuery({
           lastTouched: q.lastTouched,
           badge,
           offeredAt: q.offeredAt,
+          questKind: unitById.get(uk)?.questApproval?.kind ?? null,
+          offerThreadId: null,
+        });
+      }
+
+      // The scholar's un-started teacher offers, at the school they are at
+      // now (the one their Quests tab reads, questProposals.forSelf).
+      const offers = unstartedOffersByScholar.get(String(sid)) ?? [];
+      const schoolId =
+        offers.length > 0 ? await resolveScholarInstitutionId(ctx, sid) : undefined;
+      for (const unit of offers) {
+        const approval = unit.questApproval;
+        if (!approval || !schoolId || unit.institutionId !== schoolId) continue;
+        // And a school this viewer may read scholars at: a scholar who also
+        // holds a membership elsewhere must not carry this school's offer
+        // (and its thread id) onto that other school's board.
+        if (
+          allowedScholarIds &&
+          !lens.scholarReadInstitutionIds.has(unit.institutionId)
+        ) {
+          continue;
+        }
+        const offeredAt = approval.offeredAt ?? unit._creationTime;
+        rows.push({
+          _id: unit._id,
+          title: unit.title,
+          emoji: unit.emoji ?? null,
+          description: unit.description ?? null,
+          isActive: true,
+          isDraft: false,
+          createdAt: unit._creationTime,
+          scholarId: sid,
+          scholarName,
+          scholarImage,
+          lessonCount: 0,
+          activityCount: 0,
+          completedCount: 0,
+          onlineActivityCount: 0,
+          state: "offered",
+          source: "teacher",
+          staleOffer: now - offeredAt > STALE_MS,
+          stalled: false,
+          lastTouched: null,
+          badge: null,
+          offeredAt,
+          questKind: approval.kind,
+          offerThreadId: approval.threadId ?? null,
         });
       }
     }
@@ -2070,11 +2144,11 @@ export const aideSetUnitArchived = internalMutation({
 });
 
 /**
- * Internal: the aide's SELF-UNDO for a unit it just created by mistake —
- * notably a `create_scholar_quest` call that should have been `create_unit`,
- * which strands a unit on a real child's Quests board (prod, 2026-07-31: the
- * teacher aide mis-scoped three cohort units to one scholar, caught itself one
- * turn later, and had no way to take them back).
+ * Internal: the aide's SELF-UNDO for a unit it just created by mistake. Born
+ * of prod, 2026-07-31: the teacher aide mis-scoped three cohort units to one
+ * scholar with the old `create_scholar_quest` tool (since removed; a Quest is
+ * now `offer_scholar_quest`), caught itself one turn later, and had no way to
+ * take them back.
  *
  * Deliberately NARROWER than `units.remove`: this refuses the moment the unit
  * has ANY content or history — lessons, assignments, sessions (test-drive
@@ -2084,6 +2158,10 @@ export const aideSetUnitArchived = internalMutation({
  * gets archived (`deactivate`) or retracted (`quests.retract*`) instead —
  * notably an OFFERED quest, whose seed makes it non-empty by this rule, so
  * `retract` (which dismisses the seed) stays the only way to take it back.
+ * The same holds for a Quest a teacher offered or a scholar proposed
+ * (`units.questApproval`, convex/questProposals.ts): it has no lessons or
+ * sessions until it starts, but its Messages thread points at it, so it is
+ * never empty here either.
  *
  * The blocker list is the full set of tables carrying a `unitId`, minus the
  * two the sweep below removes (`curriculumMessages`, `chats`) and the two
@@ -2148,9 +2226,9 @@ export const aideDeleteEmptyUnit = internalMutation({
     ]);
     // `seeds.unitId` has no index, so this is a filtered scan — same shape
     // (and same justification) as the design-side scans in `units.remove`.
-    // A seed pointing here means the unit was OFFERED to a scholar; the
-    // sibling `retract` path dismisses those, so deleting past one would
-    // strand a broken star on their Sky.
+    // A seed pointing here means the unit was OFFERED to a scholar the old
+    // way; the sibling `retract` path dismisses those, so deleting past one
+    // would strand a starter that opens nothing.
     const offerSeeds = await ctx.db
       .query("seeds")
       .filter((q) => q.eq(q.field("unitId"), unitId))
@@ -2163,6 +2241,16 @@ export const aideDeleteEmptyUnit = internalMutation({
     if (completions.length) blockers.push(`${completions.length} completion(s)`);
     if (badges.length) blockers.push(`${badges.length} earned badge(s)`);
     if (offerSeeds.length) blockers.push(`${offerSeeds.length} offer seed(s)`);
+    if (unit.questApproval) {
+      const state = unit.questApproval.state;
+      blockers.push(
+        state === "offered"
+          ? "a Quest offer"
+          : state === "approved"
+            ? "a started Quest"
+            : "a Quest proposal",
+      );
+    }
     if (reviews.length) blockers.push(`${reviews.length} recorded review(s)`);
     if (pulseSamples.length) {
       blockers.push(`${pulseSamples.length} quality-pulse sample(s)`);

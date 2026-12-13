@@ -352,6 +352,26 @@ describe("alertThreadContextLine", () => {
       ),
     ).toBeNull();
   });
+
+  test("a practice come-over page gets the practice line; a chat one whose session is gone gets none", () => {
+    const practice = alertThreadContextLine(
+      {
+        ...whisperable,
+        kind: "come_over",
+        dedupKey: "come_over:practice:attempt_123",
+        session: null,
+      },
+      now,
+    );
+    expect(practice).toContain("math practice");
+    expect(practice).toContain("nothing to whisper to");
+    expect(
+      alertThreadContextLine(
+        { ...whisperable, kind: "come_over", dedupKey: "come_over:session_123", session: null },
+        now,
+      ),
+    ).toBeNull();
+  });
 });
 
 describe("whisper_to_session registration", () => {

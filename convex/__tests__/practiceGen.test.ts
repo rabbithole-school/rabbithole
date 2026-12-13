@@ -5,6 +5,8 @@ import {
   MAX_AVOID_PROMPTS,
   normalizeInstructionAtoms,
   sanitizeAvoidPrompts,
+  stepsUseExampleNumbers,
+  WORKED_EXAMPLE_TOOL,
 } from "../practiceGen";
 import { verifyInstructionContent } from "../lib/practice/instructionVerify";
 
@@ -33,6 +35,48 @@ describe("sanitizeAvoidPrompts", () => {
     const prompts = ["What is 6 × 7?", "Share 12 shells among 3 groups."];
 
     expect(sanitizeAvoidPrompts(prompts)).toEqual(prompts);
+  });
+});
+
+// Why: "Show me another" examples reach a scholar unstored, and in a live eval
+// (2026-12-12) 7 of 30 stated one problem while their steps worked another.
+describe("Show me another — the steps must work the stated question", () => {
+  test("the tool asks for the question before the steps (the model writes in schema order)", () => {
+    const fields = Object.keys(WORKED_EXAMPLE_TOOL.input_schema.properties);
+    expect(fields.indexOf("examplePrompt")).toBeLessThan(fields.indexOf("steps"));
+  });
+
+  test("rejects steps that work a different problem (a real generated example)", () => {
+    expect(
+      stepsUseExampleNumbers({
+        examplePrompt:
+          "List all the factors of 18. Then list the first six multiples of 3. Which number appears in both lists?",
+        steps: [
+          "Factors of 20 are numbers that divide 20 evenly with no remainder. Test small whole numbers: 1 × 20 = 20, 2 × 10 = 20, 4 × 5 = 20.",
+          "List all the factors from the multiplication pairs: 1, 2, 4, 5, 10, and 20.",
+          "Multiples of 5 are numbers you reach by counting up by 5s: 5, 10, 15, 20, 25, 30, 35, 40.",
+          "Notice that 20 appears in both lists—it's a factor of 20 and also a multiple of 5.",
+        ],
+      }),
+    ).toBe(false);
+  });
+
+  test("accepts steps that use every number in the question", () => {
+    expect(
+      stepsUseExampleNumbers({
+        examplePrompt: "A bookstore has 80 books. If 50 percent of them are mystery novels, how many are mysteries?",
+        steps: ["50 percent means 50 out of 100, or 1/2.", "1/2 × 80 = 40."],
+      }),
+    ).toBe(true);
+  });
+
+  test("ignores 0, 1 and numbers written as words", () => {
+    expect(
+      stepsUseExampleNumbers({
+        examplePrompt: "Is 1 a factor of 12? List the first three multiples of 12.",
+        steps: ["Every number is a multiple of one.", "Count by 12s: 12, 24, 36."],
+      }),
+    ).toBe(true);
   });
 });
 

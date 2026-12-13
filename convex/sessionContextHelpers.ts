@@ -124,14 +124,29 @@ export type MasteryObservationRow = {
   confidenceScore: number;
   evidenceSummary: string;
   studentInitiated: boolean;
+  evidenceType?: string;
 };
 
-/** Shape current (non-superseded) mastery observations for the prompt. */
+/**
+ * Shape current (non-superseded) mastery observations for the prompt.
+ *
+ * The tutor prompt lists these as "what this scholar has demonstrated" and
+ * says not to re-teach them. A `misconception_signal` row records a wrong idea
+ * the observer saw, filed under the concept it is about, so it is left out:
+ * listed here it would tell the tutor the scholar had shown the very
+ * understanding they lack. `readScholarMastery` (lib/scholarReads.ts) drops
+ * the same rows for scholar and parent callers. This covers the tutor's
+ * mastery section only; other readers of `masteryObservations` apply their
+ * own rules.
+ */
 export function buildMasteryContext(
   masteryObs: MasteryObservationRow[],
 ): MasteryContextEntry[] | null {
-  if (masteryObs.length === 0) return null;
-  return masteryObs.map((o) => ({
+  const demonstrated = masteryObs.filter(
+    (o) => o.evidenceType !== "misconception_signal",
+  );
+  if (demonstrated.length === 0) return null;
+  return demonstrated.map((o) => ({
     concept: o.conceptLabel,
     domain: o.domain,
     level: o.masteryLevel,

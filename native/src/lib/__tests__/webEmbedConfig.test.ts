@@ -32,6 +32,14 @@ describe("native Rabbithole web origin", () => {
     );
   });
 
+  // FOUNDATION-PRIVATE-START
+  it("points the shared-world editor at /embed/world with no query", async () => {
+    const { worldEmbedUrl } = await import("../webEmbedConfig");
+
+    expect(worldEmbedUrl()).toBe("https://rabbithole.school/embed/world");
+  });
+  // FOUNDATION-PRIVATE-END
+
   it("keeps explicit development and test overrides", async () => {
     process.env.EXPO_PUBLIC_RABBITHOLE_WEB_URL = "https://preview.example.test/";
 

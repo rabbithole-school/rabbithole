@@ -71,7 +71,10 @@ export function ParentChat({
       // against this parent's guardianships before using it.
       await send(
         `${convexUrl}/parent-chat-stream`,
-        { assistantMsgId, selectedChildId: activeChildId ?? undefined },
+        {
+          assistantMsgId,
+          selectedChildId: activeChildId ?? undefined,
+        },
         assistantMsgId,
       );
     },

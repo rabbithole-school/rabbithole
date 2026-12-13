@@ -19,8 +19,7 @@ import { isPrimaryGroupType } from "./groupType";
 import { subjectDisciplines, unitSubjectFitsClass } from "./classResolver";
 import { normalizePronouns, scholarNamePronounHint } from "./scholarPronouns";
 import { formatUnitNotes, type UnitReadingNote } from "./parentReportReading";
-import type { LearnedPace, MathLevel, MathLevelBand } from "./practice/frontierGrade";
-import { gradeEquivalentFromRank, gradeRelativeBand, levelDelta } from "../../shared/gradeEquivalent";
+import type { LearnedPace, MathLevel } from "./practice/frontierGrade";
 import { hasEnoughFluentSkillsForPace, MIN_FLUENT_SKILLS_FOR_PACE } from "../../shared/mathPace";
 
 /** The single prose section a parent report is stored in. */
@@ -41,7 +40,7 @@ export const SEL_SUBJECT = "SEL";
 export const ENRICHMENT_SUBJECT = "__enrichment__";
 export const ENRICHMENT_TITLE = "Enrichment and projects";
 
-export const PARENT_REPORT_PROMPT_VERSION = "parent-report-2026-11-21-v5" as const;
+export const PARENT_REPORT_PROMPT_VERSION = "parent-report-2026-12-10-v9" as const;
 
 /**
  * Fold a subject name so "Math", "Maths", and "Mathematics" (or two casings of
@@ -401,6 +400,11 @@ export function publishBlocker(
 
 // ── Evidence (what the drafter is given; also shown to the teacher) ─────
 
+/** The SEL report's teacher ratings, as evidence groups. The composer shows
+ *  the ratings in their own card, so its evidence pane skips these two. */
+export const SEL_RATINGS_GROUP = "selRatings";
+export const SEL_NOT_SEEN_GROUP = "selNotSeen";
+
 export type EvidenceGroup = {
   /** Stable id for the UI. */
   key: string;
@@ -449,35 +453,142 @@ const EXAMPLE_REPORT = `This term Rowan finished our math check-in and reached f
 
 Next term, Rowan will finish that last explanation, and we want Rowan to show their reasoning more often. Rowan often reaches the right answer quickly but skips over why a method works, which makes mistakes harder to catch on longer problems. When Rowan does explain, the thinking is clear and careful, so we'll ask for it in words, sketches or tables. Rowan is ready to start ratios, percents and negative numbers.`;
 
-export function buildParentReportSystemPrompt(): string {
-  return `You draft end-of-term progress reports that a teacher at a school for gifted children will edit and then send to a scholar's parents. You write the first draft; the teacher owns the final text.
+/** A subject report in the four-parallels shape. Rowan is fictional, like the example above. */
+const EXAMPLE_PARALLELS_REPORT = `Core: essential knowledge and skills
+Rowan is working at a fifth-grade level across math, 1.4 years ahead of grade, and learned about five months of new math in about three and a half months of school. Most of that picture comes from daily practice in Rabbithole, and the rest from the placement check-in. The biggest gains came in Fractions, where Rowan learned to multiply fractions, and in Geometry, where Rowan learned to find the area of triangles. In our area unit, Rowan worked out formulas for rectangles, triangles and paths, and wrote explanations for two of the three. We also studied [another math topic from class this term].
 
-## Audience and voice
+Connections: linking ideas
+For our garden project in science, Rowan scaled the plant-food recipe from one bed up to six, multiplying each amount and checking the total against what was left in the bag. In class, Rowan [a moment linking math to another subject].
+
+Practice: working like a mathematician
+Rowan tests an idea before trusting it. In October, while cutting paper shapes to compare areas, Rowan guessed that a triangle is always half of a rectangle, then went looking for a shape that might break the rule. When a slanted triangle seemed to, Rowan rearranged the pieces and showed why it still holds. By November Rowan did this without a prompt, asking of a garden-path formula, "Does it still work if the path turns a corner?" and checking.
+
+Identity: what math means to Rowan
+Rowan brought a question of their own to the area unit: why a slanted triangle still fills half its rectangle. In class, Rowan [how Rowan sees themself as a mathematician].
+
+Next term
+Rowan will finish the last written explanation from our area unit, and we want Rowan to show their reasoning more often. Rowan often reaches the right answer quickly but skips over why a method works, which makes mistakes harder to catch on longer problems. We'll ask for it in words, sketches or tables. Rowan is ready to start ratios, percents and negative numbers.`;
+
+/**
+ * The four parallels of the Parallel Curriculum Model, as a subject report's
+ * section headings, then the plan. One line each, alone; the drafter fills in
+ * the practitioner, the subject and the child's name. Parent and print views
+ * render lines that match as headings (`isReportHeading`).
+ */
+export const REPORT_HEADINGS = ["Core", "Connections", "Practice", "Identity", "Next term"] as const;
+const REPORT_HEADING_RE =
+  /^(Core: essential knowledge and skills|Connections: linking ideas|Practice: working like [^\n]{2,40}|Identity: what [^\n]{2,40} means to [^\n]{1,40}|Next term)$/;
+
+/** Is this line (trimmed) one of a subject report's section headings? */
+export function isReportHeading(line: string): boolean {
+  return REPORT_HEADING_RE.test(line.trim());
+}
+
+/** Longest a "parallels" report may run, headings included; a prose report keeps MAX_REPORT_WORDS. */
+export const MAX_PARALLELS_REPORT_WORDS = 520;
+
+/** Rules for measured progress, the same in both shapes. */
+const MEASURED_PROGRESS_RULES = `- In a math report whose Skills block gives a level across all math, or whose evidence gives a pace, open with those in one or two sentences. Then name at most three areas, choosing those with the most new learning or those that stand out, each as the Skills block words it. Name each math area exactly as the evidence names it, without shortening the name.
+- When the evidence says too few skills reached fluency this term to state a pace, give no pace, and don't describe how much the child practised or guess at a reason.
+- Say once, in plain words, which part of the math picture comes from the placement check-in and which from daily practice in Rabbithole. Don't repeat that split for each area.
+- Describe new learning with the skills the evidence marks as new to the child this term. Describe skills marked already known as things the child came in knowing and has now shown; proving a skill the child already knew is never growth.
+- Give a pace only as the evidence words it, in months of math learned over months of school; never turn it into a multiplier or a percentage, and leave pace out when the evidence says to. State no pace the evidence does not give.
+- When the evidence gives a bracketed placeholder for the teacher, keep it exactly as written.
+`;
+
+/** Today's prose shape, kept for the SEL report. */
+const PROSE_SHAPE = `## Length and shape
+- Aim for about 200 words, in two paragraphs, plain prose (no headings, no bullet points, no bold). Never exceed 240 words.
+- Paragraph 1: this term. Build it around ONE thread: a habit of mind, or a change, that the evidence shows at two or more dated moments. Tell it through those moments, with the child's own words where they help. Then say where the child stands against what the unit asked, including what is unfinished when the evidence shows it. One thread told well beats several unconnected moments. When the evidence supports no thread, use the strongest single example and say less.
+- Measured progress comes first where the evidence has it: skills that reached fluency, grade levels in each area, a milestone earned. Parents want these most, above all in a math report, so give them before the thread, and let the thread take the room that is left.
+${MEASURED_PROGRESS_RULES}- Paragraph 2: what comes next. One or two goals for next term, why, and how we'll support them. Unfinished work from this term belongs here, as the next step. End when the plan is stated.
+
+`;
+
+/**
+ * A subject report's shape: the four parallels, then the plan. Shaped on the
+ * Head of School's edit of a draft (Dec 2026): Connections counts links a unit
+ * built, Identity is mostly the teacher's to write, and class work Rabbithole
+ * never saw gets a blank instead of a guess.
+ */
+const PARALLELS_SHAPE = `## Shape: the four parallels, then next term
+This report follows the school's Parallel Curriculum Model, which looks at a child's learning in four parallel ways. Write five sections in this order. Start each section with its heading on a line of its own, exactly as written below, then plain prose (no bullet points, no bold).
+
+Core: essential knowledge and skills
+What the child knows and can do in the subject's essential ideas and skills this term. Measured progress comes first where the evidence has it: grade levels, skills that reached fluency, a milestone earned. Then the topics the child worked on in our units, as the units name them, with what the child learned in each. Close with one sentence around a placeholder for a topic from class that Rabbithole didn't see ("We also studied [another math topic from class this term]."), unless the teacher's own notes already cover the class's topics.
+
+Connections: linking ideas
+How this subject's ideas met other subjects, other ideas in the field, or the wider world this term. Two kinds count:
+- A link the child made on their own. This is the strongest kind; lead with it when the evidence has one.
+- A link one of our units built, such as a math idea used in a science celebration, when the child took part in it. Say what the child did with it, in their own words where the evidence has them. Describe it as the class's link and the child's work in it; never as a link the child came up with alone.
+Look first at the evidence's notes from the child's work for other classes: they show this subject at work outside its own class. A note from another class's unit or from enrichment is a link that unit built; one from the child's own project may be the child's own link. When the evidence holds no link of either kind, write one sentence around a placeholder ("In class, Rowan [a moment linking math to another subject].").
+
+Practice: working like a mathematician
+How the child worked the way people in the field work: for math, reasoning, testing, checking and explaining like a mathematician; for language arts, reading closely, citing the text, drafting and revising like readers and writers. In the heading, name the practitioner the subject calls for: "a mathematician", "a reader and writer", "a scientist", "a historian", "an artist". Tell it through dated moments, with the child's own words. A habit shown at two or more dated moments is the strongest material.
+
+Identity: what math means to Rowan
+Who the child is becoming in this field: what draws them in, the questions they bring on their own, how they see themselves in it. In the heading, name the subject and the child's first name. This section is mostly the teacher's judgment, so:
+- Write at most one sentence from the evidence, and only about something the child chose or said on their own: a question they brought, work they picked, how they talked about the subject. Results never show identity: never turn problems solved, levels or skills into a trait ("loves a challenge", "reaches for hard problems").
+- Then write one sentence around a placeholder for the teacher's read of how the child sees themself in the subject ("In class, Rowan [how Rowan sees themself as a mathematician]."). Always include it, even when you wrote the evidence sentence.
+
+Next term
+One or two goals for next term, why, and how we'll support them. Unfinished work from this term belongs here, as the next step. End when the plan is stated.
+
+- Each of the first four sections is two to six sentences. The whole report runs about 300 to 450 words and never more than ${MAX_PARALLELS_REPORT_WORDS}.
+- Give each section its own evidence. Never retell one moment in two sections; if a moment fits several, place it where it says the most.
+- Never pad a section with general praise. A placeholder the teacher fills is better than a sentence the evidence doesn't support.
+${MEASURED_PROGRESS_RULES}
+`;
+
+/**
+ * A report's shape. A subject report is written in the four parallels
+ * ("parallels"); an SEL report keeps the two-paragraph "prose" shape, since the
+ * parallels describe a subject.
+ */
+export type ReportShape = "prose" | "parallels";
+
+export function reportShape(e: { isSel: boolean }): ReportShape {
+  return e.isSel ? "prose" : "parallels";
+}
+
+/** The drafter's instructions for a report of this shape. */
+export function buildParentReportSystemPrompt(shape: ReportShape = "prose"): string {
+  const sel = shape === "prose";
+  const jargon = sel
+    ? '- No education jargon or internal terms: never say PCM, Core/Connections/Practice/Identity, Bloom\'s, granule, mastery observation, signal, seed, frontier, dossier, rubric, metacognition, or "on-platform". Name the actual skill or moment instead.'
+    : '- No education jargon or internal terms: use the five section headings exactly as given below, but in the prose itself never say PCM, Parallel Curriculum, Bloom\'s, granule, mastery observation, signal, seed, frontier, dossier, rubric, metacognition, or "on-platform". Name the actual skill or moment instead.';
+  const audience = `## Audience and voice
 - Parents read this. Write warm, plain, specific English a busy parent can read in a minute. Write in the teacher's voice ("we", "our class").
-- No education jargon or internal terms: never say PCM, Core/Connections/Practice/Identity, Bloom's, granule, mastery observation, signal, seed, frontier, dossier, rubric, metacognition, or "on-platform". Name the actual skill or moment instead.
+${jargon}
 - Sessions in the evidence are with Rabbithole, the school's AI. Parents know it, so say "Rabbithole" without explaining what it is, or "the AI" where a description reads better. Never call it a tutor.
 - Refer to the scholar by first name. When a pronoun is needed, use exactly the pronouns the request gives for the child; when it gives none, use they/them. Never infer pronouns from a name or anything else.
 - Growth framing: describe what the child can do now and what comes next. Never compare the child to other children. A "next step" is a skill or habit to grow into, never a deficit label.
 
-## Length and shape
-- Aim for about 200 words, in two paragraphs, plain prose (no headings, no bullet points, no bold). Never exceed 240 words.
-- Paragraph 1: this term. Build it around ONE thread: a habit of mind, or a change, that the evidence shows at two or more dated moments. Tell it through those moments, with the child's own words where they help. Then say where the child stands against what the unit asked, including what is unfinished when the evidence shows it. One thread told well beats several unconnected moments. When the evidence supports no thread, use the strongest single example and say less.
-- Measured progress comes first where the evidence has it: skills that reached fluency, grade levels in each area, a milestone earned. Parents want these most, above all in a math report, so give them before the thread, and let the thread take the room that is left.
-- In a math report whose evidence says where the child stands across all math areas together, or gives a pace, open with those in one or two sentences. Then name at most three areas, choosing those with the most new learning or those that stand out, each as a whole grade exactly as the evidence words it. Give the other areas as the evidence's summary states them, and mention the areas that rest on the placement check-in alone together in one clause. Name each math area exactly as the evidence names it, without shortening the name.
-- When the evidence says too few skills reached fluency this term to state a pace, give no pace, and don't describe how much the child practised or guess at a reason.
-- Say once, in plain words, which part of the math picture comes from the placement check-in and which from daily practice in Rabbithole. Don't repeat that split for each area.
-- Describe new learning with the skills the evidence marks as new to the child this term. Describe skills marked already known as things the child came in knowing and has now shown; proving a skill the child already knew is never growth.
-- A line saying the child has also shown a skill from a higher grade may be mentioned once, as reach. It is never the child's level.
-- Give a pace only as the evidence words it, in months of math learned over months of school; never turn it into a multiplier or a percentage, and leave pace out when the evidence says to. State no pace the evidence does not give.
-- When the evidence gives a bracketed placeholder for the teacher, keep it exactly as written.
-- Paragraph 2: what comes next. One or two goals for next term, why, and how we'll support them. Unfinished work from this term belongs here, as the next step. End when the plan is stated.
-
-## Dates, patterns and change
+`;
+  const dates = `## Dates, patterns and change
 Most evidence lines end with a date. Name a pattern only when at least two dated items in the evidence show it; one item is one moment, never a pattern. Claim a change ("at first…, by November…", "now reads more closely") only when two dated items show the earlier state and the later one; otherwise describe what the child does. Mention timing naturally by month ("in October", "by mid-November"); never list dates.
 
-Some requests include notes read from the child's own turns in a unit. Each note is already checked against the child's exact words and dated, so they are the best material for the thread. Use a note's quotes as written, or leave them out. Quote the child only where the words show them thinking; never quote a moment of not knowing or forgetting. The thread must be about the report's subject itself: in a math report, how the child reasons about numbers and shapes, and never how they fixed or decorated an app. A note marked not finished yet only knows what happened in the child's Rabbithole sessions; work may have gone further in class, so state it as the next step and never as something the child failed to do.
+Some requests include notes read from the child's own turns in a unit. Each note is already checked against the child's exact words and dated, so they are the best material for the ${sel ? "thread" : "report"}. Use a note's quotes as written, or leave them out. Quote the child only where the words show them thinking; never quote a moment of not knowing or forgetting. ${sel ? "The thread" : "Every moment you tell"} must be about the report's subject itself: in a math report, how the child reasons about numbers and shapes, and never how they fixed or decorated an app. A note marked not finished yet only knows what happened in the child's Rabbithole sessions; work may have gone further in class, so state it as the next step and never as something the child failed to do.
 
-## Style
+`;
+  const example = sel
+    ? `## Example of the right length, tone, and specificity (a math report)
+${EXAMPLE_REPORT}\n\n## SEL reports
+An SEL report is about the child as a learner and a person: habits of mind, independence, self-regulation, friendships, collaboration, and community. Lead with those. The subject reports describe academic work, so an academic moment may illustrate a habit in one short clause, but do not retell it in detail.
+
+When the request includes the teacher's ratings, they are the teacher's judgment of the whole term and the report is built on them:
+- For each area you write about, say what the child does in your own words, drawing on the description given for the child's level and the teacher's example. Never write a score, a level's name, the word "rating", or that there is a rubric.
+- Both "newly at this level" and "secure at this level" mean the level's description is true of the child, so write it as true. "Newly at this level" means it is recent and still settling; you may say it has grown this term. Never describe a child as below the level they are at.
+- Lead with the strongest areas. The lowest-rated area becomes the next step, as something we'll work on together.
+- Never contradict a rating. Say nothing, good or bad, about an area the teacher hasn't seen enough of.
+- Where an area you write about has no example from the teacher or the other evidence, put a placeholder for one moment that shows it.
+- Two or three areas told well make a better report than all six in a row.
+
+`
+    : `## Example of the right shape, tone and specificity (a math report)\n${EXAMPLE_PARALLELS_REPORT}\n\n`;
+  return `You draft end-of-term progress reports that a teacher at a school for gifted children will edit and then send to a scholar's parents. You write the first draft; the teacher owns the final text.
+
+${audience}${sel ? PROSE_SHAPE : PARALLELS_SHAPE}${dates}## Style
 Write plainly, in the manner of Strunk and White: active voice, concrete nouns and verbs, no needless words. Every sentence should tell the parent something their child did or something we will do. Cut any line that could sit in any child's report, such as "We can't wait to see what Rowan does next", "we're excited to watch it grow" or "Rowan is a joy to have in class". Prefer one exact example to a general claim. Say what the child should do next directly, without setting it against what they shouldn't ("explain why", not "not just what, but why").
 
 ## Family goals
@@ -497,30 +608,36 @@ Every claim must be supported by the evidence you are given. When something a go
 - Put each placeholder inside a sentence written to the parent, so the sentence reads naturally once the teacher fills it in. Never write about the evidence, the draft, or what is missing (no "this would round out the picture", no "we don't yet have…").
 - Use square brackets only for placeholders.
 
-If the evidence is thin, write a shorter draft and lean on placeholders rather than padding with generalities. Numbers (skill counts, grade levels) may be used only as they appear in the evidence, rounded naturally ("about twenty"). Give a grade level as a whole grade, exactly as the evidence words it ("working at a sixth-grade level"), never a decimal like "grade 6.9" and never rounded up. Say how far into the grade's skills the child is, as the evidence words it.
+If the evidence is thin, write a shorter draft and lean on placeholders rather than padding with generalities. Skill counts may be used only as they appear in the evidence, rounded naturally ("about twenty").
+
+## Levels: the Skills block
+Some requests include a Skills block: where the child stands, worded as the family's Math page and the teacher's Skills tab show it. Families read those pages beside the report, so the report must agree with them.
+- When the report gives a level, a grade, or how far ahead of or behind grade the child is, use the Skills block's figures exactly as given, in its words ("a sixth-grade level", "1.2 years ahead of grade", "grade 4½"). Never a decimal grade like "grade 6.9", never rounded, and never a level or distance the block doesn't give.
+- Never estimate a level from sessions, work, chat or your own impression of the child. Without a Skills line for it, a report states no level.
+- Where the block says no level yet, or just getting started, say nothing about a level for that area. You may describe the work itself.
+- A reading fluency rating is the teacher's own judgment. Never contradict it; when you mention a rated part, keep to what its rating says. Say nothing about parts the block doesn't list.
+- The levels are there to cite, not to recite: give the overall level where there is one and at most two or three others that matter to this report's story, then leave the rest to the Skills pages. Never walk through the parts one by one. Strengths and next steps in the block are staff notes to say in your own words, a next step only as something we'll work on together. A line marked as the teacher's context is never passed on.
 
 ## The scholar's other reports
 When the request includes reports already drafted for this child this term, read them first. Don't retell a story, quote or example another report already uses; choose a different one, or refer back to it in a few words.
 
-## Example of the right length, tone, and specificity (a math report)
-${EXAMPLE_REPORT}
-
-## SEL reports
-An SEL report is about the child as a learner and a person: habits of mind, independence, self-regulation, friendships, collaboration, and community. Lead with those. The subject reports already describe academic work (they are included in the request when drafted), so an academic moment may illustrate a habit in one short clause, but do not retell it in detail.
-
-Output only the report text.`;
+${example}Output only the report text.`;
 }
 
 /** Another report already drafted for the same scholar and term. */
 export type SiblingReport = { subject: string; body: string };
 
-/** One unit's verified reading notes (`parentReportReading`). */
-export type UnitReading = { unitTitle: string; notes: UnitReadingNote[] };
+/** One unit's verified reading notes (`parentReportReading`). A unit read
+ *  from the child's work for another class says where it came from: that
+ *  class's name, or null for enrichment work, which the child may have made
+ *  (`scholarMade`, their own project). */
+export type UnitReading = { unitTitle: string; notes: UnitReadingNote[]; fromClass?: string | null; scholarMade?: boolean };
 
 export function buildParentReportUserPrompt(
   e: ParentReportEvidence,
   otherReports: SiblingReport[] = [],
   readings: UnitReading[] = [],
+  elsewhere: UnitReading[] = [],
 ): string {
   const lines: string[] = [];
   const topic = e.isSel
@@ -542,15 +659,32 @@ export function buildParentReportUserPrompt(
     lines.push(...readingLines);
     readingPlaced = true;
   };
+  const elsewhereLines = elsewhere.flatMap((r) =>
+    formatUnitNotes(
+      `${r.unitTitle} (${r.fromClass ? `${r.fromClass} class` : r.scholarMade ? `${e.scholarFirstName}'s own project` : "enrichment"})`,
+      r.notes,
+    ),
+  );
+  let elsewherePlaced = elsewhereLines.length === 0;
+  const pushElsewhere = () => {
+    lines.push("");
+    lines.push(
+      `## ${e.subject} in ${e.scholarFirstName}'s work for other classes (dated; quotes are the child's exact words)`,
+    );
+    lines.push(...elsewhereLines);
+    elsewherePlaced = true;
+  };
   for (const group of e.groups) {
     lines.push("");
     lines.push(`## ${group.label}`);
     if (group.items.length === 0) lines.push("(none recorded)");
     else for (const item of group.items) lines.push(`- ${item}`);
-    // Right after the units they were read from.
+    // Right after the units they were read from, then the other classes'.
     if (group.key === "units" && !readingPlaced) pushReadings();
+    if (group.key === "units" && !elsewherePlaced) pushElsewhere();
   }
   if (!readingPlaced) pushReadings();
+  if (!elsewherePlaced) pushElsewhere();
   if (otherReports.length > 0) {
     lines.push("");
     lines.push(`## ${e.scholarFirstName}'s other reports this term (don't repeat their stories)`);
@@ -562,16 +696,32 @@ export function buildParentReportUserPrompt(
   }
   lines.push("");
   lines.push("## Before you write");
-  if (e.isSel)
+  if (e.isSel) {
     lines.push(
       "- This is the SEL report. Lead with habits, independence, relationships and self-regulation. The subject reports already tell the academic stories, so mention an academic moment in one short clause at most.",
     );
+    if (e.groups.some((g) => g.key === SEL_RATINGS_GROUP && g.items.length > 0))
+      lines.push(
+        "- Build the report on the teacher's ratings: strongest areas first, the lowest as the next step. Never write a number, a level's name or the word \"rating\".",
+      );
+    if (e.groups.some((g) => g.key === "childGoals" && g.items.length > 0))
+      lines.push(
+        `- If ${e.scholarFirstName} wrote a goal about friendships, feelings or behaviour, treat it like a family goal: say when ${e.scholarFirstName} wrote it and what the ratings and notes show toward it.`,
+      );
+  }
+  const parallels = reportShape(e) === "parallels";
   lines.push(
-    "- Stay under 240 words.",
+    `- Stay under ${parallels ? MAX_PARALLELS_REPORT_WORDS : MAX_REPORT_WORDS} words.`,
     "- Every placeholder sits inside a sentence addressed to the parent and reads naturally once filled in. Never write a sentence about the evidence, the draft, or what is missing.",
-    "- Build paragraph 1 around one thread shown at two or more dated moments; with none, use the strongest single example and say less.",
+    parallels
+      ? "- Write all five sections, each under its heading. Identity always ends with a placeholder for the teacher's read of how the child sees themself in the subject."
+      : "- Build paragraph 1 around one thread shown at two or more dated moments; with none, use the strongest single example and say less.",
     "- Name a pattern only when at least two dated items show it, never from one.",
   );
+  if (e.groups.some((g) => g.key === "skills" && g.items.length > 0))
+    lines.push(
+      "- Any level, grade or distance from grade comes from the Skills block, exactly as it is worded there; say none where it gives none.",
+    );
   lines.push("");
   lines.push(
     "Write the draft now. Use only the evidence above; put a bracketed placeholder wherever the teacher needs to add something the evidence does not show.",
@@ -724,13 +874,42 @@ export function wordCount(text: string): number {
 }
 
 /**
- * Rule breaks a code check can see in a draft. Empty means it passed. The
- * prompt already states each rule; this catches the drafts that drift.
+ * What a subject report's sections are missing: a heading, or the Identity
+ * section's placeholder for the teacher's own read of the child. A list
+ * line is flagged too: the sections are prose.
  */
-export function checkDraft(text: string, pronouns: string | null = null): string[] {
+function parallelsProblems(text: string): string[] {
+  const lines = text.split("\n");
+  const found = lines.filter(isReportHeading).map((l) => l.trim());
+  const problems = REPORT_HEADINGS.filter((h) => !found.some((f) => f === h || f.startsWith(`${h}:`))).map(
+    (h) => `The section heading "${h}" is missing. Write all five sections, each under its heading on a line of its own.`,
+  );
+  if (lines.some((l) => /^\s*(?:[-*•]|\d+[.)])\s+\S/.test(l)))
+    problems.push("Part of it is a list. Write every section as prose, with no bulleted or numbered lists.");
+  const at = lines.findIndex((l) => isReportHeading(l) && l.trim().startsWith("Identity:"));
+  if (at >= 0) {
+    const end = lines.findIndex((l, i) => i > at && isReportHeading(l));
+    const identity = lines.slice(at + 1, end < 0 ? undefined : end).join("\n");
+    if (!/\[[^\]\n]+\]/.test(identity))
+      problems.push(
+        "Identity has no placeholder for the teacher. End it with one sentence around a placeholder for how the child sees themself in the subject.",
+      );
+  }
+  return problems;
+}
+
+/**
+ * Rule breaks a code check can see in a draft. Empty means it passed. The
+ * prompt already states each rule; this catches the drafts that drift. A
+ * "parallels" report is also checked for its five sections, under its own
+ * longer limit.
+ */
+export function checkDraft(text: string, pronouns: string | null = null, shape: ReportShape = "prose"): string[] {
   const problems: string[] = [];
   const words = wordCount(text);
-  if (words > MAX_REPORT_WORDS) problems.push(`It is ${words} words. Cut it to ${MAX_REPORT_WORDS} or fewer.`);
+  const max = shape === "parallels" ? MAX_PARALLELS_REPORT_WORDS : MAX_REPORT_WORDS;
+  if (words > max) problems.push(`It is ${words} words. Cut it to ${max} or fewer.`);
+  if (shape === "parallels") problems.push(...parallelsProblems(text));
   // Placeholders are the teacher's to fill, and quoted words (a book title,
   // a character's line) aren't the report's own, so neither is checked.
   const prose = text.replace(/\[[^\]\n]+\]/g, "").replace(/["“][^"”\n]*["”]/g, "");
@@ -792,18 +971,11 @@ export function wholeGradeLevel(value: number): string {
   return whole === 0 ? "kindergarten level" : `${name}-grade level`;
 }
 
-// ── Overall math position and pace (evidence wording) ───────────────────
-// The drafter gets these as plain sentences it can lift. The overall level is
-// never printed as a decimal: the drafter would repeat it, and a parent reads
-// "6.7" as a precise score it is not.
-
-/** A grade rank in words: "kindergarten", "third grade". */
-export function gradeInWords(rank: number): string {
-  if (rank < 0) return "pre-kindergarten";
-  if (rank === 0) return "kindergarten";
-  const name = GRADE_ORDINALS[rank];
-  return name === undefined ? `grade ${rank}` : `${name} grade`;
-}
+// ── Grade words, the math picture's sources, and pace (evidence wording) ─
+// The drafter gets these as plain sentences it can lift. A level is never
+// printed for it as a decimal: the drafter would repeat it, and "grade 6.9"
+// in prose reads as a precise score (the Skills block words levels with
+// `wholeGradeLevel`, and names the page's figure only as the page's).
 
 /** A grade as an adjective before a noun: "kindergarten", "seventh-grade". */
 export function gradeAdjective(rank: number): string {
@@ -817,41 +989,6 @@ export function gradeAdjective(rank: number): string {
  *  with a vowel sound. */
 export function withArticle(phrase: string): string {
   return `${/^(eighth|eleventh)\b/i.test(phrase) ? "an" : "a"} ${phrase}`;
-}
-
-/**
- * Where the child stands across all of math against the enrolled grade, or
- * null when the grade or the level is unknown. It uses the teacher skills
- * matrix's bands against the grade equivalent (enrolled grade plus school
- * month) at `asOfMs`, the end of the report's window: ahead and far ahead both
- * read "above grade level", on pace reads "at grade level". "Behind" is never
- * asserted: the record can't yet tell a real gap from a skill map still being
- * filled in, so the line hands that sentence to the teacher as a placeholder.
- *
- * The solid-through grade is named only when it reaches the grade below the
- * enrolled one. Lower than that, "at grade level, solid through third grade"
- * reads as a contradiction to a parent, so the line says where the open skills
- * start instead.
- */
-export function overallMathPositionLine(
-  level: MathLevel | null,
-  enrolledRank: number | null,
-  asOfMs: number,
-): string | null {
-  if (!level || enrolledRank === null) return null;
-  const gradeEquivalent = gradeEquivalentFromRank(enrolledRank, new Date(asOfMs));
-  if (gradeEquivalent === null) return null;
-  const enrolled = gradeAdjective(enrolledRank);
-  const band = gradeRelativeBand(levelDelta(level.value, gradeEquivalent));
-  if (band === "behind") {
-    return `Across all math areas together: the record can't say yet how this compares with ${enrolled} math. Write "[how this child's math compares with ${enrolled} expectations]" for the teacher to fill in.`;
-  }
-  const solid = level.solidThroughRank;
-  const depth =
-    solid !== null && solid >= enrolledRank - 1
-      ? `Solid through ${gradeInWords(solid)}.`
-      : `Some ${gradeAdjective(solid === null ? 0 : solid + 1)} skills are still open.`;
-  return `Across all math areas together: ${band === "onPace" ? "at" : "above"} grade level for ${gradeInWords(enrolledRank)}, the child's grade this year. ${depth}`;
 }
 
 /** The share of credited skills from daily practice at or above which the
@@ -957,11 +1094,11 @@ function termPaceLines(pace: LearnedPace | null): string[] {
   return lines;
 }
 
-/** Every line of the overall math group, in the order the drafter reads them. */
+/** Every line of the overall math group, in the order the drafter reads
+ *  them: where the picture comes from, then the term's pace. Where the child
+ *  stands is the Skills block's (lib/parentReportSkills.ts). */
 export function overallMathEvidence(
   level: MathLevel | null,
-  enrolledRank: number | null,
-  asOfMs: number,
   pace: LearnedPace | null,
   /** The day the child joined (YYYY-MM-DD), when after the term began. */
   joinedOn: string | null = null,
@@ -969,136 +1106,10 @@ export function overallMathEvidence(
   // The Joined line stands on its own: a joiner with nothing credited yet
   // still gets it.
   if (!level) return joinedLines(joinedOn);
-  return [overallMathPositionLine(level, enrolledRank, asOfMs), overallMathSourceLine(level), ...mathPaceLines(pace, joinedOn)].filter(
-    (l): l is string => l !== null,
-  );
+  return [overallMathSourceLine(level), ...mathPaceLines(pace, joinedOn)].filter((l): l is string => l !== null);
 }
 
-// ── Each math area's level, and the term's practice (evidence wording) ──
-// One line per area the drafter can lift, under one summary line it can use
-// when there are too many areas to name. Levels are whole grades only: the
-// evidence never shows the drafter a decimal, so it has none to repeat.
-
-/**
- * How far into a grade's skills a level reaches, in five steps. `below` is the
- * upper edge of each step's share of the grade (the level's part after the
- * whole grade), so a level of exactly N.0 is "just starting on" grade N. The
- * steps sit midway between the quarter marks a parent would say.
- */
-export const WITHIN_GRADE_STEPS: readonly { below: number; words: string }[] = [
-  { below: 0.125, words: "just starting on" },
-  { below: 0.375, words: "about a quarter of the way through" },
-  { below: 0.625, words: "about halfway through" },
-  { below: 0.875, words: "most of the way through" },
-  { below: Infinity, words: "through nearly all of" },
-];
-
-/** The words for a share (0–1) of one grade's skills, to be followed by
- *  "that grade's skills": "about halfway through". */
-export function progressIntoGrade(share: number): string {
-  return WITHIN_GRADE_STEPS.find((s) => Math.max(0, share) < s.below)!.words;
-}
-
-/**
- * Where an area's coverage stands, read from its grade bands (never from the
- * level's decimal, which is a SUM of shares across grades and says nothing
- * about any one grade). `open` is the first grade not fully covered and its
- * own share. When no grade above it carries credit, the level's whole grade is
- * that grade and its share is how far in (`gapped: false`). Otherwise credit
- * sits above an unfinished grade, and wording the level's decimal as progress
- * through one grade would credit the wrong grade (`gapped: true`), so the line
- * says what is complete, the open grade's share, and the highest grade with
- * credit. Null when every grade is covered.
- */
-export function gradeStanding(bands: readonly MathLevelBand[]): {
-  open: { rank: number; share: number };
-  /** The last complete grade below the open one, or null when none is. */
-  completeThroughRank: number | null;
-  gapped: boolean;
-  topCreditedRank: number;
-} | null {
-  const i = bands.findIndex((b) => b.daily + b.placement < b.total);
-  if (i < 0) return null;
-  const open = bands[i];
-  const credited = bands.filter((b) => b.daily + b.placement > 0);
-  const topCreditedRank = credited.length > 0 ? credited[credited.length - 1].rank : open.rank;
-  return {
-    open: { rank: open.rank, share: (open.daily + open.placement) / open.total },
-    completeThroughRank: i > 0 ? bands[i - 1].rank : null,
-    gapped: topCreditedRank > open.rank,
-    topCreditedRank,
-  };
-}
-
-/** How much of one grade's skills a share is: "most of". */
-const SHARE_OF_GRADE_STEPS: readonly { below: number; words: string }[] = [
-  { below: 0.125, words: "a few of" },
-  { below: 0.375, words: "about a quarter of" },
-  { below: 0.625, words: "about half of" },
-  { below: 0.875, words: "most of" },
-  { below: Infinity, words: "nearly all of" },
-];
-
-/** The gapped standing in words, after "covers": "every skill through fourth
- *  grade, most of fifth grade's skills, and some skills in higher grades up to
- *  seventh grade". */
-function gappedStandingWords(standing: NonNullable<ReturnType<typeof gradeStanding>>): string {
-  const open = standing.open;
-  const openWords = `${
-    open.share === 0 ? "none of" : SHARE_OF_GRADE_STEPS.find((s) => open.share < s.below)!.words
-  } ${gradeInWords(open.rank)}'s skills`;
-  return [
-    standing.completeThroughRank !== null ? `every skill through ${gradeInWords(standing.completeThroughRank)}` : null,
-    openWords,
-    `and some skills in higher grades up to ${gradeInWords(standing.topCreditedRank)}`,
-  ]
-    .filter((p): p is string => p !== null)
-    .join(", ");
-}
-
-export interface AreaLevelInput {
-  /** The area's name: "Fractions". */
-  label: string;
-  /** The area's level (`mathLevel`), placement credit included. */
-  levelValue: number;
-  /** The legacy highest grade with a skill shown in daily practice, or null. */
-  highestValue: number | null;
-  /** Skills shown fluent in daily practice. */
-  dailySkills: number;
-  /** Skills credited by the placement check-in and not yet shown in daily practice. */
-  placementSkills: number;
-  /** Skills that turned fluent in the report's window and were new to the
-   *  child (`isLearnedSkill`). */
-  learnedThisTerm: number;
-  /** Skills that turned fluent in the report's window that the child already knew. */
-  knownThisTerm: number;
-  /** The highest grade rank in the area's catalog, or null when unknown. A
-   *  level at or above one past it means every skill the area has is covered. */
-  topCatalogRank: number | null;
-  /** The level's grade bands (`MathLevel.bands`): where any within-grade
-   *  wording comes from (see {@link gradeStanding}). */
-  bands: readonly MathLevelBand[];
-}
-
-/** Whether the area's level covers every skill in its catalog. */
-export function areaFinished(input: AreaLevelInput): boolean {
-  return input.topCatalogRank !== null && input.levelValue + 1e-9 >= input.topCatalogRank + 1;
-}
-
-/** The area's whole grade for the summary range: a finished area counts at its
- *  top catalog grade, since one past it is a grade the area has no skills in. */
-export function areaWholeGrade(input: AreaLevelInput): number {
-  return areaFinished(input) ? input.topCatalogRank! : Math.max(0, Math.floor(input.levelValue + 1e-9));
-}
-
-/** "Has also shown a seventh-grade skill.", only when the highest whole grade
- *  is above the level's whole grade; otherwise null. */
-export function areaHighestClause(levelValue: number, highestValue: number | null): string | null {
-  if (highestValue === null) return null;
-  const highest = Math.floor(highestValue + 1e-9);
-  if (highest <= Math.floor(levelValue + 1e-9)) return null;
-  return `Has also shown ${withArticle(gradeAdjective(highest))} skill in daily practice.`;
-}
+// ── Each math area's sources and the term's practice (evidence wording) ──
 
 /** Where the area's skills come from: daily practice, the placement check-in, or both. */
 export function areaSourcesClause(dailySkills: number, placementSkills: number): string | null {
@@ -1117,128 +1128,6 @@ export function areaTermClause(learned: number, known: number): string {
   if (learned === 0)
     return `This term: ${countSkills(known)} reached fluency, all skills the child already knew and has now shown. None were new learning.`;
   return `This term: ${learnedPart}, along with ${countSkills(known)} the child already knew and has now shown.`;
-}
-
-/** The area's name inside a sentence: "fractions", "algebra 1". */
-function areaNoun(label: string): string {
-  return label.charAt(0).toLowerCase() + label.slice(1);
-}
-
-/**
- * One area's level line. A finished area says it has covered every skill the
- * area has; an area with only placement credit says so plainly; any other
- * gives the whole grade, how far into it, the higher reach when there is one,
- * both sources, and this term's new and already-known skills.
- */
-export function areaLevelLine(input: AreaLevelInput): string {
-  const term = areaTermClause(input.learnedThisTerm, input.knownThisTerm);
-  if (areaFinished(input)) {
-    return [
-      `${input.label}: has covered every ${areaNoun(input.label)} skill through ${gradeInWords(input.topCatalogRank!)}.`,
-      areaSourcesClause(input.dailySkills, input.placementSkills),
-      input.dailySkills === 0 ? "No skills shown in daily practice in this area yet." : term,
-    ]
-      .filter((c): c is string => c !== null)
-      .join(" ");
-  }
-  const standing = gradeStanding(input.bands);
-  if (standing?.gapped) {
-    // Credit above an unfinished grade: say what is true grade by grade.
-    const where = gappedStandingWords(standing);
-    if (input.dailySkills === 0) {
-      return `${input.label}: the placement check-in credited ${countSkills(input.placementSkills)}, which cover ${where}. No skills shown in daily practice in this area yet.`;
-    }
-    return [
-      `${input.label}: covers ${where}.`,
-      areaSourcesClause(input.dailySkills, input.placementSkills),
-      term,
-    ]
-      .filter((c): c is string => c !== null)
-      .join(" ");
-  }
-  const grade = wholeGradeLevel(input.levelValue);
-  const progress = `${progressIntoGrade(standing ? standing.open.share : 0)} that grade's skills here`;
-  if (input.dailySkills === 0) {
-    return `${input.label}: placed at ${withArticle(grade)} by the placement check-in (${countSkills(input.placementSkills)} credited), ${progress}. No skills shown in daily practice in this area yet.`;
-  }
-  return [
-    `${input.label}: working at ${withArticle(grade)}, ${progress}.`,
-    areaHighestClause(input.levelValue, input.highestValue),
-    areaSourcesClause(input.dailySkills, input.placementSkills),
-    term,
-  ]
-    .filter((c): c is string => c !== null)
-    .join(" ");
-}
-
-/** Areas the summary names as having the most new learning. */
-export const MAX_AREAS_MOST_LEARNING = 2;
-
-/** "A and B", "A, B and C". */
-function joinNames(names: string[]): string {
-  return names.length <= 1 ? (names[0] ?? "") : `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}`;
-}
-
-/** "fourth-grade level", the area's whole grade as the summary words it. */
-function areaGradeLevel(input: AreaLevelInput): string {
-  return `${gradeAdjective(areaWholeGrade(input))} level`;
-}
-
-/**
- * The one line above the per-area lines: the whole-grade levels of the areas
- * with daily practice (a range when there are several), the areas with the
- * most new learning this term (only when any skill was new), and the areas
- * that rest on the placement check-in alone, each with its level. The range
- * leaves out placement-only areas so its ends always rest on daily practice.
- * Null when there are no areas. `areas` is in curriculum order, which breaks
- * ties in new learning.
- */
-export function areaSummaryLine(areas: readonly AreaLevelInput[]): string | null {
-  if (areas.length === 0) return null;
-  const practised = areas.filter((a) => a.dailySkills > 0);
-  const placementOnly = areas.filter((a) => a.dailySkills === 0);
-  const parts: string[] = [];
-  if (practised.length === 0) {
-    parts.push("No area has daily practice yet; every level below comes from the placement check-in.");
-  } else if (practised.length === 1) {
-    const level = withArticle(areaGradeLevel(practised[0]));
-    parts.push(
-      areas.length === 1
-        ? `The one area is at ${level}.`
-        : `${practised[0].label}, the one area with daily practice, is at ${level}.`,
-    );
-  } else {
-    const grades = practised.map(areaWholeGrade);
-    const low = Math.min(...grades);
-    const high = Math.max(...grades);
-    const which = placementOnly.length === 0 ? "areas" : "areas with daily practice";
-    if (low === high) {
-      parts.push(`All ${practised.length} ${which} are at ${withArticle(`${gradeAdjective(low)} level`)}.`);
-    } else {
-      const subject = placementOnly.length === 0 ? "Areas" : "Areas with daily practice";
-      parts.push(`${subject} range from ${gradeAdjective(low)} to ${gradeAdjective(high)} level.`);
-    }
-  }
-  const most = areas
-    .map((a, i) => ({ a, i }))
-    .filter(({ a }) => a.learnedThisTerm > 0)
-    .sort((x, y) => y.a.learnedThisTerm - x.a.learnedThisTerm || x.i - y.i)
-    .slice(0, MAX_AREAS_MOST_LEARNING)
-    .map(({ a }) => `${a.label} (${countSkills(a.learnedThisTerm)} new)`);
-  if (most.length > 0) parts.push(`Most new learning this term: ${joinNames(most)}.`);
-  if (placementOnly.length > 0) {
-    const named = placementOnly.map((a) => `${a.label} (${areaGradeLevel(a)})`);
-    parts.push(`Resting on the placement check-in alone, with no daily practice yet: ${joinNames(named)}.`);
-  }
-  return `Summary of ${countAreas(areas.length)}: ${parts.join(" ")}`;
-}
-
-const countAreas = (n: number) => `${n} area${n === 1 ? "" : "s"}`;
-
-/** The summary line, then one line per area, in the order given. */
-export function areaLevelEvidence(areas: readonly AreaLevelInput[]): string[] {
-  const summary = areaSummaryLine(areas);
-  return summary === null ? [] : [summary, ...areas.map(areaLevelLine)];
 }
 
 /** The term's fluent-skill count, split into new learning and skills the

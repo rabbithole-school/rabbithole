@@ -125,15 +125,11 @@ describe("read-only identity (users.readOnly)", () => {
 
   test("a writing action refuses it before doing any work", async () => {
     const t = convexTest(schema, modules);
-    const { world, school, scholarId } = await seedSchoolWithLevel(t);
+    const { world, school } = await seedSchoolWithLevel(t);
     await markReadOnly(t, school.teacher.id, true);
     const asTeacher = await world.as.staffOf(school);
 
-    // Raw action with its own role check.
-    await expect(
-      asTeacher.action(api.readingLevelAnalysis.analyzeReadingLevelAI, { scholarId }),
-    ).rejects.toThrow(READ_ONLY);
-    // The account cannot rotate its own credentials either.
+    // The account cannot rotate its own credentials.
     await expect(
       asTeacher.action(api.accountPassword.setMyPassword, {
         newPassword: "fixture-password-123",

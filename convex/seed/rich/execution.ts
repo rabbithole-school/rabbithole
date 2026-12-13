@@ -975,8 +975,6 @@ export const completions: SeedCompletion[] = [
 export const analyses: SeedAnalysis[] = [
   {
     sessionKey: "sess.kalei.baseline",
-    engagementScore: 0.88,
-    complexityLevel: 0.8,
     onTaskScore: 0.95,
     topics: ["fractions", "equal parts", "denominator meaning", "pizza model"],
     learningIndicators: [
@@ -989,8 +987,6 @@ export const analyses: SeedAnalysis[] = [
   },
   {
     sessionKey: "sess.kalei.equiv",
-    engagementScore: 0.92,
-    complexityLevel: 0.85,
     onTaskScore: 0.97,
     topics: [
       "fraction equivalence",
@@ -1008,8 +1004,6 @@ export const analyses: SeedAnalysis[] = [
   },
   {
     sessionKey: "sess.sage.baseline",
-    engagementScore: 0.74,
-    complexityLevel: 0.45,
     onTaskScore: 0.9,
     topics: ["fractions", "equal parts", "halves", "fair share"],
     learningIndicators: [
@@ -1022,8 +1016,6 @@ export const analyses: SeedAnalysis[] = [
   },
   {
     sessionKey: "sess.leilani.baseline",
-    engagementScore: 0.65,
-    complexityLevel: 0.25,
     onTaskScore: 0.85,
     topics: ["fractions", "counting pieces", "equal parts"],
     learningIndicators: [
@@ -1034,15 +1026,11 @@ export const analyses: SeedAnalysis[] = [
     ],
     summary:
       "Leilani's baseline reveals a common early-fractions misconception: she counts pieces without requiring them to be equal-sized. This must be addressed concretely before equivalence work.",
-    suggestedIntervention:
-      "Use a hands-on cut-and-compare: have Leilani cut one paper strip into 4 unequal pieces and another into 4 equal pieces, then ask which strip actually shows 1/4. A physical, side-by-side comparison of 'fair' vs 'unfair' splits typically dislodges the piece-counting misconception at Grade 3.",
   },
 
   // ── Shard 2: Small Moments analyses ────────────────────────────────────────
   {
     sessionKey: "sess.nainoa.baseline",
-    engagementScore: 0.72,
-    complexityLevel: 0.25,
     onTaskScore: 0.88,
     topics: ["personal narrative", "storytelling scope", "weekend topics"],
     learningIndicators: [
@@ -1055,8 +1043,6 @@ export const analyses: SeedAnalysis[] = [
   },
   {
     sessionKey: "sess.emma.baseline",
-    engagementScore: 0.79,
-    complexityLevel: 0.45,
     onTaskScore: 0.91,
     topics: ["personal narrative", "sensory detail", "focus"],
     learningIndicators: [
@@ -1069,8 +1055,6 @@ export const analyses: SeedAnalysis[] = [
   },
   {
     sessionKey: "sess.emma.draft",
-    engagementScore: 0.85,
-    complexityLevel: 0.65,
     onTaskScore: 0.93,
     topics: ["personal narrative", "sensory detail", "strong ending", "revision"],
     learningIndicators: [
@@ -1083,8 +1067,6 @@ export const analyses: SeedAnalysis[] = [
   },
   {
     sessionKey: "sess.koa.baseline",
-    engagementScore: 0.61,
-    complexityLevel: 0.2,
     onTaskScore: 0.8,
     topics: ["personal narrative", "storytelling scope", "sports"],
     learningIndicators: [
@@ -1096,8 +1078,6 @@ export const analyses: SeedAnalysis[] = [
     ],
     summary:
       "Koa is a willing narrator but zoom-in and sensory detail are not yet in his toolkit. A teacher-led modeled writing session — picking one play from one game — would make the zoom-in concept concrete before his next solo attempt.",
-    suggestedIntervention:
-      "Show Koa two versions of the same event: one wide ('I played soccer and we won') and one zoomed-in ('My cleats slipped in the mud when I kicked the ball and somehow it went in'). Ask which one he'd rather read. The contrast typically makes the concept click faster than explaining it.",
   },
 ];
 

@@ -681,15 +681,15 @@ describe("rich cohort seed — schema drift + invariants", () => {
   });
 
   test("observer scores use the real scales — 0–1 analyses, 0–5 pulse", async () => {
-    // The observer writes engagementScore/complexityLevel/onTaskScore as 0–1
-    // and pulseScore as 0–5 (convex/lib/observerShared.ts). Seeding 0–100
-    // values makes any aggregating surface (weekly digest, sparklines) show
-    // absurd numbers on dev deployments.
+    // Older observer rows hold onTaskScore as 0–1 (no longer written since
+    // Dec 2026), and pulseScore is 0–5 (convex/lib/observerShared.ts). Seeding
+    // 0–100 values makes any aggregating surface show absurd numbers on dev
+    // deployments.
     const { t } = await seeded();
     const analyses = await t.run(async (ctx) => ctx.db.query("analyses").collect());
     expect(analyses.length).toBeGreaterThan(0);
     for (const a of analyses) {
-      for (const field of ["engagementScore", "complexityLevel", "onTaskScore"] as const) {
+      for (const field of ["onTaskScore"] as const) {
         const value = a[field];
         if (value === undefined) continue;
         expect(value, `analysis ${field} is on the 0–1 scale`).toBeGreaterThanOrEqual(0);

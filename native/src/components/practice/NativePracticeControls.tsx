@@ -5,12 +5,12 @@ import {
   Pressable,
   StyleSheet,
   Text,
-  TextInput,
   View,
   type StyleProp,
   type TextStyle,
   type ViewStyle,
 } from "react-native";
+import type { TextInputInstance } from "react-native";
 import Reanimated, {
   useAnimatedStyle,
   useReducedMotion,
@@ -40,6 +40,11 @@ import {
   type PadAnswerType,
 } from "@/lib/practicePad";
 import { superscriptExponents } from "../../../vendor/shared/mathNotation";
+import {
+  applyStepFieldEdit,
+  applyStepOperatorKey,
+  type StepOperatorKey,
+} from "../../../vendor/shared/hintLadder";
 // The structure-key faces come from the MIT-licensed keypad package (vendored).
 import {
   GlyphFraction,
@@ -236,6 +241,10 @@ export type PracticePadAnswerProps = {
   /** The grader said "right value, not yet in the form asked": a calm line
    *  under the box. The answer stays as typed for the scholar to edit. */
   formNudge?: string | null;
+  /** A worked step whose answer is an expression ("40 + 9"): the operator keys
+   *  its own answer contains (`stepOperatorKeys`), shown as one key row with
+   *  the pad or a hardware keyboard. Absent ⇒ unchanged. */
+  operatorKeys?: readonly StepOperatorKey[];
 };
 
 /**
@@ -305,11 +314,12 @@ function ClassicPadAnswer({
   onKey,
   onSubmit,
   onRetryIntent,
+  operatorKeys = [],
   belowField,
 }: PracticePadAnswerProps & { belowField: ReactNode }) {
   const colors = useColors();
   const hardwareKeyboard = useHardwareKeyboard();
-  const inputRef = useRef<TextInput>(null);
+  const inputRef = useRef<TextInputInstance>(null);
   // The 2-D box editor serves genuine fraction/power/root ("twoD") answers, whether
   // the item is typed "fraction" (the dedicated single-fraction answer most
   // real fraction word problems carry) or "expression" (the general grammar:
@@ -595,6 +605,36 @@ function ClassicPadAnswer({
         ))}
       </View>
     ) : null;
+  // A worked step's operators ("+" for "40 + 9"): the pad has none, and a
+  // hardware keyboard's "-" is only ever a sign. A tap rides `onChange`, like
+  // the unit keys, because a binary operator lands spaced.
+  const operatorKeyRow =
+    operatorKeys.length > 0 ? (
+      <View style={styles.padGrid}>
+        {operatorKeys.map((key) => (
+          <Pressable
+            key={key}
+            disabled={!enabled}
+            onPress={() => {
+              Haptics.selectionAsync().catch(() => {});
+              onChange(applyStepOperatorKey(value, key));
+            }}
+            style={({ pressed }) => [styles.padKey, pressed && styles.padKeyPressed]}
+            accessibilityRole="button"
+            accessibilityLabel={`key ${key}`}
+          >
+            <Text style={styles.padKeyText}>{key}</Text>
+          </Pressable>
+        ))}
+      </View>
+    ) : null;
+  const extraKeyRows =
+    unitKeyRow || operatorKeyRow ? (
+      <>
+        {unitKeyRow}
+        {operatorKeyRow}
+      </>
+    ) : null;
   const unitNudgeLine =
     unitNudge && !controlsHidden ? (
       <Text style={styles.noteMiss}>{UNIT_MISSING_NUDGE}</Text>
@@ -613,9 +653,17 @@ function ClassicPadAnswer({
         value={value}
         onChangeText={(raw) => {
           if (enabled) {
-            const sanitized = sanitizePadInput(answerType, raw, {
-              allowUnit: !!answerUnit,
-            });
+            const sanitize = (text: string) =>
+              sanitizePadInput(answerType, text, {
+                allowUnit: !!answerUnit,
+                operators: operatorKeys,
+              });
+            // A worked step's offered operator typed on a hardware keyboard
+            // lands like its on-screen key ("40 - 9", not a sign toggle).
+            const sanitized =
+              operatorKeys.length > 0
+                ? applyStepFieldEdit(value, raw, operatorKeys, sanitize)
+                : sanitize(raw);
             onChange(answerUnit ? superscriptExponents(sanitized) : sanitized);
           }
         }}
@@ -630,6 +678,7 @@ function ClassicPadAnswer({
                 if ([...rawKey].length !== 1) return;
                 const key = sanitizePadInput(answerType, rawKey, {
                   allowUnit: !!answerUnit,
+                  operators: operatorKeys,
                 });
                 if (key) onImplicitRetryKey(key);
               }
@@ -679,14 +728,14 @@ function ClassicPadAnswer({
           {/* A hardware keyboard hides the pad — but the unit keys stay, since a
               superscript is awkward to type (the same reason the 2-D editor keeps
               its structural glyph keys). Typing "cm3"/"cm^3" grades identically. */}
-          {unitKeyRow ? (
+          {extraKeyRows ? (
             <View
               style={{ width: "100%", opacity: controlsHidden ? 0 : 1 }}
               pointerEvents={enabled && !controlsHidden ? "auto" : "none"}
               accessibilityElementsHidden={controlsHidden}
               importantForAccessibility={controlsHidden ? "no-hide-descendants" : "auto"}
             >
-              <View style={styles.padWrap}>{unitKeyRow}</View>
+              <View style={styles.padWrap}>{extraKeyRows}</View>
             </View>
           ) : null}
           <Text
@@ -760,7 +809,7 @@ function ClassicPadAnswer({
                 <Text style={styles.padKeyText}>± (negative)</Text>
               </Pressable>
             ) : null}
-            {unitKeyRow}
+            {extraKeyRows}
           </View>
         </View>
       )}

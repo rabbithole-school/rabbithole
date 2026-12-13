@@ -7,6 +7,9 @@
 // channel uses (parentMessageSlack.postInConversationSlackThread), so the
 // conversation's root is recorded in `parentSlackThreads`.
 //
+// A scholar's message names who they wrote to (the adults named on the
+// conversation, as the scholar's own header shows them), tagged or not.
+//
 // The relevant teachers are @-mentioned when the conversation first appears in
 // the channel and on every message from the scholar (that is what someone has
 // to answer): the teacher who opened it, staff who have written in it, and the
@@ -36,20 +39,33 @@ import { relevantTeacherSlackIds } from "./lib/slackTeacherMentions";
 import { greyLineMessage, type SlackPart } from "./lib/slackGreyLine";
 import { escapeSlackText } from "./lib/slackText";
 
+/** "*A*", "*A* and *B*", "*A*, *B* and *C*" (Slack mrkdwn, escaped). */
+function boldNames(names: string[]): string {
+  const bold = names.map((name) => `*${escapeSlackText(name)}*`);
+  return bold.length <= 1
+    ? (bold[0] ?? "")
+    : `${bold.slice(0, -1).join(", ")} and ${bold.at(-1)}`;
+}
+
 /** The Slack copy of one message (Slack mrkdwn). */
 export function scholarConversationSlackParts(args: {
   scholarName: string;
   /** The staff author's name; null when the scholar wrote it. */
   staffAuthorName: string | null;
+  /** Who the scholar wrote to: the adults named on the conversation. Empty
+   *  when nobody is named (the scholar's app says "Your teachers"). */
+  recipientNames: string[];
   body: string;
   attachmentCount: number;
   threadUrl: string;
 }): SlackPart[] {
   const scholar = escapeSlackText(args.scholarName);
   const heading =
-    args.staffAuthorName === null
-      ? `*${scholar}* wrote in Rabbithole:`
-      : `*${escapeSlackText(args.staffAuthorName)}* wrote to *${scholar}* in Rabbithole:`;
+    args.staffAuthorName !== null
+      ? `*${escapeSlackText(args.staffAuthorName)}* wrote to *${scholar}* in Rabbithole:`
+      : args.recipientNames.length > 0
+        ? `*${scholar}* wrote to ${boldNames(args.recipientNames)} in Rabbithole:`
+        : `*${scholar}* wrote in Rabbithole:`;
   return [
     `${heading}\n${quoteForSlack(args.body)}`,
     ...(args.attachmentCount > 0
@@ -98,6 +114,7 @@ export const slackCopyContext = internalQuery({
       parts: scholarConversationSlackParts({
         scholarName: userDisplayName(copy.scholar, "A scholar"),
         staffAuthorName: fromScholar ? null : userDisplayName(author, "A teacher"),
+        recipientNames: copy.recipientNames,
         body: copy.body,
         attachmentCount: copy.attachmentCount,
         threadUrl: teacherThreadUrl(copy.thread._id, institution.slug ?? null, "scholars"),

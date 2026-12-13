@@ -124,7 +124,11 @@ import {
   type PracticeHostBindings,
   type PracticeMachineHandle,
 } from "../usePracticeMachine";
-import { newPracticeState } from "../../../vendor/shared/practiceMachine";
+import {
+  newPracticeState,
+  openerHydrationEvent,
+} from "../../../vendor/shared/practiceMachine";
+import { newBreakerFlow } from "../../../vendor/shared/practiceLoop";
 import type { Id } from "@convex/dataModel";
 import {
   enqueueOutboxAnswer,
@@ -203,7 +207,7 @@ function Harness({
   onQueuedCount: (count: number) => void;
   onAnswerQueued: (entry: OutboxAnswer, count: number) => void;
   onBreakerItem: (item: unknown, kind: "fresh" | "easy") => void;
-  onCoach: () => void;
+  onCoach: (entry?: "persistent") => void;
   onHintError: (message: string) => void;
   onSubmitError: (message: string | null) => void;
   onTriggerItemPersistenceError: (error: unknown) => void;
@@ -1209,5 +1213,152 @@ describe("usePracticeMachine (native binding seams)", () => {
     expect(store.files.size).toBe(0);
 
     await act(async () => tree.unmount());
+  });
+});
+
+describe("usePracticeMachine — the persistent-skill opener", () => {
+  function hydrateOpener(handle: { current: PracticeMachineHandle | null }) {
+    handle.current!.send(
+      openerHydrationEvent(
+        {
+          entry: "persistent",
+          triggerAttemptId: "attempt-opener",
+          triggerItemId: "item-1",
+          triggerNodeKey: "count_to_10",
+          domain: "whole-number-arithmetic",
+          missStreak: 0,
+          flow: newBreakerFlow("opening"),
+          confirmedLifecycle: [],
+        },
+        "inputs-a",
+      ),
+    );
+  }
+
+  it("records coach_escalated BEFORE it opens the chat, then opens it as the opener", async () => {
+    handlers.serveHintStep.mockResolvedValue({ rung: null, hasMore: false, stepCount: 0 });
+    const { handle, onCoach, tree } = await mount(true);
+    await act(async () => {
+      hydrateOpener(handle);
+      for (let i = 0; i < 10; i++) await Promise.resolve();
+    });
+    const events = handlers.recordBreakerRecoveryLifecycle.mock.calls.map(
+      (call) => (call[0] as { event: string }).event,
+    );
+    expect(events).toEqual(["repair_unavailable", "coach_escalated"]);
+    expect(onCoach).toHaveBeenCalledWith("persistent");
+    const coachWrite = handlers.recordBreakerRecoveryLifecycle.mock.invocationCallOrder[1];
+    expect(coachWrite).toBeLessThan(onCoach.mock.invocationCallOrder[0]);
+    expect(handle.current!.state.lane).toBe("handoff");
+    expect(handle.current!.state.breaker?.lifecycle.pending).toEqual([]);
+    await act(async () => tree.unmount());
+  });
+
+  it("a failed coach_escalated write leaves Try again, and a successful retry opens the tutor", async () => {
+    vi.useFakeTimers();
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+    handlers.serveHintStep.mockResolvedValue({ rung: null, hasMore: false, stepCount: 0 });
+    handlers.recordBreakerRecoveryLifecycle.mockImplementation(
+      async ({ event }: { event: string }) => {
+        if (event === "coach_escalated") throw new Error("offline");
+        return { recorded: true, lifecycle: { repairUnavailableAt: 1 } };
+      },
+    );
+    const { handle, onCoach, tree } = await mount(true);
+    await act(async () => {
+      hydrateOpener(handle);
+      for (let i = 0; i < 10; i++) await Promise.resolve();
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5_000);
+    });
+    // The chat never opened, and the step is recoverable (the card's Try again).
+    expect(onCoach).not.toHaveBeenCalled();
+    expect(handle.current!.state.lane).toBeNull();
+    expect(handle.current!.state.breaker?.lifecycle.pending).toEqual([
+      { operation: "coachEscalated", status: "recoverable" },
+    ]);
+
+    handlers.recordBreakerRecoveryLifecycle.mockReset();
+    handlers.recordBreakerRecoveryLifecycle.mockResolvedValue({
+      recorded: true,
+      lifecycle: { coachEscalatedAt: 2 },
+    });
+    await act(async () => {
+      handle.current!.send({ type: "ui:retryBreakerLifecycle" });
+      for (let i = 0; i < 10; i++) await Promise.resolve();
+    });
+    expect(onCoach).toHaveBeenCalledWith("persistent");
+    expect(handle.current!.state.lane).toBe("handoff");
+    expect(handle.current!.state.breaker?.lifecycle.pending).toEqual([]);
+    consoleError.mockRestore();
+    await act(async () => tree.unmount());
+  });
+
+  it("a fresh-problem request that throws shows the retry card; only an empty reply leaves", async () => {
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+    handlers.recordBreakerRecoveryLifecycle.mockResolvedValue({ recorded: true, lifecycle: {} });
+    handlers.breakerRecoverySession.mockRejectedValueOnce(new Error("offline"));
+    const { handle, tree } = await mount(true);
+    await act(async () => {
+      handle.current!.send(
+        openerHydrationEvent(
+          {
+            entry: "persistent",
+            triggerAttemptId: "attempt-opener",
+            triggerItemId: "item-1",
+            triggerNodeKey: "count_to_10",
+            domain: "whole-number-arithmetic",
+            missStreak: 0,
+            flow: { stage: "coach", repair: "unavailable", coachUsed: true },
+            confirmedLifecycle: ["repairUnavailable", "coachEscalated"],
+          },
+          "inputs-a",
+        ),
+      );
+      for (let i = 0; i < 10; i++) await Promise.resolve();
+    });
+    await act(async () => {
+      handle.current!.send({ type: "lane:coachEnded" });
+      for (let i = 0; i < 10; i++) await Promise.resolve();
+    });
+    expect(handlers.breakerRecoverySession).toHaveBeenCalledTimes(1);
+    expect(handle.current!.state.breaker?.freshFailed).toBe(true);
+    expect(handle.current!.state.breaker?.entry).toBe("persistent");
+    // Try again re-sends it; this time the reply is empty: the server stopped it.
+    handlers.breakerRecoverySession.mockResolvedValueOnce({ items: [], unavailable: true });
+    await act(async () => {
+      handle.current!.send({ type: "ui:retryBreakerLifecycle" });
+      for (let i = 0; i < 10; i++) await Promise.resolve();
+    });
+    expect(handlers.breakerRecoverySession).toHaveBeenCalledTimes(2);
+    expect(handle.current!.state.breaker).toBeNull();
+    consoleError.mockRestore();
+    await act(async () => tree.unmount());
+  });
+
+  it("leaving after the opener started records stopped; leaving before it started sends nothing", async () => {
+    handlers.serveHintStep.mockResolvedValue({ rung: null, hasMore: false, stepCount: 0 });
+    const started = await mount(true);
+    await act(async () => {
+      hydrateOpener(started.handle);
+      for (let i = 0; i < 10; i++) await Promise.resolve();
+    });
+    await act(async () => started.tree.unmount());
+    const events = handlers.recordBreakerRecoveryLifecycle.mock.calls.map(
+      (call) => (call[0] as { event: string }).event,
+    );
+    expect(events.at(-1)).toBe("stopped");
+
+    handlers.recordBreakerRecoveryLifecycle.mockClear();
+    handlers.serveHintStep.mockReset();
+    handlers.serveHintStep.mockImplementation(() => new Promise(() => {}));
+    const fresh = await mount(true);
+    await act(async () => {
+      hydrateOpener(fresh.handle);
+      await Promise.resolve();
+    });
+    await act(async () => fresh.tree.unmount());
+    expect(handlers.recordBreakerRecoveryLifecycle).not.toHaveBeenCalled();
   });
 });

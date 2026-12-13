@@ -37,7 +37,7 @@ vi.mock("@/components/PasskeyRelatedOriginFallback", () => ({
   PasskeyRelatedOriginFallback: () => null,
 }));
 
-import { AuthCard, safeNextPath } from "./AuthForm";
+import { AuthCard, brandedLinkSentMessage, safeNextPath } from "./AuthForm";
 
 function render() {
   stateIndex = 0;
@@ -125,5 +125,17 @@ describe("safeNextPath", () => {
   });
   it("falls back when there is no next", () => {
     expect(safeNextPath(null, origin)).toBe("/");
+  });
+});
+
+describe("brandedLinkSentMessage", () => {
+  it("names where to write when a family is on file without a sign-in", () => {
+    const message = brandedLinkSentMessage({ helpEmail: "admissions@example.test" });
+    expect(message).toContain("If we have a sign-in for that email");
+    expect(message).toContain("write to admissions@example.test");
+  });
+
+  it("says only that a link is coming when the brand names no one", () => {
+    expect(brandedLinkSentMessage({})).not.toContain("write to");
   });
 });

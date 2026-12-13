@@ -15,24 +15,39 @@ export type WorkshopMode = "edit" | "play";
 export const WORKSHOP_MODE_PARAM = "mode";
 
 /**
- * Per-activity edit policy. The field itself lands in PR 4
- * (`activities.editAccess`); PR 2 only wires the rendering it gates, so callers
- * pass `"always"` today. "never" hides the Edit segment entirely (Play is the
- * only mode); "afterCompletion" locks Edit until the scholar finishes.
+ * Per-activity edit policy (`activities.editAccess`), the teacher's choice:
+ * "always" (and absent) lets scholars build in Edit; "never" hides the Edit
+ * segment entirely (Play is the only mode).
  */
-export type EditAccess = "always" | "never" | "afterCompletion";
+export type EditAccess = "always" | "never";
+
+/**
+ * Every value `activities.editAccess` can hold. "afterCompletion" (play first,
+ * Edit unlocks once the scholar finishes) is LEGACY: retired 2026-11-23,
+ * because finishing changes no rules. No writer offers it; old rows keep it.
+ * Read a stored value only through `editAccessOf`.
+ */
+export type StoredEditAccess = EditAccess | "afterCompletion";
+
+/**
+ * The one read of a stored edit policy. A legacy "afterCompletion" reads as
+ * "always": the scholar can build whether or not they have sent their app.
+ */
+export function editAccessOf(
+  stored: StoredEditAccess | null | undefined,
+): EditAccess {
+  return stored === "never" ? "never" : "always";
+}
 
 /**
  * The SERVER's verdict on Edit for the current viewer of one session
  * (`sessions.getWithMessages` → `effectiveEditAccess`), derived from the
- * activity's `editAccess`, the caller's role, and the scholar's completion:
+ * activity's `editAccess` and the caller's role:
  *  - `allowed`: both segments live;
- *  - `locked`: the Edit segment is disabled with a lock icon + tooltip
- *    (`afterCompletion` before the completion row exists);
  *  - `hidden`: no Edit | Play control at all — Play is the only state.
  * Clients render this; they never re-derive the policy.
  */
-export type EffectiveEditAccess = "allowed" | "locked" | "hidden";
+export type EffectiveEditAccess = "allowed" | "hidden";
 
 /** Which chat thread a mode talks to: Edit → the designer, Play → the tutor. */
 export type WorkshopThread = "designer" | "tutor";
@@ -72,8 +87,8 @@ export function messageVisibleInMode(
 
 /**
  * The mode a turn actually runs in: the client's `mode` is a REQUEST, clamped
- * by the server's verdict. Only `allowed` honors an Edit request; a locked or
- * hidden Edit runs the turn as Play (tutor thread, no code tools, no version).
+ * by the server's verdict. Only `allowed` honors an Edit request; a hidden
+ * Edit runs the turn as Play (tutor thread, no code tools, no version).
  */
 export function effectiveWorkshopMode(
   requested: WorkshopMode,
@@ -140,7 +155,7 @@ export function defaultWorkshopMode(session: WorkshopModeSession): WorkshopMode 
  *
  * Play-only is the server's `hidden` verdict (`editAccess: "never"`); staff
  * always get `allowed`, so a teacher's rehearsal never qualifies, and a Build
- * (`always`) or not-yet-unlocked (`locked`) app keeps the closed default.
+ * (`always`) app keeps the closed default.
  * Callers apply this once, as the initial value, and only where the chat is a
  * side column: a narrow screen's bottom drawer would cover the app.
  *
@@ -173,7 +188,7 @@ export function defaultChatOpen({
 /**
  * Project the server's verdict onto the two rendering booleans the Workshop
  * uses: whether the Edit | Play control renders at all, and whether the Edit
- * segment is live (vs. the locked lock-icon segment).
+ * segment is live.
  */
 export function editControlFor(access: EffectiveEditAccess): {
   showControl: boolean;
@@ -188,7 +203,7 @@ export function editControlFor(access: EffectiveEditAccess): {
 /**
  * Resolve the live mode from the URL param and the derived default, clamped by
  * whether Edit is available. An `edit` request with Edit unavailable falls back
- * to Play — the honest state when the segment is locked or absent.
+ * to Play — the honest state when the segment is absent.
  */
 export function resolveWorkshopMode({
   param,
@@ -271,7 +286,7 @@ export function formatClockTime(ms: number): string {
 
 /**
  * What a viewer's Play surface carries beyond the app itself (TRA-477). A
- * scholar who only PLAYS an app (Edit hidden or locked: a Play-only or starter
+ * scholar who only PLAYS an app (Edit hidden: a Play-only or starter
  * app) gets the app and nothing else: no "Reset app state" (it wipes their
  * saved progress in an app they cannot rebuild) and no viewer chrome (the lone
  * Preview pill and the language label are builder furniture). Staff keep both,
@@ -324,8 +339,8 @@ export function canResetAppState({
  * the app, never about building one.
  */
 export function isPlayOnlyApp(activity: {
-  editAccess?: EditAccess | null;
+  editAccess?: StoredEditAccess | null;
   hasStarter: boolean;
 }): boolean {
-  return activity.hasStarter && activity.editAccess === "never";
+  return activity.hasStarter && editAccessOf(activity.editAccess) === "never";
 }

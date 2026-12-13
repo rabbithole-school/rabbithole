@@ -3,11 +3,15 @@ export type SeedParentComposer = (
   options: { send: true },
 ) => void;
 
-export function parentMathCannedQuestions(scholarName: string): string[] {
+export function parentMathCannedQuestions(
+  scholarName: string,
+): string[] {
   const firstName =
     scholarName.trim().split(/\s+/)[0] || "my child";
 
   return [
+    // The aide answers this one from get_scholar_recent_days.
+    `What can I ask ${firstName} about their day?`,
     "What's a fun math activity we could do at home this weekend?",
     `Give me a dinner-table math question ${firstName} would enjoy?`,
     // A "how does it work" chip on purpose: parents type this kind of question

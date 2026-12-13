@@ -50,6 +50,8 @@ import {
   redactManipulativeSpecForClient,
 } from "../../../lib/manipulative/grade";
 import {
+  diceExpectedAnswer,
+  gcd,
   derivedQuestion as manipulativeDerivedQuestion,
   derivedWorkedSteps as manipulativeDerivedWorkedSteps,
   goalText as manipulativeGoalText,
@@ -221,7 +223,6 @@ export type Submission =
  *   • recordMastery         — advance the spaced-repetition mastery row.
  *   • recordPracticeAttempt — append a `practiceAttempts` row.
  *   • recordLatency         — feed the silent retrieval-latency baseline.
- *   • classifyErrorPatterns — run the Ashlock buggy-algorithm classifier on a miss.
  *   • revealAnswer          — when the correct answer may be echoed to the client
  *                             ("onCorrect" | "never" | "always"); a manipulative
  *                             never reveals (it has no answer string).
@@ -238,7 +239,6 @@ export type GradePolicy = {
   recordMastery: boolean;
   recordPracticeAttempt: boolean;
   recordLatency: boolean;
-  classifyErrorPatterns: boolean;
   revealAnswer: "onCorrect" | "never" | "always";
   explanation: "dontKnowReason" | "none";
   lane?: string;
@@ -247,7 +247,7 @@ export type GradePolicy = {
 
 /**
  * The drill-loop policy — the EXACT current `submitAnswer` behavior encoded as a
- * policy: record the attempt + mastery + latency, classify wrong answers, reveal
+ * policy: record the attempt + mastery + latency, reveal
  * the answer only on a correct non-manipulative submission, and stamp a
  * `dont_know` reason on an "I haven't learned this yet" miss.
  */
@@ -256,7 +256,6 @@ export const PRACTICE_POLICY: GradePolicy = {
   recordMastery: true,
   recordPracticeAttempt: true,
   recordLatency: true,
-  classifyErrorPatterns: true,
   revealAnswer: "onCorrect",
   explanation: "dontKnowReason",
 };
@@ -272,7 +271,6 @@ export const GRADE_ONLY_POLICY: GradePolicy = {
   recordMastery: false,
   recordPracticeAttempt: false,
   recordLatency: false,
-  classifyErrorPatterns: false,
   revealAnswer: "never",
   explanation: "none",
 };
@@ -294,7 +292,6 @@ export const REHEARSE_POLICY: GradePolicy = {
   recordMastery: false,
   recordPracticeAttempt: false,
   recordLatency: false,
-  classifyErrorPatterns: false,
   revealAnswer: "onCorrect",
   explanation: "none",
 };
@@ -309,7 +306,6 @@ export const STORY_THREAD_POLICY: GradePolicy = {
   recordMastery: false,
   recordPracticeAttempt: false,
   recordLatency: false,
-  classifyErrorPatterns: false,
   revealAnswer: "onCorrect",
   explanation: "none",
 };
@@ -332,7 +328,6 @@ export const PLACEMENT_POLICY: GradePolicy = {
   recordMastery: false,
   recordPracticeAttempt: false,
   recordLatency: false,
-  classifyErrorPatterns: false,
   revealAnswer: "always",
   explanation: "none",
 };
@@ -622,7 +617,6 @@ export type GradeResult = {
   variant?: ItemVariant;
   isManipulative: boolean;
   isDontKnow: boolean;
-  shouldClassifyError: boolean;
   shouldRecordMastery: boolean;
   shouldRecordPracticeAttempt: boolean;
   shouldRecordLatency: boolean;
@@ -866,6 +860,28 @@ export function manipulativeQuestionOf(
 }
 
 /**
+ * The one answer the teaching moment may reveal for a manipulative, or null
+ * when the board has none. A question-first board (`manipulativeQuestionOf`)
+ * reveals its number; a dice prediction reveals its theoretical answer — the
+ * count, or the probability in simplest form ("5/6"). Every other board's
+ * answer is a state, not a value, so it still reveals nothing.
+ */
+export function manipulativeRevealOf(
+  item: ServableItem,
+): { answer: string; answerType: "integer" | "fraction" } | null {
+  const q = manipulativeQuestionOf(item);
+  if (q) return { answer: String(q.value), answerType: "integer" };
+  if (item.kind !== "manipulative") return null;
+  const spec = parseManipulativeSpec(item.verifier.spec);
+  if (spec?.kind !== "dice" || !spec.prediction) return null;
+  const { num, den } = diceExpectedAnswer(spec);
+  const g = gcd(num, den);
+  return den / g === 1
+    ? { answer: String(num / g), answerType: "integer" }
+    : { answer: `${num / g}/${den / g}`, answerType: "fraction" };
+}
+
+/**
  * Grade one submission against one resolved item under a policy — the single
  * dispatcher every surface shares. Pure: it computes correctness and the
  * policy-derived side-effect intentions (`should*` flags, `revealedAnswer`,
@@ -929,7 +945,6 @@ export function gradeSubmission(
       ...(item.kind === "template" && item.variant ? { variant: item.variant } : {}),
       isManipulative,
       isDontKnow,
-      shouldClassifyError: false,
       shouldRecordMastery: false,
       shouldRecordPracticeAttempt: false,
       shouldRecordLatency: false,
@@ -955,8 +970,6 @@ export function gradeSubmission(
     ...(item.kind === "template" && item.variant ? { variant: item.variant } : {}),
     isManipulative,
     isDontKnow,
-    shouldClassifyError:
-      policy.classifyErrorPatterns && !correct && !isManipulative && !isDontKnow,
     shouldRecordMastery: policy.recordMastery,
     shouldRecordPracticeAttempt: policy.recordPracticeAttempt,
     shouldRecordLatency: policy.recordLatency,

@@ -574,7 +574,6 @@ describe("scholar edit policy via the aide and unit tools", () => {
 
     for (const [scholarEdit, stored] of [
       ["play", "never"],
-      ["afterCompletion", "afterCompletion"],
       ["build", "always"],
       [undefined, undefined],
     ] as const) {
@@ -672,11 +671,9 @@ describe("scholar edit policy via the aide and unit tools", () => {
     await runTool(tools, "update_activity", {
       lessonTitle: "How seeds travel",
       activityTitle: "Seed game",
-      scholarEdit: "afterCompletion",
+      scholarEdit: "build",
     });
-    expect((await activityByTitle(t, "Seed game"))?.editAccess).toBe(
-      "afterCompletion",
-    );
+    expect((await activityByTitle(t, "Seed game"))?.editAccess).toBe("always");
 
     await runTool(tools, "create_activity", {
       lessonTitle: "How seeds travel",

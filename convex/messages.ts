@@ -11,7 +11,7 @@ import { isTypedScholarText } from "./lib/inputModality";
 import { isTeacherRole, ROLES } from "./lib/roles";
 import { readabilityStats } from "../lib/readability";
 import { buildScholarReadingTrend, isSyntheticStartMessage } from "../lib/readingTrend";
-import { vocabularyWins } from "../lib/vocabulary";
+import { recentNewWordsForScholar } from "./scholarNewWords";
 import {
   buildPortfolioWritingSamples,
   type PortfolioProseCandidate,
@@ -205,48 +205,6 @@ export const insertWhisper = internalMutation({
 });
 
 /**
- * TYPED user-role message texts for a scholar from the last 30 days — spoken
- * (speech-to-text) and app-button turns are excluded (`isTypedScholarText`).
- * Used by the AI reading-level analysis action, which estimates from the
- * scholar's own writing (TRA-495).
- */
-export const getScholarUserMessages30d = teacherQuery({
-  args: { scholarId: v.id("users") },
-  handler: async (ctx, args) => {
-    if (!(await canReadScholarAsTeacher(ctx, ctx.user, args.scholarId))) {
-      return [];
-    }
-    const since = Date.now() - 30 * 24 * 60 * 60 * 1000;
-    const sessions = await ctx.db
-      .query("sessions")
-      .withIndex("by_user", (q) => q.eq("userId", args.scholarId))
-      .collect();
-
-    const texts: string[] = [];
-    for (const session of sessions) {
-      // Only this session's user turns from the window, through the role index
-      // and its implicit `_creationTime`. A `.filter` after `by_session`
-      // narrowed the result but still read every message of every session.
-      const msgs = await ctx.db
-        .query("messages")
-        .withIndex("by_session_role", (q) =>
-          q
-            .eq("sessionId", session._id)
-            .eq("role", "user")
-            .gte("_creationTime", since),
-        )
-        .collect();
-      for (const m of msgs) {
-        if (typeof m.content === "string" && isTypedScholarText(m)) {
-          texts.push(m.content);
-        }
-      }
-    }
-    return texts;
-  },
-});
-
-/**
  * Mean readability of a scholar's recent tutor responses.
  * Teacher-facing, read-only signal for checking whether the tutor's output is
  * landing near the configured scholar reading level.
@@ -408,14 +366,13 @@ export const getScholarReadingTrend = teacherQuery({
       .order("desc")
       .take(MAX_SCHOLAR_READING_TREND_SESSIONS);
 
-    // Vocabulary wins read every scholar turn (a word a scholar SAID is still
-    // their word); the Flesch–Kincaid trend reads only typed turns, because
-    // speech-to-text punctuation would grade the transcription engine (TRA-495).
-    const scholarMessages: {
+    // The Flesch–Kincaid trend reads only typed turns, because speech-to-text
+    // punctuation would grade the transcription engine (TRA-495). New words
+    // come from the scholarNewWords record below, which counts spoken turns.
+    const typedScholarMessages: {
       content: string;
       createdAt: number;
     }[] = [];
-    const typedScholarMessages: typeof scholarMessages = [];
 
     for (const session of sessions) {
       const messages = await ctx.db
@@ -431,7 +388,6 @@ export const getScholarReadingTrend = teacherQuery({
           content: message.content,
           createdAt: message._creationTime,
         };
-        scholarMessages.push(entry);
         if (isTypedScholarText(message)) typedScholarMessages.push(entry);
       }
     }
@@ -459,11 +415,19 @@ export const getScholarReadingTrend = teacherQuery({
 
     return {
       trend: trend.buckets,
-      vocabularyWins: vocabularyWins(scholarMessages, {
-        now,
-        windowDays: SCHOLAR_READING_TREND_WINDOW_DAYS,
-        limit: VOCABULARY_WIN_LIMIT,
-      }),
+      // The same "new word" rule the parent tab uses (lib/newWords.ts). The
+      // teacher gate and canReadScholarAsTeacher above authorize this scholar.
+      vocabularyWins: (
+        await recentNewWordsForScholar(ctx.db, args.scholarId, {
+          windowStartMs: since,
+          nowMs: now,
+          limit: VOCABULARY_WIN_LIMIT,
+        })
+      ).map((row) => ({
+        word: row.word,
+        firstSeenAt: row.firstUsedAt,
+        snippet: row.sentence,
+      })),
       portfolioSamples,
       sampledMessageCount: trend.sampledMessageCount,
       availableMessageCount: trend.availableMessageCount,

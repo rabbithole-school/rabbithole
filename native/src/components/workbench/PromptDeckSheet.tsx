@@ -16,6 +16,7 @@ import {
   Text,
   View,
 } from "react-native";
+import type { ScrollViewInstance } from "react-native";
 import Animated, {
   Easing,
   useAnimatedStyle,
@@ -355,7 +356,7 @@ export function PromptDeckSheet({
   const [draft, setDraft] = useState<DeckCard[]>(() => [...deck]);
   const [seenVersion, setSeenVersion] = useState(deckVersion);
   const [saving, setSaving] = useState(false);
-  const scrollRef = useRef<ScrollView>(null);
+  const scrollRef = useRef<ScrollViewInstance>(null);
   const cardYRef = useRef<Record<string, number>>({});
 
   // Reset the local draft when the persisted deck version advances (a save

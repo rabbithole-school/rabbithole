@@ -2,6 +2,8 @@
 // the old monolithic TeacherDashboard.tsx so the per-route pages and the
 // command palette can share one Scholar shape.
 
+import type { EnrollmentStanding } from "@/convex/lib/enrollmentStanding";
+
 export interface Scholar {
   id: string;
   username?: string | null;
@@ -11,7 +13,7 @@ export interface Scholar {
   institutionSlug?: string | null;
   institutionName?: string | null;
   institutionKind?: "school" | "guest" | "community" | null;
-  enrollmentStanding: "enrolled" | "program_guest";
+  enrollmentStanding: EnrollmentStanding;
   readingLevel: string | null;
   dateOfBirth: string | null;
   /** Enrolled grade tag (`users.gradeLevel`), e.g. "K" or "3". */

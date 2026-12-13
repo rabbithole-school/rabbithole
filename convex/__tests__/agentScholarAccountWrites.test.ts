@@ -2,7 +2,13 @@ import { convexTest } from "convex-test";
 import { describe, expect, test } from "vitest";
 import schema from "../schema";
 import { api, internal } from "../_generated/api";
+import type { ActionCtx } from "../_generated/server";
 import type { Id } from "../_generated/dataModel";
+import { makeScholarWriteTools } from "../lib/scholarWriteTools";
+import {
+  countsInStaffRoundup,
+  isEnrolledScholar,
+} from "../lib/enrollmentStanding";
 import { makeWorld, type WorldSchool } from "./factories/world";
 import {
   grantInstitutionMembership,
@@ -191,6 +197,82 @@ describe("createScholarAsCaller", () => {
         username: school.scholars[0].username,
       }),
     ).rejects.toThrow("already taken");
+  });
+});
+
+// Route the tool's ActionCtx calls to the convex-test backend, so the real
+// tool runs through createScholarAsCaller into a real users row.
+function actionCtxFor(t: ReturnType<typeof convexTest>): ActionCtx {
+  return {
+    runQuery: (ref: unknown, args: unknown) =>
+      (t as unknown as { query: (r: unknown, a: unknown) => Promise<unknown> }).query(ref, args),
+    runMutation: (ref: unknown, args: unknown) =>
+      (t as unknown as { mutation: (r: unknown, a: unknown) => Promise<unknown> }).mutation(ref, args),
+  } as unknown as ActionCtx;
+}
+
+async function createScholarTool(
+  t: ReturnType<typeof convexTest>,
+  callerUserId: Id<"users">,
+) {
+  const tools = (await makeScholarWriteTools(actionCtxFor(t), () => {}, {
+    role: "teacher",
+    callerUserId,
+    surface: "private",
+  })) as unknown as {
+    name: string;
+    run: (input: Record<string, unknown>) => Promise<string>;
+  }[];
+  return tools.find((tool) => tool.name === "create_scholar_account")!;
+}
+
+async function scholarNamed(t: ReturnType<typeof convexTest>, name: string) {
+  const rows = await t.run(async (ctx) =>
+    ctx.db
+      .query("users")
+      .filter((q) => q.eq(q.field("name"), name))
+      .collect(),
+  );
+  expect(rows).toHaveLength(1);
+  return rows[0];
+}
+
+describe("create_scholar_account tool", () => {
+  test("a discovery-visit account starts as a Visitor and stays out of staff roundups", async () => {
+    const t = convexTest(schema, modules);
+    const world = await makeWorld(t, { schools: 1, parentsPerSchool: 0 });
+    const school = world.schools[0];
+    const tool = await createScholarTool(t, school.teacher.id);
+
+    const out = await tool.run({ name: "Oliver Mendez", visitor: true });
+    await t.finishAllScheduledFunctions(() => {});
+
+    expect(out).toContain('Created scholar account "Oliver Mendez"');
+    expect(out).toContain("marked Visitor");
+    const scholar = await scholarNamed(t, "Oliver Mendez");
+    expect(scholar.role).toBe("scholar");
+    expect(scholar.institutionId).toBe(school.id);
+    expect(scholar.enrollmentStanding).toBe("visitor");
+    expect(isEnrolledScholar(scholar)).toBe(false);
+    expect(countsInStaffRoundup(scholar)).toBe(false);
+  });
+
+  test("without visitor the account is enrolled, as the Add scholar button makes it", async () => {
+    const t = convexTest(schema, modules);
+    const world = await makeWorld(t, { schools: 1, parentsPerSchool: 0 });
+    const school = world.schools[0];
+    const tool = await createScholarTool(t, school.teacher.id);
+
+    const out = await tool.run({ name: "Emi Park", visitor: false });
+    await t.finishAllScheduledFunctions(() => {});
+
+    expect(out).toContain('Created scholar account "Emi Park"');
+    expect(out).not.toContain("Visitor");
+    const scholar = await scholarNamed(t, "Emi Park");
+    // Unset, the legacy meaning of a full enrollment.
+    expect(scholar.enrollmentStanding).toBeUndefined();
+    expect(isEnrolledScholar(scholar)).toBe(true);
+    expect(countsInStaffRoundup(scholar)).toBe(true);
   });
 });
 

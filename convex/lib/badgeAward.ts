@@ -22,9 +22,9 @@ import { effectiveActivityKind } from "../../shared/appSurface";
 import { noteSkyStar, runSkyHook } from "./skyRefresh";
 
 /**
- * The one writer of a manually awarded badge row: inserts it and schedules
- * the same generative art the auto path mints. Shared by `awardUnitBadge` and
- * a Quest's showing (questShowing.ts), so neither can skip the art.
+ * The one writer of an earned badge row: inserts it and schedules its
+ * generative art. Shared by `awardUnitBadge`, a Quest's showing
+ * (questShowing.ts) and the completion path below, so none can skip the art.
  */
 export async function insertBadgeAndMintArt(
   ctx: MutationCtx,
@@ -46,7 +46,7 @@ export async function insertBadgeAndMintArt(
     artStatus: "generating",
     rerollsUsed: 0,
   });
-  // Mint the generative art async, exactly like the auto-award path.
+  // Mint the generative art async.
   await ctx.scheduler.runAfter(0, internal.badgeArtActions.generateBadgeArt, {
     badgeId,
   });
@@ -113,19 +113,15 @@ export async function maybeAwardUnitBadge(
   const allDone = onlineActivities.every((a) => doneIds.has(String(a._id)));
   if (!allDone) return;
 
-  const badgeId = await ctx.db.insert("scholarUnitBadges", {
+  // Generative art is minted async (Gemini, like the tutor's generate_image)
+  // — the emoji snapshot shows until it lands. See convex/badges.ts.
+  await insertBadgeAndMintArt(ctx, {
     scholarId,
     unitId: unit._id,
-    earnedAt: Date.now(),
     badgeSnapshot: unit.badgeOnCompletion,
     style: DEFAULT_BADGE_STYLE,
     colorway: DEFAULT_BADGE_COLORWAY,
-    artStatus: "generating",
-    rerollsUsed: 0,
   });
-  // Generative art is minted async (Gemini, like the tutor's generate_image)
-  // — the emoji snapshot shows until it lands. See convex/badges.ts.
-  await ctx.scheduler.runAfter(0, internal.badgeArtActions.generateBadgeArt, { badgeId });
   // An older Quest of the kid's own, shown: its bright star (TRA-699).
   if (unit.authorScholarId === scholarId) {
     await runSkyHook("badgeAward", () => noteSkyStar(ctx, scholarId, { unitId: unit._id }));

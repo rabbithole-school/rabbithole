@@ -5,10 +5,11 @@
 // clients may keep passing the legacy kind "vibecode" and still produce
 // { kind: "online", appActivity: true }.
 
-import { hasMissionLines } from "../../shared/missionFlair";
+import { contractGetsMissionCriteria, type BuildContract } from "./buildContract";
 import type { Doc } from "../_generated/dataModel";
 import type { QueryCtx } from "../_generated/server";
 import { effectiveActivityKind, isAppActivity } from "../../shared/appSurface";
+import { editAccessOf } from "../../shared/workshopMode";
 import type { DeliverableSpec } from "./deliverable";
 import { isUsableVibecodeStarterApp } from "./vibecodeStarter";
 
@@ -123,6 +124,10 @@ export const DEFAULT_APP_DELIVERABLE_PROMPT = "Build your app and try it out.";
  * The contract feeds the per-session criteria generator; labels name topics,
  * never the rules the scholar must discover. Criteria stay snapshotted on the
  * session when the teacher edits the contract. Authored deliverables survive.
+ * A world-shape contract gets no rubric: no generated criteria, no "Your
+ * mission" labels; its question takes their place. The app is still the
+ * deliverable, so the scholar still hands it in (mode "none": any send
+ * finishes, deliverables.submit).
  */
 export function defaultAppDeliverable(a: {
   scholarDescription?: string | null;
@@ -131,7 +136,7 @@ export function defaultAppDeliverable(a: {
   return {
     kind: "artifact",
     prompt: a.scholarDescription?.trim() || DEFAULT_APP_DELIVERABLE_PROMPT,
-    mode: hasMissionLines(a.buildContract?.invariants) ? "auto" : "none",
+    mode: contractGetsMissionCriteria(a.buildContract) ? "auto" : "none",
     criteria: [],
   };
 }
@@ -144,18 +149,19 @@ export function defaultAppDeliverable(a: {
  * send". A teacher's own rubric on the same app (manual criteria, or auto with
  * notes) keeps its previous behavior, and so does a Quest build step, whose
  * deliverable always carries notes. One rule for the generator, the public
- * projection and submit(), so they can never disagree.
+ * projection and submit(), so they can never disagree. A world-shape app is
+ * never one.
  */
 export function isMissionAppActivity(a: {
   kind: string;
   appActivity?: boolean | null;
-  buildContract?: { invariants: string[] } | null;
+  buildContract?: BuildContract | null;
   deliverable?: DeliverableSpec | null;
 }): boolean {
   const d = a.deliverable;
   return (
     isAppActivity(a) &&
-    hasMissionLines(a.buildContract?.invariants) &&
+    contractGetsMissionCriteria(a.buildContract) &&
     !!d &&
     d.kind === "artifact" &&
     d.mode === "auto" &&
@@ -205,7 +211,7 @@ export function isUntouchedDefaultAutoAppDeliverable(
   buildContract: Doc<"activities">["buildContract"] | null,
 ): boolean {
   return (
-    hasMissionLines(buildContract?.invariants) &&
+    contractGetsMissionCriteria(buildContract) &&
     isUntouchedAppDeliverable(d, scholarDescription, "auto")
   );
 }
@@ -300,7 +306,7 @@ export function unfoldedAppActivityPatch(
  * The build request a teacher's REHEARSAL (a test-drive session) works from,
  * or null when the rehearsal is not a build. An explicit `appRequest` (the
  * aide's hand-off) is the request. Otherwise an app scholars only play
- * (editAccess `never` / `afterCompletion`) has nothing for them to open until
+ * (editAccess `never`) has nothing for them to open until
  * the teacher builds it, so a rehearsal of one works from its build brief
  * (`systemPrompt`): it opens in Edit, kicks off the build partner, and
  * autosaves the result as the starter, as a hand-off does. That holds while
@@ -326,7 +332,7 @@ export async function rehearsalBuildRequest(
   if (!activity || session.isTestDrive !== true) return null;
   if (activity.appRequest != null) return activity.appRequest;
   if (!isAppActivity(activity)) return null;
-  if ((activity.editAccess ?? "always") === "always") return null;
+  if (editAccessOf(activity.editAccess) === "always") return null;
   const brief = activity.systemPrompt?.trim() || null;
   if (!brief || activity.starterAppId == null) return brief;
   const starter = await ctx.db.get(activity.starterAppId);
@@ -340,8 +346,7 @@ export async function rehearsalBuildRequest(
  * An app activity a scholar can neither play nor build: no starter app that
  * their session starts from (lib/sessionActivitySetup.ts seeds one only when
  * `scholarsStartFrom` is "starter" and the app has HTML), and Edit closed to
- * them (`editAccess` "never", or "afterCompletion", which cannot open before
- * they finish the activity they have nothing to do in). Giving one out opens
+ * them (`editAccess` "never"). Giving one out opens
  * a Workshop with nothing in it and no way to make anything: Clock Quest went
  * to a 7-year-old before its app existed and he was told to "switch to Edit"
  * three times (prod, 2026-10-13). False for any non-app activity.
@@ -351,8 +356,7 @@ export async function appActivityHasNothingToOpen(
   activity: Doc<"activities">,
 ): Promise<boolean> {
   if (!isAppActivity(activity)) return false;
-  const editAccess = activity.editAccess ?? "always";
-  if (editAccess === "always") return false;
+  if (editAccessOf(activity.editAccess) === "always") return false;
   if (activity.scholarsStartFrom === "starter" && activity.starterAppId) {
     const starter = await ctx.db.get(activity.starterAppId);
     if (isUsableVibecodeStarterApp(starter)) return false;

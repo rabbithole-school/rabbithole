@@ -186,7 +186,7 @@ function formatMastery(
 }
 
 function formatSeeds(
-  data: { topic: string; domain?: string | null; rationale: string; status: string }[],
+  data: { topic: string; domain?: string | null; rationale?: string; status: string }[],
 ): string {
   if (!Array.isArray(data) || data.length === 0) return "No exploration topics yet.";
   return data
@@ -260,6 +260,14 @@ const SCHOLAR_NAME_SCHEMA: Tool["inputSchema"] = {
       type: "string",
       description: "The scholar's name (case-insensitive partial match)",
     },
+  },
+  required: ["scholarName"],
+};
+const RECENT_DAYS_SCHEMA: Tool["inputSchema"] = {
+  type: "object",
+  properties: {
+    ...SCHOLAR_NAME_SCHEMA.properties,
+    days: { type: "number", description: "How many school days, newest first (default 2, at most 5)." },
   },
   required: ["scholarName"],
 };
@@ -448,7 +456,9 @@ async function buildServer(
 
   addRead({
     name: "get_scholar_interests",
-    description: `What ${isScholar ? "you are" : isParent ? "your child is" : "a scholar is"} into, with how we know it: "said" = in their own words; "picked" = they chose the topic themselves; "menu" = chosen from options inside an assigned activity (engagement, not ownership); "teacher" = a teacher added it. Use this, never seeds or mastery, for what a scholar is interested in.`,
+    description: isParent
+      ? "Interests your child's teacher has chosen to share with the family (labels only). What a child says at school stays at school unless a teacher passes it on, so this is not everything your child is into; for more, ask their teacher. Use this, never seeds or mastery, for what your child is interested in."
+      : `What ${isScholar ? "you are" : "a scholar is"} into, with how we know it: "said" = in their own words; "picked" = they chose the topic themselves; "menu" = chosen from options inside an assigned activity (engagement, not ownership); "teacher" = a teacher added it. Use this, never seeds or mastery, for what a scholar is interested in.`,
     inputSchema: SCHOLAR_NAME_SCHEMA,
     handler: async (args) => {
       const scholarName = nameArg(args);
@@ -549,6 +559,33 @@ async function buildServer(
     handler: async (args) => {
       const scholarName = nameArg(args);
       const result = await convex.query(api.mcp.getScholarPractice, { scholarName });
+      if (!result) return noMatch(scholarName);
+      return json(result);
+    },
+  });
+
+  addRead({
+    name: "get_scholar_reading_writing",
+    description: isParent
+      ? "Get what the portal's Reading & writing tab shows for your child: the uncommon words they used in Rabbithole for the first time (`newWords`: how many since `sinceDay`, up to three featured words with the day each was first used, `spoken` when it was dictated, and up to six more). Words and dates only; a null `newWords` means there is too little writing yet. `phonicsPractice`, when present, is their phonics practice on the BunnyPad: the level they are on in the phonics app's own sequence (never a reading or grade level), levels finished this term, and practice days out of the last 28; `phonicsPracticeLight` means practice has been light lately."
+      : `Get ${whose} recent new words: uncommon words used in Rabbithole for the first time since the term began (or in the last 120 days), newest first, with the day, the sentence the word first appeared in, its tier, and whether it was dictated. Where the school links a phonics app, \`mentava\` is the stored daily summary (current level in Mentava's sequence and its title, levels completed this term, practice days and activities in the last 28 days, last practice day, and whether practice is regular). A Mentava level is never a reading or grade level.`,
+    inputSchema: SCHOLAR_NAME_SCHEMA,
+    handler: async (args) => {
+      const scholarName = nameArg(args);
+      const result = await convex.query(api.mcp.getScholarReadingWriting, { scholarName });
+      if (!result) return noMatch(scholarName);
+      return json(result);
+    },
+  });
+
+  addRead({
+    name: "get_scholar_recent_days",
+    description: `Get what ${whose} worked on in their last few school days, newest first (default today and the school day before; up to 5): each day's Rabbithole sessions with unit, lesson, activity and subject titles and one or two sentences of parent-safe evidence of what they did; paper or hands-on activities the class had (on the class schedule, or marked done by a teacher); portfolio work the family can see; and other evidence from the day. Summaries only, never a transcript or a misconception.`,
+    inputSchema: RECENT_DAYS_SCHEMA,
+    handler: async (args) => {
+      const scholarName = nameArg(args);
+      const days = typeof args.days === "number" ? args.days : undefined;
+      const result = await convex.query(api.mcp.getScholarRecentDays, { scholarName, days });
       if (!result) return noMatch(scholarName);
       return json(result);
     },

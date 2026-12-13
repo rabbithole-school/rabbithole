@@ -164,8 +164,8 @@ export function parseSessionStreamBody(body: unknown): {
    * else, and a build kickoff is always an edit.
    *
    * This is a REQUEST, not the mode the turn runs in: `/session-stream`
-   * derives the effective mode from `activities.editAccess`, the caller's role,
-   * and the scholar's completion (`lib/workshopPolicy.ts`, TRA-301) and clamps
+   * derives the effective mode from `activities.editAccess` and the caller's
+   * role (`lib/workshopPolicy.ts`, TRA-301) and clamps
    * a forged Edit to Play.
    */
   mode: "edit" | "play";
@@ -492,19 +492,29 @@ export function teacherBuildKickoffInstruction(): string {
 }
 
 /** The ephemeral opening instruction for a scholar's build-first Quest step
- * (lib/mission.ts isScholarBuildKickoff): build from their own words. */
+ * (lib/mission.ts isScholarBuildKickoff): build from their own words.
+ *
+ * Until 2026-11-30 it also said to make "the choice that carries the concept"
+ * visible and easy to change, and to ask about "the first concept decision".
+ * A proposed Quest has no plan items, so on its mission line alone that
+ * became a settings panel (which times tables, how hard) and a first question
+ * about it; in the evals/quest-idea-in-world run it also piled pattern
+ * features onto a scholar who asked for a plain timed quiz. The builder's
+ * MAKE THE IDEA PART OF THE WORLD (prompts.ts) now carries the idea, and the
+ * kickoff names it: run 2 of that eval showed a bare "add nothing they did
+ * not ask for" also dropped the mission's idea from first builds. */
 export function scholarBuildKickoffInstruction(): string {
   return (
     `[SYSTEM — not a message the scholar typed. The scholar just opened their ` +
     `own Quest, which is building the app they described: the build brief in ` +
     `your system prompt, in their words. Build the first working version NOW ` +
     `with create_code from their description, keeping their name for it and ` +
-    `their idea. Where the build reaches a choice that carries the concept (the ` +
-    `invariants of your build contract), make that choice visible in the app ` +
-    `and easy for them to change, rather than deciding it silently. Then, in ` +
-    `two or three short sentences, say what you built and ask them ONE ` +
-    `question about the first concept decision. No long greeting, and never ` +
-    `ask what to build.]`
+    `their idea. Build the idea their mission line names into how their world ` +
+    `works, the way MAKE THE IDEA PART OF THE WORLD in your system prompt ` +
+    `says, and add nothing else they did not ask for: no settings panel, no ` +
+    `extra modes. Then, in two or three short sentences, say what you built ` +
+    `and ask them ONE question about their world (what happens in it next, ` +
+    `who is in it). No long greeting, and never ask what to build.]`
   );
 }
 
@@ -625,7 +635,7 @@ export type TutorPromptContext = {
   /** Play turns: the caller's Edit verdict (`allowed` | `locked` | `hidden`),
    *  so the Play lead-in only says "switch to Edit" when they can. Optional;
    *  defaults to allowed. Only the live tutor stream threads it. */
-  playEditAccess?: "allowed" | "locked" | "hidden";
+  playEditAccess?: "allowed" | "hidden";
 };
 
 type TeacherBuildContext = {
@@ -805,7 +815,17 @@ export type TutorSystemMessage = { role: "system"; content: string };
  *      the turn-context text instead.
  *
  * Items 5 and 6 sit after the last breakpoint: plain input, never a cache
- * write. At most three breakpoints, inside Anthropic's limit of four. Empty
+ * write. At most three breakpoints, inside Anthropic's limit of four.
+ *
+ * `documentsAfterHistory` (sessions with an app): the documents move out of
+ * `system` and lead the trailing system message (6), after the history. An
+ * app session edits its code on most turns, and a changed documents block
+ * ahead of the history made the next turn re-write the whole history to the
+ * cache (the bulk of "System prompt changed" cache writes, 2026-12). After
+ * the history, an edit re-writes only the code. The caller pairs this with
+ * top-level automatic caching (TUTOR_TAIL_CACHE_BODY), so the tool loop's
+ * later requests read the code and tail from cache. It applies only when the
+ * system message can be sent; otherwise the documents stay in `system`. Empty
  * blocks are omitted (no documents → no second breakpoint). With no user
  * message to carry them, 5 and 6 end the top-level system prompt instead, after
  * the last breakpoint. Returns new arrays; the inputs are not mutated.
@@ -821,6 +841,7 @@ export function layoutTutorRequest<
   messages: readonly M[];
   conversationBreakpointPlaced?: boolean;
   midConversationSystem: boolean;
+  documentsAfterHistory?: boolean;
 }): { system: TutorSystemBlock[]; messages: Array<M | TutorSystemMessage> } {
   const system: TutorSystemBlock[] = [
     { type: "text", text: args.stable, cache_control: { type: "ephemeral" } },
@@ -828,19 +849,27 @@ export function layoutTutorRequest<
   if (args.dynamic.trim()) {
     system.push({ type: "text", text: args.dynamic });
   }
-  if (args.documents.trim()) {
+  const withBreakpoint = args.conversationBreakpointPlaced
+    ? [...args.messages]
+    : withConversationCacheBreakpoint(args.messages);
+  const hasUserMessage = withBreakpoint.some((m) => m.role === "user");
+  const endsOnUser = withBreakpoint[withBreakpoint.length - 1]?.role === "user";
+  const documents = args.documents.trim();
+  const moveDocuments =
+    args.documentsAfterHistory === true &&
+    documents.length > 0 &&
+    args.midConversationSystem &&
+    endsOnUser;
+  if (documents && !moveDocuments) {
     system.push({
       type: "text",
       text: args.documents,
       cache_control: { type: "ephemeral" },
     });
   }
-  const withBreakpoint = args.conversationBreakpointPlaced
-    ? [...args.messages]
-    : withConversationCacheBreakpoint(args.messages);
-  const turnSystem = args.turnSystem.trim();
-  const hasUserMessage = withBreakpoint.some((m) => m.role === "user");
-  const endsOnUser = withBreakpoint[withBreakpoint.length - 1]?.role === "user";
+  const turnSystem = [moveDocuments ? documents : "", args.turnSystem.trim()]
+    .filter(Boolean)
+    .join("\n\n");
   const asSystemMessage =
     turnSystem.length > 0 && args.midConversationSystem && endsOnUser;
   const trailingText = [args.turnContext.trim(), asSystemMessage ? "" : turnSystem]
@@ -869,6 +898,19 @@ export function layoutTutorRequest<
   }
   return { system, messages };
 }
+
+/**
+ * Top-level automatic prompt caching for an app session's tutor requests
+ * (spread into the request body; the pinned SDK predates the field). The API
+ * puts a fourth breakpoint on the last cacheable block of each request, so a
+ * tool loop's later requests read the code, the session state and the earlier
+ * tool results from cache instead of re-sending them as full-price input.
+ * Only app sessions, where a turn runs several tool requests: a chat turn is
+ * usually one request, and there the tail write would never be read back.
+ */
+export const TUTOR_TAIL_CACHE_BODY = {
+  cache_control: { type: "ephemeral" },
+} as const;
 
 export const TURN_CONTEXT_PREFIX =
   "[Turn context from the app, not written by the scholar]\n";

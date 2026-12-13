@@ -1,6 +1,7 @@
 import { describe, expect, test } from "vitest";
 import {
   buildComingUpGroups,
+  comingUpClock,
   formatStartTime,
   type ComingUpPlanned,
 } from "./comingUp";
@@ -77,6 +78,28 @@ describe("buildComingUpGroups", () => {
       timeZone: TZ,
     });
     expect(groups.map((g) => g.dayKey)).toEqual(["2026-08-26", "2026-08-31"]);
+  });
+});
+
+describe("comingUpClock", () => {
+  const sent = at("2026-08-24", 9);
+  const rollsAt = Date.parse("2026-08-25T00:00:00Z");
+
+  test("keeps the same now until the day ends", () => {
+    expect(comingUpClock(sent, rollsAt, at("2026-08-24", 23))).toBe(sent);
+    expect(comingUpClock(sent, rollsAt, rollsAt - 1)).toBe(sent);
+  });
+
+  test("moves to the current minute once the day has ended", () => {
+    expect(comingUpClock(sent, rollsAt, rollsAt + 30_500)).toBe(rollsAt);
+    // A device that slept past midnight catches up on its first tick.
+    expect(comingUpClock(sent, rollsAt, at("2026-08-25", 7) + 12_345)).toBe(
+      at("2026-08-25", 7),
+    );
+  });
+
+  test("moves every minute before the first answer, as the cards always did", () => {
+    expect(comingUpClock(sent, undefined, sent + 61_000)).toBe(sent + 60_000);
   });
 });
 

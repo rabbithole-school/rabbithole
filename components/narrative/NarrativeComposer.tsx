@@ -26,6 +26,8 @@ import {
   legacySectionNotes,
   publishBlocker,
   reportBody,
+  SEL_NOT_SEEN_GROUP,
+  SEL_RATINGS_GROUP,
   type ParentReportEvidence,
 } from "@/convex/lib/parentReport";
 import { toaster } from "@/lib/toaster";
@@ -37,6 +39,7 @@ import { EmptyState } from "@/components/ui/EmptyState";
 import { ReportShell } from "@/components/narrative/ReportShell";
 import { reportDone, reportShared, SharedTag, MarkReportDoneToggle } from "@/components/narrative/reportStatus";
 import { ReportProseEditor } from "@/components/narrative/ReportProseEditor";
+import { SelRatingsCard } from "@/components/narrative/SelRatingsCard";
 
 export function NarrativeComposer({
   narrativeId,
@@ -221,9 +224,21 @@ export function NarrativeComposer({
       <Box px={6} pb={6}>
         <Flex gap={4} align="stretch" wrap="wrap">
           {!listRow && (
-            <Surface flex="1 1 360px" minW="300px" p={4}>
-              <EvidencePane evidence={evidence} />
-            </Surface>
+            <VStack flex="1 1 360px" minW="300px" align="stretch" gap={4}>
+              {isSelSubject(narrative.subject) && (
+                <Surface p={4}>
+                  <SelRatingsCard
+                    narrativeId={narrative._id}
+                    firstName={evidence?.scholarFirstName ?? narrative.scholarName.split(/\s+/)[0]}
+                    ratings={narrative.selRatings ?? []}
+                    locked={drafting && !shared}
+                  />
+                </Surface>
+              )}
+              <Surface p={4}>
+                <EvidencePane evidence={evidence} />
+              </Surface>
+            </VStack>
           )}
 
           <Surface flex="1.4 1 440px" minW="320px" p={4}>
@@ -331,7 +346,11 @@ function EvidencePane({ evidence }: { evidence: ParentReportEvidence | null | un
     );
   }
   if (evidence === null) return null;
-  const groups = evidence.groups.filter((g) => g.items.length > 0);
+  // The SEL ratings have their own card above, so they aren't listed twice,
+  // but they still count as something to draft from.
+  const isRatingGroup = (key: string) => key === SEL_RATINGS_GROUP || key === SEL_NOT_SEEN_GROUP;
+  const groups = evidence.groups.filter((g) => g.items.length > 0 && !isRatingGroup(g.key));
+  const rated = evidence.groups.some((g) => g.key === SEL_RATINGS_GROUP && g.items.length > 0);
   return (
     <VStack align="stretch" gap={4}>
       <Box>
@@ -348,7 +367,11 @@ function EvidencePane({ evidence }: { evidence: ParentReportEvidence | null | un
         empty="None recorded. Add family goals in the interim check-in, or file conference notes on the scholar's Documents."
       />
       {groups.length === 0 ? (
-        <EmptyState title="No evidence this term yet" hint="A draft will be mostly placeholders." />
+        rated ? (
+          <EmptyState title="No notes or work from this term yet" hint="The draft is written from your ratings above." />
+        ) : (
+          <EmptyState title="No evidence this term yet" hint="A draft will be mostly placeholders." />
+        )
       ) : (
         groups.map((g) => <EvidenceGroupView key={g.key} label={g.label} items={g.items} />)
       )}

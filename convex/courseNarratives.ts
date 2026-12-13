@@ -5,7 +5,6 @@ import { Doc, Id } from "./_generated/dataModel";
 import { teacherQuery, teacherMutation } from "./lib/customFunctions";
 import { filterToAccessibleScholars, requireActiveScholarAccess } from "./lib/access";
 import { requirePeriodForScholar } from "./reportingPeriods";
-import { gatherWorkingLevel } from "./workingLevel";
 import { scholarInstitutionId } from "./lib/scholarEnrollment";
 import {
   classAlwaysReported,
@@ -13,6 +12,7 @@ import {
   ENRICHMENT_SUBJECT,
   foldReportClasses,
   hiddenClassRefusal,
+  isDrafting,
   isEnrichmentSubject,
   isSelSubject,
   NOT_REPORTED_SUBJECT,
@@ -25,6 +25,7 @@ import {
   REPORT_SECTION_TITLE,
   type ReportClassEntry,
 } from "./lib/parentReport";
+import { isSelScore, MAX_SEL_MOMENT_CHARS, selArea, withSelRating } from "../shared/selRubric";
 
 /**
  * Course narratives — the storage behind Reports' parent reports.
@@ -245,6 +246,45 @@ export const saveSection = teacherMutation({
 });
 
 /**
+ * Set one area of an SEL report's rubric ratings (shared/selRubric.ts): a
+ * 1–10 score, "not_seen", or null to clear, and/or the teacher's moment (an
+ * empty string clears it). Staff-only, and allowed after publishing too, since
+ * the numbers never change the published prose.
+ */
+const SCORE_IN_TEXT = /\b\d{1,2}\s*(?:\/|out of)\s*10\b/i;
+
+export const SEL_DRAFTING_REFUSAL = "A draft is being written from these ratings. Change them once it's done.";
+
+export const setSelRating = teacherMutation({
+  args: {
+    narrativeId: v.id("courseNarratives"),
+    area: v.string(),
+    rating: v.optional(v.union(v.number(), v.literal("not_seen"), v.null())),
+    moment: v.optional(v.string()),
+  },
+  handler: async (ctx, args) => {
+    const n = await requireNarrative(ctx, args.narrativeId);
+    if (!isSelSubject(n.subject)) throw new ConvexError("Only the SEL report has rubric ratings.");
+    if (!selArea(args.area)) throw new ConvexError(`Unknown SEL area "${args.area}".`);
+    // A draft in flight was written from the ratings as they were; a change
+    // now would land a report that contradicts the card. (A shared report is
+    // never redrafted, so a request left on one doesn't hold them.)
+    if (n.status !== "shared" && isDrafting(n, Date.now())) throw new ConvexError(SEL_DRAFTING_REFUSAL);
+    // The rating carries the number; a moment that repeats it would hand the
+    // number to whatever writes the report.
+    if (args.moment !== undefined && SCORE_IN_TEXT.test(args.moment))
+      throw new ConvexError("Leave the number out of the moment; the rating already records it.");
+    if (typeof args.rating === "number" && !isSelScore(args.rating))
+      throw new ConvexError("A rating is a whole number from 1 to 10.");
+    if (args.moment !== undefined && args.moment.trim().length > MAX_SEL_MOMENT_CHARS)
+      throw new ConvexError(`Keep the moment under ${MAX_SEL_MOMENT_CHARS} characters.`);
+    const selRatings = withSelRating(n.selRatings ?? [], args.area, { rating: args.rating, moment: args.moment });
+    await ctx.db.patch(n._id, { selRatings });
+    return selRatings;
+  },
+});
+
+/**
  * Report-level "Mark as done" toggle — the completion axis (distinct from the
  * separate sharing axis). done ⇒ status "final" (+ snapshot the Working Level,
  * same as the old Finalize); not-done ⇒ back to "draft". A shared report is
@@ -256,12 +296,7 @@ export const setDone = teacherMutation({
     const n = await requireNarrative(ctx, args.narrativeId);
     if (n.status === "shared") return await ctx.db.get(args.narrativeId);
     if (args.done) {
-      const period = await ctx.db.get(n.periodId);
-      const window = period
-        ? { startsAt: period.startsAt, endsAt: period.endsAt }
-        : undefined;
-      const workingLevel = await gatherWorkingLevel(ctx.db, n.scholarId, window);
-      await ctx.db.patch(args.narrativeId, { status: "final", workingLevel });
+      await ctx.db.patch(args.narrativeId, { status: "final" });
     } else {
       await ctx.db.patch(args.narrativeId, { status: "draft" });
     }
@@ -360,6 +395,7 @@ export const getForBot = internalQuery({
       sections: n.sections,
       pcmRatings: n.pcmRatings ?? null,
       courseRating: n.courseRating ?? null,
+      selRatings: n.selRatings ?? [],
     }));
   },
 });

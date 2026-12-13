@@ -81,6 +81,7 @@ export function slugifyInstitutionName(name: string): string {
 import { entryTargetsScholar } from "./assignments";
 import { hasCurriculumRunAccess } from "./lib/curriculumRun";
 import { ENROLLMENT_STANDINGS } from "./lib/enrollmentStanding";
+import { dropPendingScholarLines } from "./slackNotifications";
 import { normalizePronouns } from "./lib/scholarPronouns";
 import {
   EXTENDED_EDUCATION_LABEL,
@@ -2168,11 +2169,19 @@ export const setCodeItEnabledForUser = internalMutation({
  * non-primary school admin (an outside partner school) creating a scholar would
  * silently file that child into the primary institution. A primary-school
  * caller is unaffected (their home already resolves to the primary).
+ *
+ * `visitor: true` creates the account already marked Visitor (a child here
+ * for a discovery visit), so it never counts as an enrolled scholar, not even
+ * for the minutes before someone would change Participation by hand. Writing
+ * it on insert skips `applyEnrollmentStanding`'s checks safely: a new account
+ * has no linked family and no queued roundup lines. Only the staff aide's
+ * `create_scholar_account` passes it; the directory's Add scholar button
+ * creates enrolled scholars as before.
  */
 export async function createScholarAs(
   ctx: MutationCtx,
   caller: Doc<"users">,
-  args: { name: string; username?: string; scope?: string },
+  args: { name: string; username?: string; scope?: string; visitor?: boolean },
 ): Promise<{ userId: Id<"users"> }> {
   const name = args.name.trim();
   if (!name) throw new ConvexError("Name is required");
@@ -2212,6 +2221,10 @@ export async function createScholarAs(
     // membership on the SAME school (it reads users.institutionId for
     // scholars) — keeping user.institutionId and the membership consistent.
     institutionId,
+    // Absent = enrolled (legacy meaning), as for every other new scholar.
+    ...(args.visitor
+      ? { enrollmentStanding: ENROLLMENT_STANDINGS.VISITOR }
+      : {}),
   });
   await ensureDefaultMembershipForUser(ctx, userId);
   // Seed the scholar's home launcher with the default External Apps
@@ -2533,8 +2546,8 @@ export const adminUpdateScholarProfile = scholarAdminMutation({
 });
 
 /**
- * Flip a scholar between full enrollment and Extended education
- * (program-guest) standing. `enrollmentStanding` is the ONE canonical
+ * Set a scholar's standing: full enrollment, Extended education (program
+ * guest), or visitor. `enrollmentStanding` is the ONE canonical
  * participation discriminator (isProgramGuest/isEnrolledScholar) — group
  * membership never classifies a scholar. Historically only the
  * programFamilies onboarding stamped it, so scholars onboarded through the
@@ -2545,6 +2558,12 @@ export const adminUpdateScholarProfile = scholarAdminMutation({
  * workflows include the scholar (health forms, attendance, family sharing,
  * enrolled rosters), so it is an access-shaped fact, not routine profile
  * editing.
+ *
+ * Only a program guest is held to Extended education groups. A visitor sits
+ * in a regular class group for their visit, so marking one never checks
+ * groups. A visitor may not have a linked family (their work is never shared
+ * with families), so marking one refuses while a family link exists; linking
+ * a family to a visitor refuses too (parents.linkGuardianInternal).
  */
 async function setEnrollmentStandingCore(
   ctx: MutationCtx,
@@ -2555,6 +2574,26 @@ async function setEnrollmentStandingCore(
   if (!scholar || scholar.role !== ROLES.SCHOLAR) {
     throw new Error("Scholar not found");
   }
+  await applyEnrollmentStanding(ctx, scholar, enrollmentStanding);
+  return {
+    updated: scholarId,
+    name: scholar.name,
+    enrollmentStanding,
+  };
+}
+
+/**
+ * The one write path for a standing change, shared by every caller (this
+ * file's admin mutation and CLI twin, and scholars.setEnrollmentStandingInternal):
+ * refuse the states the standing forbids, write it, and drop staff-roundup
+ * lines already queued about a scholar who stops counting.
+ */
+export async function applyEnrollmentStanding(
+  ctx: MutationCtx,
+  scholar: Doc<"users">,
+  enrollmentStanding: (typeof ENROLLMENT_STANDINGS)[keyof typeof ENROLLMENT_STANDINGS],
+): Promise<void> {
+  const scholarId = scholar._id;
   if (enrollmentStanding === ENROLLMENT_STANDINGS.PROGRAM_GUEST) {
     // Mirror scholarGroups' invariant (assertProgramGuestMembership): guests
     // may only belong to Extended education groups. Refuse legibly instead of
@@ -2575,12 +2614,25 @@ async function setEnrollmentStandingCore(
       );
     }
   }
+  if (enrollmentStanding === ENROLLMENT_STANDINGS.VISITOR) {
+    const familyLink = await ctx.db
+      .query("guardianships")
+      .withIndex("by_scholar", (q) => q.eq("scholarUserId", scholarId))
+      .first();
+    if (familyLink) {
+      throw new Error(
+        `${scholar.name ?? "This scholar"} has a linked family. A visitor's ` +
+          "work isn't shared with families, so remove the family link in the " +
+          "Parents directory first, then mark them Visitor.",
+      );
+    }
+  }
   await ctx.db.patch(scholarId, { enrollmentStanding });
-  return {
-    updated: scholarId,
-    name: scholar.name,
-    enrollmentStanding,
-  };
+  // Staff roundups name enrolled scholars only; drop lines already queued
+  // about this scholar so a pending activity update doesn't still name them.
+  if (enrollmentStanding !== ENROLLMENT_STANDINGS.ENROLLED) {
+    await dropPendingScholarLines(ctx, scholarId);
+  }
 }
 
 export const setScholarEnrollmentStanding = platformAdminMutation({
@@ -2589,6 +2641,7 @@ export const setScholarEnrollmentStanding = platformAdminMutation({
     enrollmentStanding: v.union(
       v.literal(ENROLLMENT_STANDINGS.ENROLLED),
       v.literal(ENROLLMENT_STANDINGS.PROGRAM_GUEST),
+      v.literal(ENROLLMENT_STANDINGS.VISITOR),
     ),
   },
   handler: async (ctx, args) =>
@@ -2599,6 +2652,7 @@ export const setScholarEnrollmentStanding = platformAdminMutation({
  * Internal CLI twin (the fixRole pattern) for operator corrections.
  * Usage: npx convex run users:fixEnrollmentStanding
  *   '{"userId":"<id>","enrollmentStanding":"program_guest"}'
+ * ("enrolled", "program_guest" or "visitor".)
  */
 export const fixEnrollmentStanding = internalMutation({
   args: {
@@ -2606,6 +2660,7 @@ export const fixEnrollmentStanding = internalMutation({
     enrollmentStanding: v.union(
       v.literal(ENROLLMENT_STANDINGS.ENROLLED),
       v.literal(ENROLLMENT_STANDINGS.PROGRAM_GUEST),
+      v.literal(ENROLLMENT_STANDINGS.VISITOR),
     ),
   },
   handler: async (ctx, args) =>

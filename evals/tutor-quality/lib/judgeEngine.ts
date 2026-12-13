@@ -29,6 +29,12 @@ import { execFileSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import type Anthropic from "@anthropic-ai/sdk";
 import { MODELS, TUTOR_JUDGE_MODEL } from "../../../convex/lib/models";
+import {
+  emptyUsage,
+  normalizeAnthropicUsage,
+  type AnthropicUsage,
+  type UsageBreakdown,
+} from "../../../convex/lib/usage";
 
 export type JudgeEngineName = "anthropic" | "copilot";
 
@@ -183,6 +189,35 @@ export async function runStructuredJudge(
   }
 }
 
+// ── Token usage (Anthropic engine) ───────────────────────────────────────────
+
+/**
+ * Tokens billed by every Anthropic judge call in this process, retries
+ * included, keyed by model. A run prices it with costOf (convex/lib/
+ * usageReport.ts) to report what it spent. The Copilot engine reports no usage.
+ */
+const usageByModel = new Map<string, UsageBreakdown>();
+
+export function recordJudgeUsage(model: string, usage: AnthropicUsage | null | undefined): void {
+  const add = normalizeAnthropicUsage(usage);
+  const acc = usageByModel.get(model) ?? emptyUsage();
+  acc.inputTokens += add.inputTokens;
+  acc.cacheWriteTokens += add.cacheWriteTokens;
+  acc.cacheWrite1hTokens += add.cacheWrite1hTokens;
+  acc.cacheReadTokens += add.cacheReadTokens;
+  acc.outputTokens += add.outputTokens;
+  usageByModel.set(model, acc);
+}
+
+/** A copy of the usage recorded so far, by model. */
+export function judgeUsage(): Record<string, UsageBreakdown> {
+  return Object.fromEntries([...usageByModel].map(([m, u]) => [m, { ...u }]));
+}
+
+export function resetJudgeUsage(): void {
+  usageByModel.clear();
+}
+
 // ── Anthropic engine (default / fallback) ────────────────────────────────────
 
 let _anthropic: Anthropic | null = null;
@@ -220,6 +255,7 @@ async function runAnthropicJudge(
     ...(effort ? { output_config: { effort: effort as "low" | "medium" | "high" | "xhigh" | "max" } } : {}),
     messages: [{ role: "user", content: opts.userText }],
   });
+  recordJudgeUsage(model, response.usage as AnthropicUsage);
   const block = response.content.find((b) => b.type === "tool_use");
   if (!block || block.type !== "tool_use") {
     throw new Error(

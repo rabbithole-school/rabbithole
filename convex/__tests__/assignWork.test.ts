@@ -199,6 +199,7 @@ describe("assignWork", () => {
         activityId: a1,
         mode: "classFocus",
         endsAt: startsAt + 45 * 60_000, // UI passes startsAt + duration
+        openUntilKind: false,
       },
     });
 

@@ -29,8 +29,8 @@ import {
   StyleSheet,
   Text,
   View,
-  type TextInput,
 } from "react-native";
+import type { TextInputInstance } from "react-native";
 
 import { AppTextInput } from "@/components/AppTextInput";
 import { RecordingBar } from "@/components/RecordingBar";
@@ -59,7 +59,7 @@ export const WonderBox = forwardRef<WonderBoxHandle>(
     const colors = useColors();
     const styles = useMemo(() => makeStyles(colors), [colors]);
     const ask = useMutation(api.wonders.ask);
-    const inputRef = useRef<TextInput>(null);
+    const inputRef = useRef<TextInputInstance>(null);
     const [text, setText] = useState("");
     const [asking, setAsking] = useState(false);
     const [talking, setTalking] = useState(false);

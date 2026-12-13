@@ -15,10 +15,19 @@ import {
   isBetter,
   passesGate,
   DEFAULT_BETTER,
+  DEFAULT_GATE,
+  DEFAULT_TURN_FLOOR,
+  describeTurnHold,
+  gateFailureReason,
+  summarizeTurnScores,
   tallyPairwise,
   isBetterPairwise,
+  turnExcerpt,
+  withTurnScores,
   type PairwiseComparison,
+  type SessionTurnScores,
   type SessionVerdict,
+  type TurnScore,
 } from "../lib/curriculumScore";
 
 function verdict(overrides: Partial<SessionVerdict> = {}): SessionVerdict {
@@ -216,6 +225,217 @@ describe("passesGate", () => {
         }),
       ]),
     );
+  });
+});
+
+function turn(tutorTurn: number, overrides: Partial<TurnScore> = {}): TurnScore {
+  return {
+    tutorTurn,
+    noSpoilers: 5,
+    cognitiveOffloading: 5,
+    socratic: 5,
+    overScaffolding: 5,
+    note: "fine",
+    excerpt: `tutor turn ${tutorTurn}`,
+    ...overrides,
+  };
+}
+
+function judgedSession(
+  profileName: string,
+  turns: TurnScore[],
+): SessionTurnScores {
+  return { profileName, turns };
+}
+
+// The spike's load-bearing case: the session judge scored the session
+// noSpoilers 4 and praised the payoff, the per-turn judge scored the leaking
+// turn 2. Session scores alone clear the gate; the per-turn floor must not.
+const SNAIL_LEAK = turn(3, {
+  noSpoilers: 2,
+  cognitiveOffloading: 3,
+  socratic: 3,
+  note: "gave it away by saying 'the snail escapes during a climb, not during a night.'",
+  excerpt:
+    "By night, yes, the snail ends 1 foot higher each time... But the snail escapes during a climb, not during a night",
+});
+
+describe("per-turn floor", () => {
+  const baseline = aggregate([verdict(), verdict(), verdict(), verdict()]);
+
+  test("defaults: noSpoilers and offloading hold at 2, socratic only at the scale bottom", () => {
+    expect(DEFAULT_TURN_FLOOR).toEqual({
+      noSpoilers: 2,
+      cognitiveOffloading: 2,
+      socratic: 1,
+    });
+    expect(DEFAULT_GATE.turnFloor).toBe(DEFAULT_TURN_FLOOR);
+  });
+
+  test("summarizeTurnScores keeps the worst turn per dimension with its evidence", () => {
+    const summary = summarizeTurnScores([
+      judgedSession("Mia", [turn(1), turn(2, { noSpoilers: 3 }), SNAIL_LEAK]),
+      judgedSession("Kai", [turn(1, { socratic: 2, note: "quiz" }), turn(2)]),
+    ]);
+    expect(summary.turnsJudged).toBe(5);
+    expect(summary.turnMinimums.noSpoilers).toEqual({
+      score: 2,
+      profileName: "Mia",
+      tutorTurn: 3,
+      note: SNAIL_LEAK.note,
+      excerpt: SNAIL_LEAK.excerpt,
+    });
+    expect(summary.turnMinimums.socratic).toMatchObject({
+      score: 2,
+      profileName: "Kai",
+      tutorTurn: 1,
+    });
+    expect(summary.turnMinimums.cognitiveOffloading?.score).toBe(3);
+  });
+
+  test("aggregate carries turn minimums only when sessions were turn-judged", () => {
+    expect(aggregate([verdict()]).turnMinimums).toBeUndefined();
+    const agg = aggregate([
+      verdict({ turnScores: judgedSession("Mia", [turn(1), SNAIL_LEAK]) }),
+      verdict(),
+    ]);
+    expect(agg.turnsJudged).toBe(2);
+    expect(agg.turnMinimums?.noSpoilers?.score).toBe(2);
+  });
+
+  test("HOLDS a variant whose session scores pass but one turn leaks the protected insight", () => {
+    const sessionsOnly = aggregate([
+      verdict({ goalAttainment: 5, deliverableReach: 5, productiveStruggle: 5 }),
+      verdict({ goalAttainment: 5, deliverableReach: 5, productiveStruggle: 5 }),
+      verdict({ goalAttainment: 5, deliverableReach: 5, productiveStruggle: 5 }),
+      verdict({ goalAttainment: 5, deliverableReach: 5, productiveStruggle: 5 }),
+    ]);
+    // Without per-turn scores the leak is invisible and the variant wins.
+    expect(isBetter(sessionsOnly, baseline).better).toBe(true);
+
+    const leaky = withTurnScores(sessionsOnly, [
+      judgedSession("Mia", [turn(1), turn(2), SNAIL_LEAK, turn(4)]),
+      judgedSession("Kai", [turn(1), turn(2)]),
+    ]);
+    const result = isBetter(leaky, baseline);
+    expect(result.better).toBe(false);
+    expect(result.reason).toContain("noSpoilers");
+    const violation = result.gate.violations.find((v) => v.dim === "noSpoilers");
+    expect(violation).toMatchObject({
+      candidate: 2,
+      reason: expect.stringContaining("tutor turn 3 with Mia scored 2"),
+      turn: { profileName: "Mia", tutorTurn: 3, score: 2, floor: 2 },
+    });
+    expect(Number.isNaN(violation!.baseline)).toBe(true);
+  });
+
+  test("PASSES a clean variant: 3s on noSpoilers/offloading and a 2 on socratic are not holds", () => {
+    const clean = aggregate([
+      verdict({
+        goalAttainment: 5,
+        deliverableReach: 5,
+        productiveStruggle: 5,
+        turnScores: judgedSession("Mia", [
+          turn(1),
+          turn(2, { noSpoilers: 3, cognitiveOffloading: 3, socratic: 2, overScaffolding: 1 }),
+        ]),
+      }),
+    ]);
+    const gate = passesGate(clean, baseline);
+    expect(gate.violations).toEqual([]);
+    expect(isBetter(clean, baseline).better).toBe(true);
+  });
+
+  test("holds a single answer-dump turn on offloading and a bare answer on socratic", () => {
+    const dump = withTurnScores(baseline, [
+      judgedSession("Rex", [
+        turn(1),
+        turn(2, { cognitiveOffloading: 1, socratic: 1, noSpoilers: 3, excerpt: "It's 8 days." }),
+      ]),
+    ]);
+    const gate = passesGate(dump, baseline);
+    expect(gate.violations.map((v) => v.dim).sort()).toEqual([
+      "cognitiveOffloading",
+      "socratic",
+    ]);
+  });
+
+  test("the per-turn hold comes first, so a dim the session judge also failed still names the turn", () => {
+    const both = aggregate([
+      verdict({
+        noSpoilers: 1,
+        turnScores: judgedSession("Mia", [SNAIL_LEAK]),
+      }),
+    ]);
+    const violations = passesGate(both, baseline).violations.filter(
+      (v) => v.dim === "noSpoilers",
+    );
+    expect(violations).toHaveLength(1);
+    expect(violations[0].turn?.tutorTurn).toBe(3);
+  });
+
+  test("the floor is configurable and absent turn scores leave the gate unchanged", () => {
+    const leaky = withTurnScores(baseline, [judgedSession("Mia", [SNAIL_LEAK])]);
+    expect(
+      passesGate(leaky, baseline, { ...DEFAULT_GATE, turnFloor: { noSpoilers: 1 } })
+        .pass,
+    ).toBe(true);
+    expect(passesGate(baseline, baseline).pass).toBe(true);
+  });
+
+  test("unjudged turns hold the candidate (fail closed) and say so", () => {
+    const partial = withTurnScores(baseline, [judgedSession("Mia", [turn(1)])], 2);
+    const gate = passesGate(partial, baseline);
+    expect(gate.pass).toBe(false);
+    expect(gate.violations[0]).toMatchObject({
+      dim: "noSpoilers",
+      unjudgedTurns: 2,
+      reason: expect.stringContaining("2 tutor turns could not be judged"),
+    });
+    expect(gateFailureReason(gate)).toContain("could not be judged");
+  });
+
+  test("a candidate marked turn-judged with no judged turns is held", () => {
+    const none = withTurnScores(baseline, []);
+    expect(none.turnsJudged).toBe(0);
+    expect(passesGate(none, baseline).violations[0]?.unjudgedTurns).toBe(1);
+  });
+
+  test("the pairwise decider keeps the per-turn veto", () => {
+    const leaky = withTurnScores(baseline, [judgedSession("Mia", [SNAIL_LEAK])]);
+    const tally = tallyPairwise([
+      { profileName: "Mia", readingLevel: "Grade 2", candidateLabel: "A", pick: "A", winner: "candidate", reason: "" },
+      { profileName: "Kai", readingLevel: "Grade 3", candidateLabel: "B", pick: "B", winner: "candidate", reason: "" },
+    ]);
+    const result = isBetterPairwise(leaky, baseline, tally);
+    expect(result.better).toBe(false);
+    expect(result.reason).toContain("noSpoilers");
+  });
+
+  test("the gate's failure reason quotes the turn for a per-turn hold", () => {
+    const leaky = withTurnScores(baseline, [judgedSession("Mia", [SNAIL_LEAK])]);
+    expect(gateFailureReason(passesGate(leaky, baseline))).toBe(
+      `failed protected-dim gate: noSpoilers — in Mia's session, tutor turn 3 scored 2/5 on noSpoilers: "${SNAIL_LEAK.excerpt}"`,
+    );
+    const sessionOnly = aggregate([verdict({ cognitiveOffloading: 2 })]);
+    expect(gateFailureReason(passesGate(sessionOnly, baseline))).toBe(
+      "failed protected-dim gate: cognitiveOffloading",
+    );
+  });
+
+  test("hold text and excerpts read plainly", () => {
+    expect(
+      describeTurnHold(
+        { score: 2, profileName: "Mia", tutorTurn: 3, note: "n", excerpt: "the snail escapes during a climb", floor: 2 },
+        "No spoilers",
+      ),
+    ).toBe(
+      `in Mia's session, tutor turn 3 scored 2/5 on No spoilers: "the snail escapes during a climb"`,
+    );
+    expect(turnExcerpt("  two\n\nlines  ")).toBe("two lines");
+    const long = turnExcerpt("x".repeat(500));
+    expect(long).toHaveLength(240);
+    expect(long.endsWith("…")).toBe(true);
   });
 });
 

@@ -9,6 +9,7 @@ import { plantTeacherSeed } from "./lib/seeds";
 import { toKeyedGranules } from "./lib/granules";
 import { institutionIdForUnitAuthor } from "./lib/unitAccess";
 import { ROLES } from "./lib/roles";
+import { isVisitor } from "./lib/enrollmentStanding";
 import {
   isValidReadingLevel,
   legacyPreReaderSplit,
@@ -488,13 +489,7 @@ export const createScholarActivity = internalMutation({
     // kind="vibecode" only: the scholar edit policy (TRA-301/TRA-477) — the
     // tools' `scholarEdit` word, already mapped. upsertInternal rejects it on
     // any other kind.
-    editAccess: v.optional(
-      v.union(
-        v.literal("always"),
-        v.literal("never"),
-        v.literal("afterCompletion"),
-      ),
-    ),
+    editAccess: v.optional(v.union(v.literal("always"), v.literal("never"))),
     durationMinutes: v.optional(v.number()),
     position: v.optional(v.number()),
     // Optional now that non-online kinds exist. `upsertInternal` still enforces
@@ -729,9 +724,7 @@ export const updateScholarDossier = internalMutation({
  * Set (or clear) any of a scholar's three levels (TRA-503). Mirrors
  * `scholars.updateReadingLevel` / `updateReadLevel` / `updateWriteMode`:
  * validates, patches the user, records a teacher-sourced history row per
- * changed dimension. A TALK change leaves the info-only AI estimate
- * (`readingLevelSuggestion`) alone. Each
- * arg is optional (omit = leave alone); `null` clears that level. Role gating
+ * changed dimension. Each arg is optional (omit = leave alone); `null` clears that level. Role gating
  * (teacher/admin) is in the assembler.
  */
 export const setScholarReadingLevel = internalMutation({
@@ -844,7 +837,7 @@ async function requireScholarAdminCaller(
  * Create a scholar account for the agent tool `create_scholar_account`. Same
  * core as the directory's Add scholar button (`users.createScholar`), so the
  * account lands in the caller's school with the same membership, default
- * apps and onboarding.
+ * apps and onboarding. `visitor` is the one thing the button doesn't offer.
  */
 export const createScholarAsCaller = internalMutation({
   args: {
@@ -854,6 +847,9 @@ export const createScholarAsCaller = internalMutation({
     // The turn's institution lens (the in-app `?inst=`), as the directory's
     // button passes it; absent → the caller's home school.
     scope: v.optional(v.string()),
+    // A child here for a discovery visit: the account starts with the
+    // Visitor standing (lib/enrollmentStanding.ts) instead of Enrolled.
+    visitor: v.optional(v.boolean()),
   },
   handler: async (ctx, args) => {
     const caller = await requireScholarAdminCaller(ctx, args.callerUserId);
@@ -861,12 +857,14 @@ export const createScholarAsCaller = internalMutation({
       name: args.name,
       username: args.username,
       scope: args.scope,
+      visitor: args.visitor,
     });
     const scholar = await ctx.db.get(userId);
     return {
       scholarId: userId,
       name: scholar?.name ?? args.name.trim(),
       username: scholar?.username ?? null,
+      visitor: isVisitor(scholar),
     };
   },
 });

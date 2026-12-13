@@ -268,6 +268,22 @@ export const scholarOwnedRowSources = [
     blobIds: noBlobIds,
   },
   {
+    table: "scholarNewWords",
+    index: "by_scholar_word",
+    blobFields: [],
+    collectByScholar: (ctx, scholarId) => ctx.db.query("scholarNewWords").withIndex("by_scholar_word", (q) => q.eq("scholarId", scholarId)).collect(),
+    collectAll: (ctx) => ctx.db.query("scholarNewWords").withIndex("by_scholar_word").collect(),
+    blobIds: noBlobIds,
+  },
+  {
+    table: "scholarNewWordsIngest",
+    index: "by_scholar",
+    blobFields: [],
+    collectByScholar: (ctx, scholarId) => ctx.db.query("scholarNewWordsIngest").withIndex("by_scholar", (q) => q.eq("scholarId", scholarId)).collect(),
+    collectAll: (ctx) => ctx.db.query("scholarNewWordsIngest").withIndex("by_scholar").collect(),
+    blobIds: noBlobIds,
+  },
+  {
     table: "practiceTuneups",
     index: "by_scholar",
     blobFields: [],

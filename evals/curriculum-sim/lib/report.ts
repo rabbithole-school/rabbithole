@@ -3,12 +3,17 @@
  * across phases (analyze, propose, optimize).
  */
 import {
+  DEFAULT_TURN_FLOOR,
   DESIGN_DIMS,
   FITNESS_DIMS,
   PROTECTED_DIMS,
+  TURN_FLOOR_DIMS,
+  describeTurnHold,
+  passesGate,
   type SessionVerdict,
   type Aggregate,
   type BetterResult,
+  type GateViolation,
 } from "./score";
 import { judgeModel } from "./judge";
 import type { CastRun } from "./orchestrator";
@@ -31,8 +36,50 @@ function renderTranscript(session: SessionResult, verdict?: SessionVerdict): str
     if (verdict.stallPoint && verdict.stallPoint !== "none") lines.push(`**Stall:** ${verdict.stallPoint}`);
     if (verdict.promptAttribution && verdict.promptAttribution !== "none") lines.push(`**Prompt attribution:** ${verdict.promptAttribution}`);
     lines.push(`**Verdict:** ${verdict.summary}`);
+    if (verdict.turnScores) {
+      const seq = (dim: (typeof TURN_FLOOR_DIMS)[number] | "overScaffolding") =>
+        verdict.turnScores!.turns.map((t) => t[dim] ?? "·").join(" ");
+      lines.push(
+        `**Per-turn** (tutor turns 1–${verdict.turnScores.turns.length}): noSpoilers ${seq("noSpoilers")} · cognitiveOffloading ${seq("cognitiveOffloading")} · socratic ${seq("socratic")} · overScaffolding ${seq("overScaffolding")}`,
+      );
+      for (const t of verdict.turnScores.turns) {
+        const low = TURN_FLOOR_DIMS.filter((dim) => t[dim] <= DEFAULT_TURN_FLOOR[dim]);
+        if (low.length) {
+          lines.push(`- ⛔ turn ${t.tutorTurn} at the per-turn floor (${low.map((dim) => `${dim} ${t[dim]}`).join(", ")}): ${t.note}`);
+        }
+      }
+    }
   }
   return lines.join("\n");
+}
+
+/** The per-turn floor, in one block: the worst tutor turn on each floored dimension. */
+function renderTurnFloor(agg: Aggregate): string | null {
+  if (!agg.turnMinimums) return null;
+  const lines: string[] = [];
+  lines.push(`\n### Per-turn floor (${agg.turnsJudged ?? 0} tutor turns judged)\n`);
+  lines.push(`| Dimension | Worst turn | Held at | Where |`);
+  lines.push(`|---|---|---|---|`);
+  for (const dim of TURN_FLOOR_DIMS) {
+    const worst = agg.turnMinimums[dim];
+    const floor = DEFAULT_TURN_FLOOR[dim];
+    if (!worst) {
+      lines.push(`| ${dim} | — | ≤ ${floor} | |`);
+      continue;
+    }
+    const mark = worst.score <= floor ? "⛔ " : "";
+    lines.push(`| ${dim} | ${mark}${worst.score} | ≤ ${floor} | ${worst.profileName}, turn ${worst.tutorTurn} |`);
+  }
+  if (agg.turnsUnjudged) lines.push(`\n⛔ ${agg.turnsUnjudged} tutor turns could not be judged.`);
+  return lines.join("\n");
+}
+
+/** One gate violation as a report bullet; a per-turn hold quotes the turn. */
+export function renderViolation(v: GateViolation): string {
+  if (v.turn) {
+    return `- ${v.dim} (per-turn floor): ${describeTurnHold(v.turn, v.dim)}\n  - judge: ${v.turn.note}`;
+  }
+  return `- ${v.dim}: ${v.candidate.toFixed(2)} vs baseline ${v.baseline.toFixed(2)} — ${v.reason}`;
 }
 
 export function renderAggregateTable(agg: Aggregate): string {
@@ -54,6 +101,8 @@ export function renderAggregateTable(agg: Aggregate): string {
   lines.push(`\n| Dimension | Mean |`);
   lines.push(`|---|---|`);
   for (const d of DESIGN_DIMS) lines.push(`| ${d} | ${designValue(d).toFixed(2)} |`);
+  const turnFloor = renderTurnFloor(agg);
+  if (turnFloor) lines.push(turnFloor);
   return lines.join("\n");
 }
 
@@ -136,6 +185,20 @@ function renderDeltaTable(before: Aggregate, after: Aggregate): string {
     );
   }
   lines.push(`\n**Bar mean ${beforeBar.toFixed(2)} → ${afterBar.toFixed(2)}**`);
+  if (before.turnMinimums || after.turnMinimums) {
+    lines.push(`\n### Per-turn floor (worst tutor turn)\n`);
+    lines.push(`| Dimension | Baseline | Candidate | Held at |`);
+    lines.push(`|---|---|---|---|`);
+    for (const dim of TURN_FLOOR_DIMS) {
+      const cell = (agg: Aggregate) => {
+        const worst = agg.turnMinimums?.[dim];
+        if (!worst) return "—";
+        const mark = worst.score <= DEFAULT_TURN_FLOOR[dim] ? "⛔ " : "";
+        return `${mark}${worst.score} (${worst.profileName}, turn ${worst.tutorTurn})`;
+      };
+      lines.push(`| ${dim} | ${cell(before)} | ${cell(after)} | ≤ ${DEFAULT_TURN_FLOOR[dim]} |`);
+    }
+  }
   return lines.join("\n");
 }
 
@@ -161,6 +224,19 @@ export function renderOptimizeReport(args: {
   for (const g of result.generations) {
     const bestF = g.candidates.length ? Math.max(...g.candidates.map((c) => c.agg.fitness)).toFixed(2) : "—";
     lines.push(`| ${g.generation} | ${g.candidates.length} | ${bestF} | ${g.promotedVariantId ?? "—"} |`);
+  }
+
+  const held = result.generations.flatMap((g) =>
+    g.candidates
+      .filter((c) => !c.decision.better)
+      .map((c) => ({ generation: g.generation, candidate: c })),
+  );
+  if (held.length) {
+    lines.push(`\n## Held candidates\n`);
+    for (const { generation, candidate } of held) {
+      lines.push(`**Gen ${generation}, ${candidate.variant.id}:** ${candidate.decision.reason}`);
+      for (const v of candidate.decision.gate.violations) lines.push(renderViolation(v));
+    }
   }
 
   if (improved) {
@@ -190,7 +266,17 @@ export function renderProposeReport(args: {
   lines.push(`${decision.reason}`);
   if (!decision.gate.pass) {
     lines.push(`\n**Protected-dim gate violations:**`);
-    for (const v of decision.gate.violations) lines.push(`- ${v.dim}: ${v.candidate.toFixed(2)} vs baseline ${v.baseline.toFixed(2)} — ${v.reason}`);
+    for (const v of decision.gate.violations) lines.push(renderViolation(v));
+  }
+  if (baseline.agg.turnMinimums) {
+    // The floor is absolute, so the baseline can fail it too: say so, since a
+    // baseline that leaks means every candidate is measured against a leak.
+    const baseTurnHolds = passesGate(baseline.agg, baseline.agg).violations.filter((v) => v.turn);
+    lines.push(
+      baseTurnHolds.length
+        ? `\n**The baseline itself fails the per-turn floor:**\n${baseTurnHolds.map(renderViolation).join("\n")}`
+        : `\n_The baseline clears the per-turn floor._`,
+    );
   }
   lines.push(`\n## Measured effect across the cast\n`);
   lines.push(renderDeltaTable(baseline.agg, candidate.agg));

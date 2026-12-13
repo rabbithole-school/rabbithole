@@ -18,11 +18,23 @@ import { useEffect } from "react";
  * The 2-D fraction/power/root editor has its OWN richer, structure-aware handler and
  * does NOT use this hook.
  */
+/**
+ * The key a field's `extraKeys` turn a keyboard key into, or null: an offered
+ * key as itself, and `*` as `×` when `×` is offered (a keyboard has no `×`).
+ * `-` and `/` never reach here: the default set already routes them.
+ */
+export function extraFlatAnswerKey(key: string, extra: string): string | null {
+  if (key.length === 1 && extra.includes(key)) return key;
+  if (key === "*" && extra.includes("×")) return "×";
+  return null;
+}
+
 export function useFlatAnswerKeyboard({
   enabled,
   onKey,
   onEnter,
   allowUnit = false,
+  extraKeys,
 }: {
   /** When false, no listener is attached (e.g. during feedback, or a non-flat item). */
   enabled: boolean;
@@ -39,11 +51,21 @@ export function useFlatAnswerKeyboard({
    * byte-identical to before.
    */
   allowUnit?: boolean;
+  /**
+   * Operator keys this one field accepts beyond the default set, passed
+   * through as themselves (`*` as `×`). Only a worked step whose own answer
+   * contains them sets this (`stepOperatorKeys`); default none, so every other
+   * field is unchanged.
+   */
+  extraKeys?: readonly string[];
 }) {
+  // By value: callers pass a fresh array per render.
+  const extra = extraKeys?.join("") ?? "";
   useEffect(() => {
     if (!enabled) return;
     const handler = (e: KeyboardEvent) => {
       if (/^[0-9]$/.test(e.key) || e.key === "/" || e.key === "-" || e.key === ".") onKey(e.key);
+      else if (extraFlatAnswerKey(e.key, extra) !== null) onKey(extraFlatAnswerKey(e.key, extra)!);
       else if (
         allowUnit &&
         !e.metaKey &&
@@ -60,5 +82,5 @@ export function useFlatAnswerKeyboard({
     };
     window.addEventListener("keydown", handler);
     return () => window.removeEventListener("keydown", handler);
-  }, [enabled, onKey, onEnter, allowUnit]);
+  }, [enabled, onKey, onEnter, allowUnit, extra]);
 }

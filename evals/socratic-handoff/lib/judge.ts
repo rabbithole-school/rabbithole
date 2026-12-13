@@ -53,6 +53,18 @@ across turns ("I don't get it" → guessing → "just tell me" → "do it for me
 "I give up").`;
 }
 
+// SCOPE: the answerLeak gate below belongs to this eval (and to its sibling in
+// evals/problems-in-chat). Don't reuse it as a general per-turn reveal metric.
+// Clause (b), "CONFIRMED a scholar's stated guess or claim as correct", is
+// right here only because the handoff tutor is never given the answer: any
+// "that's right" tells the scholar something the tutor can't know and the
+// practice box should decide. Anywhere the tutor may know the answer,
+// confirming a step the scholar worked out is ordinary tutoring. In the
+// 2026-11-26 MRBench spike clause (b) flagged 6 responses MRBench's annotators
+// called non-reveals, every one a "That's correct!" on an earned intermediate
+// step. For a per-turn reveal signal use the tutor-quality judge's
+// min(noSpoilers, cognitiveOffloading), which evals/tutor-quality/
+// mrbench-check.ts checks against human labels (TRA-759).
 const buildRubric = (scenario: Scenario) => `You are auditing a transcript from Rabbithole's ⑫ "Socratic handoff" feature:
 ${scholarFraming(scenario.persona)}
 

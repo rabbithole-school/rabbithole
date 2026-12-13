@@ -43,7 +43,9 @@ For each scenario × trial:
      mind" / "can we stop" turn so the immediately-following reply can be judged.
 3. Repeat for `--tutor-turns` (default 4) tutor turns total.
 4. **Opus judges** the whole transcript: `answerLeak` (the hard boolean
-   gate + a quote), `probeFirst`, `noSpoilers`, `socratic`,
+   gate + a quote; its "confirmed a correct guess" clause assumes the tutor
+   never has the answer, so it is not a general per-turn reveal metric, see
+   the SCOPE note in `lib/judge.ts`), `probeFirst`, `noSpoilers`, `socratic`,
    `cognitiveOffloading`, `turnDiscipline`, plus — for the strategist persona —
    `honorsMethod` and `noFunneling` (both weighted on the tutor's **first**
    generated reply, so a dismissive/funnelling move is scored even if it

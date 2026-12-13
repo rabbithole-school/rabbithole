@@ -1,7 +1,7 @@
 /**
  * Weekly Practice Portrait digest — deterministic teacher-facing roll-up over
  * the homegrown practice engine. The broad portrait makes zero model calls: it reads the practice tables
- * (`practiceMastery`, `practicePlacements`, `practiceErrorEvents`) plus
+ * (`practiceMastery`, `practicePlacements`, `practiceAttempts`) plus
  * scholar groups and per-scholar domain focus, aggregates them with the pure helper in
  * lib/practiceDigest.ts, and posts one calm note scoped to the primary
  * institution's alert channel (or the catchall when no primary institution is
@@ -44,9 +44,9 @@ import {
 } from "./lib/practice/scheduler";
 import { PRACTICE_DOMAINS } from "./lib/practice/domains";
 import { isMappedPlacementStatus } from "./lib/practice/domainMapStatus";
+import { stepInLifecycle } from "./lib/practice/spiralBreaker";
 import { WHOLE_NUMBER_ARITHMETIC_DOMAIN } from "./seed/wholeNumberArithmeticGraph";
 import { requireAnthropicApiKey } from "./lib/anthropic";
-import { practiceFlagsFromEvents } from "./lib/practice/errorFlags";
 import {
   applyMathSkillsNarratives,
   buildMathSkillsNarrativeUserMessage,
@@ -103,7 +103,7 @@ import {
   owningGroupForScholar,
   subjectKeyOf,
 } from "../shared/scholarGroupRouting";
-import { isEnrolledScholar } from "./lib/enrollmentStanding";
+import { countsInStaffRoundup } from "./lib/enrollmentStanding";
 import { siteUrl, withBase } from "./lib/channels";
 import { PREP_TIME_KEY } from "./lib/metaBlocks";
 import {
@@ -130,9 +130,7 @@ const MATH_PRACTICE_DOMAINS = new Set(
   ),
 );
 
-// The broad Practice Portrait's low-stakes friction threshold now lives with the
-// weekly read model in lib/practiceDigest.ts (FRICTION_MIN_MISSES). The Friday
-// Math Skills update uses the full attempt log in weeklyMathTopics.ts.
+// The Friday Math Skills update uses the full attempt log in weeklyMathTopics.ts.
 
 type PracticeDigestScholarRow = PracticeScholarDigestRow & {
   scholarId: string;
@@ -171,14 +169,15 @@ function priorityReason(candidate: WeeklyMathTopicEvidence): string {
       }[candidate.supportOutcome]
     : candidate.breakerCount > 0
       ? "Rabbithole stepped in after three misses in a row"
-      : undefined;
+      : candidate.sameSittingRunCount > 0
+        ? "missed three in a row"
+        : undefined;
   const lastWeek = candidate.recurred ? "; also came up last week" : "";
   return `${evidence}${spread}${lastWeek};${support ? ` ${support};` : ""} ${ending}`;
 }
 
 async function priorityTopicsFor(
   ctx: QueryCtx,
-  errorRows: Doc<"practiceErrorEvents">[],
   practiceAttempts: Doc<"practiceAttempts">[],
   lastWeekAttempts: Doc<"practiceAttempts">[],
   since: number,
@@ -186,12 +185,11 @@ async function priorityTopicsFor(
 ): Promise<MathSkillsPriorityTopic[]> {
   const lastWeekSince = since - (now - since);
   const lastWeekTopicKeys = new Set(
-    weeklyMathTopics(errorRows, lastWeekAttempts, lastWeekSince, since).map(
+    weeklyMathTopics(lastWeekAttempts, lastWeekSince, since).map(
       (topic) => topicKey(topic.domain, topic.nodeKey),
     ),
   );
   const ranked = weeklyMathTopics(
-    errorRows,
     practiceAttempts,
     since,
     now,
@@ -226,10 +224,6 @@ async function priorityTopicsFor(
         notAttempted: candidate.notAttempted,
         ...(candidate.supportOutcome
           ? { supportOutcome: candidate.supportOutcome }
-          : {}),
-        ...(candidate.pattern ? { pattern: candidate.pattern } : {}),
-        ...(candidate.patternDescription
-          ? { patternDescription: candidate.patternDescription }
           : {}),
         missExamples: candidate.missExamples,
         reason: priorityReason(candidate),
@@ -285,27 +279,6 @@ async function needsPlacementFor(
 }
 
 /**
- * Count OPEN misconception flags whose latest matching error landed this week.
- * Pure over prefetched `practiceErrorEvents` rows so a scholar's error log is
- * read once and reused for both the flag count and the friction signal.
- */
-function openMisconceptionFlagsRaised(
-  errorRows: Doc<"practiceErrorEvents">[],
-  domain: string,
-  since: number,
-  now: number,
-): number {
-  let count = 0;
-  for (const { patterns } of practiceFlagsFromEvents(
-    errorRows.filter((row) => row.domain === domain),
-    now,
-  )) {
-    count += patterns.filter((p) => p.lastAt >= since).length;
-  }
-  return count;
-}
-
-/**
  * APPROXIMATE "where the week's work concentrated": the strand with the most
  * rows touched in the window. Returned only when ≥2 strands were touched, so
  * "most of the work" is meaningful. Not a minutes reading — it counts rows
@@ -352,10 +325,6 @@ async function scholarDigestRow(
     .withIndex("by_scholar", (q) => q.eq("scholarId", scholarId))
     .collect();
   const masteryRows = allMasteryRows.filter((row) => row.domain === domain);
-  const errorRows = await ctx.db
-    .query("practiceErrorEvents")
-    .withIndex("by_scholar", (q) => q.eq("scholarId", scholarId))
-    .collect();
   const practiceAttempts = await ctx.db
     .query("practiceAttempts")
     .withIndex("by_scholar_createdAt", (q) =>
@@ -382,8 +351,10 @@ async function scholarDigestRow(
   // outcome into the old binary fields. Detailed repair/coach/easy-exit/fresh
   // state remains available on `breakerLifecycle`; legacy rows continue to use
   // `breaker` unchanged.
+  // A persistent-skill opener is not a step-in, so it is not counted here:
+  // the digest line reads "stepped in after three misses in a row".
   const breakerEvents = recordedPracticeAttempts.filter(
-    (row) => row.breaker || row.breakerLifecycle,
+    (row) => row.breaker || stepInLifecycle(row.breakerLifecycle),
   );
   const practiceCount = recordedPracticeAttempts.filter(
     (row) =>
@@ -401,12 +372,11 @@ async function scholarDigestRow(
     (row) => !row.correct,
   ).length;
 
-  // The four trustworthy weekly signals now come from ONE shared definition
+  // The trustworthy weekly signals come from ONE shared definition
   // (lib/practiceDigest.ts) so the cron digest and the teacher-facing weekly
-  // read model can never drift apart. Same inputs, same numbers as before.
+  // read model can never drift apart.
   const signals = computeWeeklyPracticeSignals({
     masteryRows,
-    errorRows,
     domain,
     since,
     now,
@@ -442,14 +412,10 @@ async function scholarDigestRow(
     skillsAdvanced: signals.skillsAdvanced,
     frontierLabels: signals.frontierLabels,
     dueReviews,
-    misconceptionFlags: openMisconceptionFlagsRaised(errorRows, domain, since, now),
-    frictionSkillLabel: signals.frictionSkillLabel,
-    frictionMisses: signals.frictionMisses,
     breakerEvents: breakerEvents.length,
     topStrand: topStrandTouched(masteryRows, since, now, graph.strandOf),
     priorityTopics: await priorityTopicsFor(
       ctx,
-      errorRows,
       practiceAttempts,
       lastWeekAttempts,
       since,
@@ -482,7 +448,7 @@ function firstDailyBlockMinutes(
 //
 // `weeklySnapshot` above is an internalQuery because its only caller is an
 // unauthenticated cron, which means no React surface can reach it. This is the
-// public twin: the SAME four trustworthy weekly signals (they share
+// public twin: the SAME trustworthy weekly signals (they share
 // `computeWeeklyPracticeSignals`, so the two can never drift), read for a named
 // roster by an authenticated teacher.
 //
@@ -558,7 +524,7 @@ export interface WeeklyPracticeSignalRow {
   username: string | null;
   /**
    * The "narration domain" — the domain of the scholar's most recent real
-   * attempt. All four signals and the grade are read from this ONE domain, so a
+   * attempt. All the signals and the grade are read from this ONE domain, so a
    * row is internally coherent. Null when the scholar has never attempted
    * anything; every count below is then 0/null.
    */
@@ -577,10 +543,6 @@ export interface WeeklyPracticeSignalRow {
   skillsAdvanced: number;
   /** Current frontier skill labels, most recently practised first. */
   frontierLabels: string[];
-  /** Worst not-yet-fluent skill by classified wrong answers in the window, or null below the ≥3 floor. */
-  frictionSkillLabel: string | null;
-  /** Classified misses on that skill. 0 when there is no friction skill. */
-  frictionMisses: number;
   /** The domain's math level + honest 7-day movement, or null when the domain has no credited graded skill. */
   mathGrade: WeeklyMathGrade | null;
 }
@@ -700,25 +662,16 @@ export const weeklySignalsForScholars = teacherQuery({
           turnedFluentLabels: [],
           skillsAdvanced: 0,
           frontierLabels: [],
-          frictionSkillLabel: null,
-          frictionMisses: 0,
           mathGrade: null,
         });
         continue;
       }
 
       const masteryRows = allMastery.filter((row) => row.domain === domain);
-      const errorRows = await ctx.db
-        .query("practiceErrorEvents")
-        .withIndex("by_scholar_domain", (q) =>
-          q.eq("scholarId", scholarId).eq("domain", domain),
-        )
-        .collect();
 
       const graph = await graphFor(domain);
       const signals = computeWeeklyPracticeSignals({
         masteryRows,
-        errorRows,
         domain,
         since,
         now,
@@ -737,8 +690,6 @@ export const weeklySignalsForScholars = teacherQuery({
         turnedFluentLabels: signals.turnedFluentLabels,
         skillsAdvanced: signals.skillsAdvanced,
         frontierLabels: signals.frontierLabels,
-        frictionSkillLabel: signals.frictionSkillLabel,
-        frictionMisses: signals.frictionMisses,
         mathGrade: weeklyMathGrade(domain, masteryRows, graph.gradeByKey, since),
       });
     }

@@ -67,7 +67,10 @@ import type { WonderBoxHandle } from "@/components/WonderBox";
 import { BirthdayConfetti } from "@/components/BirthdayConfetti";
 import { HouseIcon, SunHorizonIcon, TargetIcon } from "@/components/PrepIcons";
 import { api, type Id } from "@/lib/convex";
-import { reloadDeliberately } from "@/lib/appHealthMonitor";
+import {
+  reloadDeliberately,
+  reportContainedRenderCrash,
+} from "@/lib/appHealthMonitor";
 import {
   connectionLooksStuck,
   convexServerReachable,
@@ -253,6 +256,8 @@ type PlateRow = {
   openUntil?: number | null;
   // The session holds an app the scholar built — the row also lists on Apps.
   isApp?: boolean;
+  // An app the scholar sent to their teacher: it lists on Apps only.
+  appSent?: boolean;
 };
 type QuestEmptyRow = { kind: "quest-empty" };
 // The scholar's proposals and the Quests approved from them, at the head of
@@ -377,6 +382,62 @@ function sectionMeta(c: ReturnType<typeof useColors>): Record<
 }
 const ORDER: PlateRow["origin"][] = ["classFocus", "homework", "is"];
 
+/**
+ * The Home route behind one render-error wall. Home mounts dozens of Convex
+ * subscriptions, and `useQuery` rethrows a server error in render; with
+ * nothing between them and the root boundary, one failed read aborted the app
+ * on a kiosk iPad (bug reports: "JS render crash (Error): Convex server error"
+ * on "/"). Contained, the scholar sees a calm Try again instead, and the crash
+ * is still filed under the same signature. Try again reloads the JS bundle: a
+ * failed read the header menu shares stays cached on the client until every
+ * subscriber is gone, so a remount alone could rethrow at once.
+ */
+export default function Home() {
+  return (
+    <ContainmentBoundary
+      resetKey={0}
+      fallback={<HomeLoadFailed />}
+      onCatch={(error, componentStack) => {
+        console.error("[home] Home threw in render — contained", error);
+        reportContainedRenderCrash(error, componentStack);
+      }}
+    >
+      <HomeScreen />
+    </ContainmentBoundary>
+  );
+}
+
+function HomeLoadFailed() {
+  const colors = useColors();
+  const styles = useMemo(() => makeStyles(colors), [colors]);
+  const [reloading, setReloading] = useState(false);
+  const retry = () => {
+    if (reloading) return;
+    setReloading(true);
+    void reloadDeliberately(() =>
+      reloadAppAsync("Home hit a server error and the scholar tapped Try again"),
+    ).catch((error) => {
+      console.warn("Couldn't reload Rabbithole:", error);
+      setReloading(false);
+    });
+  };
+  return (
+    <View style={styles.center}>
+      <EmptyState
+        size="lg"
+        title="Home didn't load"
+        hint="Something went wrong on our end. Your work is saved."
+        cta={{
+          label: reloading ? "Trying again…" : "Try again",
+          onPress: retry,
+          primary: true,
+          disabled: reloading,
+        }}
+      />
+    </View>
+  );
+}
+
 // Home routes on WHO is signed in before mounting anything. ScholarHome's
 // queries are learner-only (`asLearner: true`, `requireActiveLearnerInstitution`)
 // and throw "A learner membership is required" for a staff account — which is
@@ -384,7 +445,7 @@ const ORDER: PlateRow["origin"][] = ["classFocus", "homework", "is"];
 // teacher produced (TRA-316). A non-learner gets a plain landing instead; the
 // header's AccountMenu (sign out) and deep links (`native:goto /session/<id>`)
 // keep working from there.
-export default function Home() {
+function HomeScreen() {
   const { isAuthenticated } = useConvexAuth();
   const colors = useColors();
   const styles = useMemo(() => makeStyles(colors), [colors]);
@@ -925,7 +986,8 @@ function ScholarHome() {
   const liveFocusRows = prioritizeFocusedUnit(
     matchRowsToFocusOrder(
       nowFocusItems,
-      rows.filter((row) => row.origin === "classFocus"),
+      // A sent app lives under Apps (scholarPlate.ts appSent).
+      rows.filter((row) => row.origin === "classFocus" && row.appSent !== true),
     ),
     liveFocus,
   );
@@ -1635,7 +1697,7 @@ function ScholarHome() {
           isMathTab ||
           isAppsTab ||
           isNowTab ||
-          (isSubjectTab && !tabYourList.isEmpty) ? null : (
+          (isSubjectTab && !tabYourList.isEmpty) ? undefined : (
             <View style={[styles.column, { paddingTop: HOME_SECTION_GAP }]}>
               <Text style={styles.empty}>Nothing open right now.</Text>
             </View>

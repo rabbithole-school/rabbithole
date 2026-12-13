@@ -7,6 +7,7 @@ import { useAction, useMutation, useQuery } from "convex/react";
 import { EmptyState } from "@/components/ui/EmptyState";
 import { api } from "@/convex/_generated/api";
 import type { Id } from "@/convex/_generated/dataModel";
+import { ownerOnlyAppStatePersist } from "@/lib/appStateOwnerPersist";
 import {
   useAppStateIframeBridge,
   useAppStateIframeSrcDoc,
@@ -184,16 +185,21 @@ export function CodeArtifactViewer({
     onSyncChange?.(isSynced);
   }, [isSynced, onSyncChange]);
 
-  const persistAppState = useCallback(
-    async (update: AppStateHostUpdate) =>
-      await updateAppState({
-        artifactId,
-        patch: update.patch,
-        logs: update.logs,
-        actions: update.actions,
-        actionResult: update.actionResult,
-      }),
-    [artifactId, updateAppState],
+  // Only the owner's view saves; a teacher's read-only view would be refused.
+  const persistAppState = useMemo(
+    () =>
+      ownerOnlyAppStatePersist(
+        appAiEnabled,
+        async (update: AppStateHostUpdate) =>
+          await updateAppState({
+            artifactId,
+            patch: update.patch,
+            logs: update.logs,
+            actions: update.actions,
+            actionResult: update.actionResult,
+          }),
+      ),
+    [appAiEnabled, artifactId, updateAppState],
   );
   // The server resolves artifact → session and records the turn; the bridge
   // tells the session screen (onAppAiTurn) once the app has the success. A

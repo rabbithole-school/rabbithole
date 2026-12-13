@@ -49,7 +49,7 @@ export const MAX_SCREEN_TIME_SCHOLARS = 40;
 
 /** Printed on every result so the model reads the numbers the same way. */
 export const SCREEN_TIME_GUIDE =
-  "foregroundMinutes = Rabbithole was the app on the BunnyPad's screen, from the iPad's own lifecycle events. It is time on screen, NOT proof the scholar was engaged or working; never say they 'worked' or 'learned' for that long. inSchoolForegroundMinutes / outsideSchoolForegroundMinutes split it at the bell schedule (weekends, closed days and time outside the school-day window are outside school). webActivityMinutes is how long launcher web activities (e.g. Epic) were OPEN; a web span can stay open for hours after the scholar stopped, so treat it as an upper bound and don't add it to foreground minutes (it overlaps them). builder.onScreenMinutes is the scholar's own app on screen; builder.activeMinutes is the part near their own turns. apps lists launched apps with measured and estimated minutes kept apart: an estimate is a capped 10-minute guess for a launch with no return to Rabbithole inside the measurement window (the iPad locked, or came back hours later), so report the two separately and never add them into one figure. byContext is the program tag stored at the time (core_day, extended_ed, homework, unknown). A day missing from `days` had no recorded activity. When comparing a scholar with a group average, say how many scholars the average covers, and if group.namedScholarsInAverage lists that scholar, say the average includes them (or exclude them with excludeScholarNames and read again). A group member with no rows had no recorded activity; that can mean the iPad was not reporting, not that the scholar never used it. minutesByActivityType splits a day's MEASURED BunnyPad minutes (Rabbithole plus launched apps the iPad came back from) by what was on screen, in school and outside school; it comes from the day's timeline or the nightly summary, so a day without it has not been summarized yet (today's can lag a few minutes). timeline (one named scholar, one day) is the Day view's strip: each stretch is a span of measured on-screen time with its activity type and label (the activity or session, its class and teacher, the app, the web activity, the skill practised), in school-local HH:MM. Stretches are what was ON SCREEN, inferred by overlapping device time with app plays, web activities, tutor turns and practice attempts; they are not proof of engagement. Gaps between stretches are not screen time (the iPad was idle, locked or elsewhere); never count them. ownAppLeftOpen is the scholar's own app showing with no touches: not counted anywhere.";
+  "foregroundMinutes = Rabbithole was the app on the BunnyPad's screen, from the iPad's own lifecycle events. It is time on screen, NOT proof the scholar was engaged or working; never say they 'worked' or 'learned' for that long. inSchoolForegroundMinutes / outsideSchoolForegroundMinutes split it at the bell schedule (weekends, closed days and time outside the school-day window are outside school). A day with markedAbsent: true is a day the scholar was marked absent: all of it counts as outside school. webActivityMinutes is how long launcher web activities (e.g. Epic) were OPEN; a web span can stay open for hours after the scholar stopped, so treat it as an upper bound and don't add it to foreground minutes (it overlaps them). builder.onScreenMinutes is the scholar's own app on screen; builder.activeMinutes is the part near their own turns. apps lists launched apps with measured and estimated minutes kept apart: an estimate is a capped 10-minute guess for a launch with no return to Rabbithole inside the measurement window (the iPad locked, or came back hours later), so report the two separately and never add them into one figure. byContext is the program tag stored at the time (core_day, extended_ed, homework, unknown). A day missing from `days` had no recorded activity. When comparing a scholar with a group average, say how many scholars the average covers, and if group.namedScholarsInAverage lists that scholar, say the average includes them (or exclude them with excludeScholarNames and read again). A group member with no rows had no recorded activity; that can mean the iPad was not reporting, not that the scholar never used it. minutesByActivityType splits a day's MEASURED BunnyPad minutes (Rabbithole plus launched apps the iPad came back from) by what was on screen, in school and outside school; it comes from the day's timeline or the nightly summary, so a day without it has not been summarized yet (today's can lag a few minutes). timeline (one named scholar, one day) is the Day view's strip: each stretch is a span of measured on-screen time with its activity type and label (the activity or session, its class and teacher, the app, the web activity, the skill practised), in school-local HH:MM. Stretches are what was ON SCREEN, inferred by overlapping device time with app plays, web activities, tutor turns and practice attempts; they are not proof of engagement. Gaps between stretches are not screen time (the iPad was idle, locked or elsewhere); never count them. ownAppLeftOpen is the scholar's own app showing with no touches: not counted anywhere.";
 
 type Totals = {
   foregroundMinutes: number;
@@ -111,6 +111,15 @@ function clock(at: number, timeZone: string, startedAt?: number): string {
 const minutesBetween = (start: number, end: number) =>
   Math.round(((end - start) / 60_000) * 10) / 10;
 
+function sumKinds(kinds: DayKinds): Record<StretchKind, number> {
+  return Object.fromEntries(
+    STRETCH_KINDS.map((kind) => [
+      kind,
+      Math.round(((kinds.inSchool[kind] ?? 0) + (kinds.outside[kind] ?? 0)) * 10) / 10,
+    ]),
+  ) as Record<StretchKind, number>;
+}
+
 /** A day's Day-view strip as the model reads it. */
 export function screenTimeTimeline(
   timeline: NonNullable<ScholarDayUsage["timeline"]>,
@@ -121,7 +130,18 @@ export function screenTimeTimeline(
     end: clock(interval.end, timeZone, interval.start),
     minutes: minutesBetween(interval.start, interval.end),
   });
-  const shown = timeline.stretches.slice(0, MAX_TIMELINE_STRETCHES);
+  // Stretches too short to show a tenth of a minute carry no screen time and
+  // would use up list places; drop them before the cap so it cuts only real
+  // time. (A day's afternoon was once hidden behind a long run of them.)
+  const real = timeline.stretches.filter(
+    (stretch) => minutesBetween(stretch.start, stretch.end) > 0,
+  );
+  const shown = real.slice(0, MAX_TIMELINE_STRETCHES);
+  const leftOut = real.slice(MAX_TIMELINE_STRETCHES);
+  const leftOutMinutes =
+    Math.round(
+      leftOut.reduce((sum, stretch) => sum + minutesBetween(stretch.start, stretch.end), 0) * 10,
+    ) / 10;
   return {
     totalMinutes: timeline.totalMinutes,
     schoolHours: timeline.schoolHours.map(
@@ -132,10 +152,10 @@ export function screenTimeTimeline(
       activityType: STRETCH_KIND_LABELS[stretch.kind],
       ...(stretch.detail ? { label: stretch.detail } : {}),
     })),
-    ...(timeline.stretches.length > shown.length
+    ...(leftOut.length > 0
       ? {
-          moreStretches: timeline.stretches.length - shown.length,
-          moreStretchesNote: `Only the first ${MAX_TIMELINE_STRETCHES} stretches are listed; minutesByActivityType still covers the whole day.`,
+          moreStretches: leftOut.length,
+          moreStretchesNote: `This list holds the first ${MAX_TIMELINE_STRETCHES} stretches of the day, in time order, to keep the answer a readable length. ${leftOut.length} later stretch${leftOut.length === 1 ? " is" : "es are"} not listed here (${leftOutMinutes} minutes, from ${clock(leftOut[0].start, timeZone)} on). Those minutes are real screen time and are included in totalMinutes and minutesByActivityType; say the list is shortened rather than treating the day as ending at the last listed stretch.`,
         }
       : {}),
     ...(timeline.leftOpen.length > 0
@@ -145,13 +165,25 @@ export function screenTimeTimeline(
 }
 
 /** One day as the model reads it: the rollup's fields, with the bell split made explicit. */
-export function screenTimeDay(day: AideDay, timeZone = DEFAULT_TIMEZONE) {
-  const outsideForeground = Math.min(
-    day.outsideSchool.foregroundMinutes,
-    day.foregroundMinutes,
-  );
+export function screenTimeDay(
+  day: AideDay,
+  timeZone = DEFAULT_TIMEZONE,
+  markedAbsent = false,
+) {
+  // On a day the scholar was marked absent the bell schedule cannot say the
+  // time was at school: every minute counts as outside school.
+  const outsideForeground = markedAbsent
+    ? day.foregroundMinutes
+    : Math.min(day.outsideSchool.foregroundMinutes, day.foregroundMinutes);
   return {
     date: day.dayKey,
+    ...(markedAbsent
+      ? {
+          markedAbsent: true,
+          markedAbsentNote:
+            "The scholar was marked absent this day, so all of it counts as outside school (home use), whatever the bell schedule says.",
+        }
+      : {}),
     foregroundMinutes: day.foregroundMinutes,
     inSchoolForegroundMinutes: day.foregroundMinutes - outsideForeground,
     outsideSchoolForegroundMinutes: outsideForeground,
@@ -165,10 +197,15 @@ export function screenTimeDay(day: AideDay, timeZone = DEFAULT_TIMEZONE) {
     byContext: day.byContext,
     ...(day.kinds
       ? {
-          minutesByActivityType: {
-            inSchool: byActivityLabel(day.kinds.inSchool),
-            outsideSchool: byActivityLabel(day.kinds.outside),
-          },
+          minutesByActivityType: markedAbsent
+            ? {
+                inSchool: {},
+                outsideSchool: byActivityLabel(sumKinds(day.kinds)),
+              }
+            : {
+                inSchool: byActivityLabel(day.kinds.inSchool),
+                outsideSchool: byActivityLabel(day.kinds.outside),
+              },
         }
       : {}),
     ...(day.timeline
@@ -177,10 +214,13 @@ export function screenTimeDay(day: AideDay, timeZone = DEFAULT_TIMEZONE) {
   };
 }
 
-export function screenTimeTotals(days: ScholarDayUsage[]): Totals {
+export function screenTimeTotals(
+  days: ScholarDayUsage[],
+  absentDayKeys: ReadonlySet<string> = new Set(),
+): Totals {
   const totals = emptyTotals();
   for (const day of days) {
-    const shaped = screenTimeDay(day);
+    const shaped = screenTimeDay(day, DEFAULT_TIMEZONE, absentDayKeys.has(day.dayKey));
     totals.foregroundMinutes += shaped.foregroundMinutes;
     totals.inSchoolForegroundMinutes += shaped.inSchoolForegroundMinutes;
     totals.outsideSchoolForegroundMinutes += shaped.outsideSchoolForegroundMinutes;
@@ -439,7 +479,8 @@ export async function makeScreenTimeTools(
             notReadable.push(target.name);
             return [];
           }
-          const totals = screenTimeTotals(result.days);
+          const absent = new Set(result.absentDayKeys);
+          const totals = screenTimeTotals(result.days, absent);
           totalsById.set(target.id, totals);
           if (!target.named && input.includeDays !== true) return [];
           return [
@@ -450,7 +491,7 @@ export async function makeScreenTimeTools(
                 ? {}
                 : {
                     days: result.days.map((day) =>
-                      screenTimeDay(day, result.timeZone),
+                      screenTimeDay(day, result.timeZone, absent.has(day.dayKey)),
                     ),
                   }),
             },

@@ -1,8 +1,7 @@
-import { PATTERN_PHRASING } from "./errorFlags";
-import type { ErrorPattern } from "./errorPatterns";
 import {
   isBreakerCountedAttempt,
   isBreakerLaneAttempt,
+  isPersistentEntry,
   SPIRAL_GAP_MS,
 } from "./spiralBreaker";
 
@@ -16,12 +15,15 @@ export const WEEKLY_TOPIC_MIN_MISSES = 2;
 export const WEEKLY_PERSISTENT_MIN_SITTINGS = 3;
 /** Under this share of misses, the misses are slips inside mostly correct work. */
 export const WEEKLY_SETTLED_MAX_MISS_SHARE = 0.2;
-export const ERROR_EVENT_JOIN_TOLERANCE_MS = 60_000;
+/** The window `persistentTopics` classifies over: this week plus last week. */
+export const PERSISTENT_TOPIC_WINDOW_MS = 14 * 24 * 60 * 60 * 1000;
 
 /**
  * - `persistent`: still missing at the end of the week, and it also came up the
- *   week before, ran across 3+ sittings, or tripped the three-misses-in-a-row
- *   step-in without that step-in closing it.
+ *   week before, ran across 3+ sittings, was missed three times in a row in one
+ *   sitting under the live streak's rules (`sameSittingRunCount`), or carries a
+ *   recorded step-in (`breakerCount`; a step-in row is never double counted).
+ *   A recorded step-in whose fresh problem came back right closes the topic.
  * - `watching`: still missing, but new and in only 1–2 sittings.
  * - `notYet`: every miss was "I haven't learned this yet" or a blank answer, so
  *   there is no wrong idea to name. Persistent only when it recurs a week later.
@@ -55,13 +57,19 @@ export interface WeeklyMathTopicAttempt {
   };
   breakerLifecycle?: {
     version: 2;
+    /** "persistent": the next-sitting opener, not a three-miss step-in. */
+    entry?: "persistent";
     triggerNodeKey: string;
     triggeredAt: number;
+    repairShownAt?: number;
+    repairUnavailableAt?: number;
     repairStartedAt?: number;
     repairCompletedAt?: number;
     coachEscalatedAt?: number;
     easyExitedAt?: number;
+    stoppedAt?: number;
     freshItemId?: string;
+    freshIssuedAt?: number;
     freshResult?: {
       attemptId: string;
       itemId: string;
@@ -73,14 +81,6 @@ export interface WeeklyMathTopicAttempt {
   answerText?: string;
   expectedAnswer?: string;
   explanationReason?: string;
-}
-
-export interface WeeklyMathTopicErrorEvent {
-  nodeKey: string;
-  domain: string;
-  pattern: string;
-  itemId: string;
-  createdAt: number;
 }
 
 export interface WeeklyMathMissExample {
@@ -104,18 +104,21 @@ export interface WeeklyMathTopicEvidence {
   lastAt: number;
   latestAttemptCorrect: boolean;
   trailingCorrectCount: number;
+  /** Recorded three-miss step-ins on this topic (history since 2026-11-22,
+   *  when the step-in stopped opening). The "stepped in" copy reads only this. */
   breakerCount: number;
+  /** Runs of three counted misses in a row on this topic inside one sitting,
+   *  read from the attempt log whether or not a step-in was recorded. */
+  sameSittingRunCount: number;
   /** The same skill had a topic in the previous week's window. */
   recurred: boolean;
   /** Every miss was "I haven't learned this yet" or a blank answer. */
   notAttempted: boolean;
   supportOutcome?: WeeklyMathSupportOutcome;
-  pattern?: ErrorPattern;
-  patternDescription?: string;
   missExamples: WeeklyMathMissExample[];
 }
 
-type IndexedAttempt = {
+export type IndexedAttempt = {
   attempt: WeeklyMathTopicAttempt & { domain: string; createdAt: number };
   sitting: number;
 };
@@ -152,7 +155,14 @@ function dayLabel(timestamp: number): string {
   return HONOLULU_WEEKDAY.format(timestamp);
 }
 
-function indexedAttempts(
+/**
+ * Non-retry attempts inside [since, now], oldest first, each tagged with its
+ * sitting (a new sitting starts after a gap longer than SPIRAL_GAP_MS). The
+ * resting skills and next-sitting opener (lib/practice/restedSkills.ts) read
+ * sittings through this so "a later sitting" means the same thing in both
+ * places.
+ */
+export function indexedAttempts(
   attempts: readonly WeeklyMathTopicAttempt[],
   since: number,
   now: number,
@@ -193,46 +203,6 @@ function indexedAttempts(
   });
 }
 
-function dominantPattern(
-  events: readonly WeeklyMathTopicErrorEvent[],
-  misses: readonly IndexedAttempt[],
-  since: number,
-  now: number,
-): { pattern: ErrorPattern; description: string } | undefined {
-  const matched = new Map<ErrorPattern, { count: number; lastAt: number }>();
-  for (const event of events) {
-    if (event.createdAt < since || event.createdAt > now) continue;
-    const pattern = event.pattern as ErrorPattern;
-    if (!PATTERN_PHRASING[pattern]) continue;
-    if (
-      !misses.some(
-        ({ attempt }) =>
-          attempt.domain === event.domain &&
-          attempt.nodeKey === event.nodeKey &&
-          attempt.itemId === event.itemId &&
-          Math.abs(attempt.createdAt - event.createdAt) <=
-            ERROR_EVENT_JOIN_TOLERANCE_MS,
-      )
-    ) {
-      continue;
-    }
-    const current = matched.get(pattern);
-    matched.set(pattern, {
-      count: (current?.count ?? 0) + 1,
-      lastAt: Math.max(current?.lastAt ?? 0, event.createdAt),
-    });
-  }
-
-  const winner = [...matched.entries()].sort(
-    ([patternA, a], [patternB, b]) =>
-      b.count - a.count ||
-      b.lastAt - a.lastAt ||
-      patternA.localeCompare(patternB),
-  )[0];
-  if (!winner) return undefined;
-  return { pattern: winner[0], description: PATTERN_PHRASING[winner[0]] };
-}
-
 function missExamples(
   misses: readonly IndexedAttempt[],
 ): WeeklyMathMissExample[] {
@@ -265,7 +235,10 @@ function lifecycleOutcome(
 }
 
 type SameTopicBreakerEvidence = {
+  /** Recorded step-ins (a lifecycle or legacy `breaker` on the third miss). */
   count: number;
+  /** Maximal same-topic runs of three counted misses in one sitting. */
+  runCount: number;
   supportOutcome?: WeeklyMathSupportOutcome;
   supportCompletedAt?: number;
 };
@@ -282,53 +255,84 @@ function sameTopicBreakerEvidence(
   for (let index = 2; index < relevant.length; index += 1) {
     const current = relevant[index];
     const key = `${current.attempt.domain}\u0000${current.attempt.nodeKey}`;
+    // A persistent-skill opener is not a step-in: counting it would make
+    // "stepped in after three misses in a row" untrue in the #math post.
     const lifecycle =
       current.attempt.breakerLifecycle?.version === 2 &&
+      !isPersistentEntry(current.attempt.breakerLifecycle) &&
       current.attempt.breakerLifecycle.triggerNodeKey === current.attempt.nodeKey
         ? current.attempt.breakerLifecycle
         : undefined;
-    if ((current.attempt.breaker?.streak ?? 0) < 3 && !lifecycle) continue;
-
+    const sameTopicMiss = ({ attempt, sitting }: IndexedAttempt) =>
+      !attempt.correct &&
+      sitting === current.sitting &&
+      `${attempt.domain}\u0000${attempt.nodeKey}` === key;
+    // `relevant` holds counted misses and counted-lane correct answers, the
+    // rows `breakerMissStreakAttempts` reads, so three same-topic misses in a
+    // row here are three counted misses in a row in this sitting.
     const recent = relevant.slice(index - 2, index + 1);
-    if (
-      recent.every(
-        ({ attempt, sitting }) =>
-          !attempt.correct &&
-          sitting === current.sitting &&
-          `${attempt.domain}\u0000${attempt.nodeKey}` === key,
-      )
-    ) {
-      const prior = evidence.get(key);
+    if (!recent.every(sameTopicMiss)) continue;
+    // The run also follows the streak's gap rule: neighbouring counted misses
+    // at most SPIRAL_GAP_MS apart. A sitting can be bridged by work the streak
+    // never counts (a stretch answer, an excluded miss); the streak breaks
+    // there, so the run does too. (The streak's 24-row scan limit is not
+    // mirrored: this reads the whole window.)
+    const closeTo = (newer: IndexedAttempt, older: IndexedAttempt) =>
+      newer.attempt.createdAt - older.attempt.createdAt <= SPIRAL_GAP_MS;
+    const isRun = closeTo(recent[1], recent[0]) && closeTo(recent[2], recent[1]);
+    // Count each maximal run once: a fourth miss extends the run it is in.
+    const extendsRun =
+      index >= 3 &&
+      sameTopicMiss(relevant[index - 3]) &&
+      closeTo(recent[0], relevant[index - 3]) &&
+      closeTo(recent[1], recent[0]);
+    const prior = evidence.get(key);
+    if (isRun && !extendsRun) {
       evidence.set(key, {
-        count: (prior?.count ?? 0) + 1,
-        ...(lifecycle
+        count: prior?.count ?? 0,
+        runCount: (prior?.runCount ?? 0) + 1,
+        ...(prior?.supportOutcome
           ? {
-              supportOutcome: lifecycleOutcome(lifecycle),
-              ...(lifecycle.freshResult
-                ? { supportCompletedAt: lifecycle.freshResult.completedAt }
+              supportOutcome: prior.supportOutcome,
+              ...(prior.supportCompletedAt !== undefined
+                ? { supportCompletedAt: prior.supportCompletedAt }
                 : {}),
             }
-          : prior?.supportOutcome
-            ? {
-                supportOutcome: prior.supportOutcome,
-                ...(prior.supportCompletedAt !== undefined
-                  ? { supportCompletedAt: prior.supportCompletedAt }
-                  : {}),
-              }
-            : {}),
+          : {}),
       });
     }
+    if ((current.attempt.breaker?.streak ?? 0) < 3 && !lifecycle) continue;
+
+    // A recorded step-in on the run's third miss: the "stepped in" count.
+    const withRun = evidence.get(key);
+    evidence.set(key, {
+      count: (withRun?.count ?? 0) + 1,
+      // Never double counted: the run, if there is one, was counted above.
+      runCount: withRun?.runCount ?? 0,
+      ...(lifecycle
+        ? {
+            supportOutcome: lifecycleOutcome(lifecycle),
+            ...(lifecycle.freshResult
+              ? { supportCompletedAt: lifecycle.freshResult.completedAt }
+              : {}),
+          }
+        : withRun?.supportOutcome
+          ? {
+              supportOutcome: withRun.supportOutcome,
+              ...(withRun.supportCompletedAt !== undefined
+                ? { supportCompletedAt: withRun.supportCompletedAt }
+                : {}),
+            }
+          : {}),
+    });
   }
   return evidence;
 }
 
 /**
  * Rank concrete weekly practice topics from the canonical attempt log.
- * Classified error events can explain a topic, but never decide eligibility:
- * most legitimate misses do not match one of the narrow deterministic patterns.
  */
 export function weeklyMathTopics(
-  events: readonly WeeklyMathTopicErrorEvent[],
   attempts: readonly WeeklyMathTopicAttempt[],
   since: number,
   now: number,
@@ -364,16 +368,7 @@ export function weeklyMathTopics(
         `${first.attempt.domain}\u0000${first.attempt.nodeKey}`,
       );
     const breakerCount = breaker?.count ?? 0;
-    const pattern = dominantPattern(
-      events.filter(
-        (event) =>
-          event.domain === first.attempt.domain &&
-          event.nodeKey === first.attempt.nodeKey,
-      ),
-      misses,
-      since,
-      now,
-    );
+    const sameSittingRunCount = breaker?.runCount ?? 0;
     let trailingCorrectCount = 0;
     for (let index = rows.length - 1; index >= 0; index -= 1) {
       if (!rows[index].attempt.correct) break;
@@ -415,7 +410,8 @@ export function weeklyMathTopics(
           : "notYet"
         : recurred ||
             missSittings.size >= WEEKLY_PERSISTENT_MIN_SITTINGS ||
-            breakerCount > 0
+            breakerCount > 0 ||
+            sameSittingRunCount > 0
           ? "persistent"
           : "watching";
 
@@ -434,16 +430,11 @@ export function weeklyMathTopics(
       latestAttemptCorrect: latest.attempt.correct,
       trailingCorrectCount,
       breakerCount,
+      sameSittingRunCount,
       recurred,
       notAttempted,
       ...(breaker?.supportOutcome
         ? { supportOutcome: breaker.supportOutcome }
-        : {}),
-      ...(pattern
-        ? {
-            pattern: pattern.pattern,
-            patternDescription: pattern.description,
-          }
         : {}),
       missExamples: missExamples(misses),
     });
@@ -461,10 +452,35 @@ export function weeklyMathTopics(
       b.missCount - a.missCount ||
       b.missSittingCount - a.missSittingCount ||
       b.breakerCount - a.breakerCount ||
+      b.sameSittingRunCount - a.sameSittingRunCount ||
       Number(a.latestAttemptCorrect) - Number(b.latestAttemptCorrect) ||
       b.lastAt - a.lastAt ||
       a.domain.localeCompare(b.domain) ||
-      a.nodeKey.localeCompare(b.nodeKey) ||
-      (a.pattern ?? "").localeCompare(b.pattern ?? ""),
+      a.nodeKey.localeCompare(b.nodeKey),
+  );
+}
+
+/**
+ * The topics the classifier puts in tier `persistent` over the
+ * PERSISTENT_TOPIC_WINDOW_MS (14 days) ending `now`, run exactly the way the Friday
+ * #math digest runs it (convex/practiceDigest.ts priorityTopicsFor): the newer
+ * half is "this week", the older half only answers "did it come up last week",
+ * so the calibrated cutoffs above mean what they meant there. Pure.
+ */
+export function persistentTopics(
+  attempts: readonly WeeklyMathTopicAttempt[],
+  now: number,
+): WeeklyMathTopicEvidence[] {
+  const windowStart = now - PERSISTENT_TOPIC_WINDOW_MS;
+  const weekStart = now - PERSISTENT_TOPIC_WINDOW_MS / 2;
+  const lastWeekKeys = new Set(
+    weeklyMathTopics(
+      attempts.filter((a) => (a.createdAt ?? 0) < weekStart),
+      windowStart,
+      weekStart,
+    ).map((topic) => topicKey(topic.domain, topic.nodeKey)),
+  );
+  return weeklyMathTopics(attempts, weekStart, now, lastWeekKeys).filter(
+    (topic) => topic.tier === "persistent",
   );
 }

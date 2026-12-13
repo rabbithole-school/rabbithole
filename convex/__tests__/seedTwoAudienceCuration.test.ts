@@ -4,6 +4,7 @@ import schema from "../schema";
 import { api, internal } from "../_generated/api";
 import type { Doc, Id } from "../_generated/dataModel";
 import { seedScholarInInstitution, seedStaffWithMembership, seedTestInstitution } from "./institutionTestHelpers";
+import { readScholarSeeds } from "../lib/scholarReads";
 
 const modules = (
   import.meta as ImportMeta & {
@@ -66,6 +67,14 @@ async function observerSeed(
 // text at all. Every read a scholar's own client can call must return none
 // of the rationale for it.
 const RATIONALE_ONLY = "Kai still thinks bubbles are air — the key gap.";
+
+/** Parent rows carry no rationale, so the seed list is a union of row shapes. */
+function rationaleOf(
+  seeds: ReadonlyArray<{ topic: string; rationale?: string | null }> | undefined,
+  topic: string,
+): string | null | undefined {
+  return seeds?.find((s) => s.topic === topic)?.rationale;
+}
 
 describe("seed two-audience descriptions + redaction boundary", () => {
   test("scholar's own sky shows the invitation as blurb, never the teacher rationale", async () => {
@@ -488,29 +497,16 @@ describe("parent and connector seed reads never carry the teacher rationale", ()
     return { scholar, teacher, parent };
   }
 
-  test("the parent dashboard gets the scholar's own seed line, or an empty string", async () => {
+  test("a parent gets active seeds as topic and domain only: no pending seeds, no generated text", async () => {
     const t = convexTest(schema, modules);
-    const { scholar, parent } = await seedFamily(t);
-    const asParent = await withUser(t, parent);
-    const rows = await asParent.query(api.parents.childSeeds, { scholarId: scholar });
-    const textOf = (topic: string) => rows.find((s) => s.topic === topic)?.rationale;
-    // Same live set the scholar's Sky shows, pending observer seeds included.
-    expect(rows).toHaveLength(3);
-    expect(textOf("Boiling")).toBe(INVITATION);
-    expect(textOf("Sublimation")).toBe("");
-    expect(textOf("Persistence")).toBe("");
-    expect(JSON.stringify(rows)).not.toContain(OBSERVER_NOTE);
-    expect(JSON.stringify(rows)).not.toContain(TEACHER_NOTE);
-  });
-
-  test("a teacher's 'View as parent' preview sees what the parent sees", async () => {
-    const t = convexTest(schema, modules);
-    const { scholar, teacher } = await seedFamily(t);
-    const asTeacher = await withUser(t, teacher);
-    const rows = await asTeacher.query(api.parents.childSeeds, { scholarId: scholar });
-    expect(rows).toHaveLength(3);
-    expect(JSON.stringify(rows)).not.toContain(OBSERVER_NOTE);
-    expect(JSON.stringify(rows)).not.toContain(TEACHER_NOTE);
+    const { scholar } = await seedFamily(t);
+    const rows = await t.run((ctx) => readScholarSeeds(ctx, scholar, "parent"));
+    // Pending observer seeds are generated from the child's own-words
+    // interests and unvetted, so a parent sees only the active one.
+    expect(rows).toEqual([{ topic: "Persistence", domain: null, status: "active" }]);
+    for (const hidden of [OBSERVER_NOTE, TEACHER_NOTE, INVITATION, "Boiling", "Sublimation"]) {
+      expect(JSON.stringify(rows)).not.toContain(hidden);
+    }
   });
 
   test("the connector gives a scholar and a parent no rationale, and a teacher the full note", async () => {
@@ -520,20 +516,21 @@ describe("parent and connector seed reads never carry the teacher rationale", ()
     const asKai = await withUser(t, scholar);
     const own = await asKai.query(api.mcp.getScholarSeeds, { scholarName: "kai" });
     expect(own?.seeds).toHaveLength(3);
-    expect(own?.seeds.find((s) => s.topic === "Boiling")?.rationale).toBe(INVITATION);
+    expect(rationaleOf(own?.seeds, "Boiling")).toBe(INVITATION);
     expect(JSON.stringify(own)).not.toContain(OBSERVER_NOTE);
     expect(JSON.stringify(own)).not.toContain(TEACHER_NOTE);
 
     const asParent = await withUser(t, parent);
     const child = await asParent.query(api.mcp.getScholarSeeds, { scholarName: "kai" });
-    expect(child?.seeds).toHaveLength(3);
+    expect(child?.seeds).toEqual([{ topic: "Persistence", domain: null, status: "active" }]);
+    expect(JSON.stringify(child)).not.toContain(INVITATION);
     expect(JSON.stringify(child)).not.toContain(OBSERVER_NOTE);
     expect(JSON.stringify(child)).not.toContain(TEACHER_NOTE);
 
     const asTeacher = await withUser(t, teacher);
     const staff = await asTeacher.query(api.mcp.getScholarSeeds, { scholarName: "kai" });
-    expect(staff?.seeds.find((s) => s.topic === "Boiling")?.rationale).toBe(OBSERVER_NOTE);
-    expect(staff?.seeds.find((s) => s.topic === "Persistence")?.rationale).toBe(TEACHER_NOTE);
+    expect(rationaleOf(staff?.seeds, "Boiling")).toBe(OBSERVER_NOTE);
+    expect(rationaleOf(staff?.seeds, "Persistence")).toBe(TEACHER_NOTE);
   });
 
   test("the aide's seed read is tiered by the caller's role", async () => {
@@ -546,6 +543,11 @@ describe("parent and connector seed reads never carry the teacher rationale", ()
       });
       expect(JSON.stringify(rows)).not.toContain(OBSERVER_NOTE);
       expect(JSON.stringify(rows)).not.toContain(TEACHER_NOTE);
+      // Only a scholar reading their own sees pending seeds and their text.
+      if (role !== "scholar") {
+        expect(JSON.stringify(rows)).not.toContain(INVITATION);
+        expect(rows.every((r) => r.status === "active")).toBe(true);
+      }
     }
     const staff = await t.query(internal.curriculumAssistant.getScholarSeeds, {
       scholarId: scholar,

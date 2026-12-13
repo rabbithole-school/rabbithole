@@ -2,6 +2,7 @@ import { useConvexAuth, useMutation } from "convex/react";
 import type { FunctionReference } from "convex/server";
 import { useEffect, useRef } from "react";
 import { AppState, type AppStateStatus } from "react-native";
+import { currentAppState } from "@/lib/appState";
 
 import { api } from "@/lib/convex";
 import { nativeClientBuildInfo } from "@/lib/nativeClientBuildInfo";
@@ -36,7 +37,7 @@ export function useNativeClientHeartbeat() {
   const recordHeartbeat = useMutation(
     (api as unknown as NativeClientHeartbeatApi).nativeClientHeartbeat.record,
   );
-  const appStateRef = useRef<AppStateStatus>(AppState.currentState);
+  const appStateRef = useRef<AppStateStatus>(currentAppState());
 
   useEffect(() => {
     const channel = nativeClientBuildInfo.channel;

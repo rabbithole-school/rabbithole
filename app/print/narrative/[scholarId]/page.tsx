@@ -39,6 +39,7 @@ import type { Id } from "@/convex/_generated/dataModel";
 import { useCurrentUser } from "@/hooks/useCurrentUser";
 import { ErrorBoundary } from "@/components/ErrorBoundary";
 import { AppLogo } from "@/components/AppLogo";
+import { ReportText } from "@/components/narrative/ReportText";
 
 type NarrativeSection = { key: string; title: string; body: string };
 type SharedNarrative = {
@@ -206,15 +207,7 @@ function PrintNarrativeSection({
                 {s.title}
               </Text>
             )}
-            <Text
-              fontFamily="body"
-              fontSize="sm"
-              color="charcoal.500"
-              lineHeight="1.6"
-              whiteSpace="pre-wrap"
-            >
-              {s.body}
-            </Text>
+            <ReportText body={s.body} />
           </Box>
         ))}
 

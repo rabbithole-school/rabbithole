@@ -176,6 +176,58 @@ async function resolveTokenForRow(
   );
 }
 
+/**
+ * Download one file this caller has already claimed, run it through intake,
+ * and settle the claim either way. Shared by the folder sync and the scanner
+ * inbox's single-file retry so both take the same path. A thrown error has
+ * already failed the claim before it propagates.
+ */
+async function ingestClaimedDriveFile(
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  ctx: any,
+  row: SyncRow,
+  accessToken: string,
+  file: DriveFile,
+  claimToken: string,
+): Promise<{ created: number; error?: string }> {
+  const settle = { institutionId: row.institutionId, driveFileId: file.id, claimToken };
+  try {
+    const bytes = await downloadFile(accessToken, file.id);
+    const blob = new Blob([bytes], {
+      type: file.mimeType ?? "application/octet-stream",
+    });
+    const storageId = await ctx.storage.store(blob);
+    // Hand off to the ingestion action: it segments a stack into per-student
+    // submissions, rotates each, matches (scoped to THIS institution's
+    // roster), and creates the portfolio item(s).
+    const res = await ctx.runAction(internal.portfolioActions.ingestScan, {
+      source: "google_drive",
+      driveFileId: file.id,
+      originalStorageId: storageId,
+      fileMimeType: file.mimeType,
+      title: file.name ?? "Untitled scan",
+      institutionId: row.institutionId,
+      ingestionClaimToken: claimToken,
+    });
+    if (res.error) {
+      await ctx.runMutation(internal.portfolioIngestions.failDriveFile, {
+        ...settle,
+        reason: res.error,
+      });
+      return { created: 0, error: res.error };
+    }
+    await ctx.runMutation(internal.portfolioIngestions.completeDriveFile, settle);
+    return { created: res.created };
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    await ctx.runMutation(internal.portfolioIngestions.failDriveFile, {
+      ...settle,
+      reason: message,
+    });
+    throw err;
+  }
+}
+
 // ─── Core sync: re-list folder, ingest unseen files ─────────────────────────
 
 async function syncFolderImpl(
@@ -214,57 +266,25 @@ async function syncFolderImpl(
     // one Drive file may produce several items only after segmentation.
     const claim = await ctx.runMutation(
       internal.portfolioIngestions.claimDriveFile,
-      { institutionId: row.institutionId, driveFileId: f.id },
+      { institutionId: row.institutionId, driveFileId: f.id, fileName: f.name },
     );
     if (claim.kind !== "claimed") {
       skipped++;
       continue;
     }
-    try {
-      const bytes = await downloadFile(accessToken, f.id);
-      const blob = new Blob([bytes], {
-        type: f.mimeType ?? "application/octet-stream",
-      });
-      const storageId = await ctx.storage.store(blob);
-      // Hand off to the ingestion action: it segments a stack into per-student
-      // submissions, rotates each, matches (scoped to THIS institution's
-      // roster), and creates the portfolio item(s).
-      const res = await ctx.runAction(internal.portfolioActions.ingestScan, {
-        source: "google_drive",
-        driveFileId: f.id,
-        originalStorageId: storageId,
-        fileMimeType: f.mimeType,
-        title: f.name ?? "Untitled scan",
-        institutionId: row.institutionId,
-        ingestionClaimToken: claim.claimToken,
-      });
-      if (res.error) {
-        await ctx.runMutation(internal.portfolioIngestions.failDriveFile, {
-          institutionId: row.institutionId,
-          driveFileId: f.id,
-          claimToken: claim.claimToken,
-          reason: res.error,
-        });
-        skipped++;
-        continue;
-      }
-      await ctx.runMutation(internal.portfolioIngestions.completeDriveFile, {
-        institutionId: row.institutionId,
-        driveFileId: f.id,
-        claimToken: claim.claimToken,
-      });
-      if (res.created > 0) ingested += res.created;
-      else skipped++;
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      await ctx.runMutation(internal.portfolioIngestions.failDriveFile, {
-        institutionId: row.institutionId,
-        driveFileId: f.id,
-        claimToken: claim.claimToken,
-        reason: message,
-      });
-      throw err;
+    const res = await ingestClaimedDriveFile(
+      ctx,
+      row,
+      accessToken,
+      f,
+      claim.claimToken,
+    );
+    if (res.error) {
+      skipped++;
+      continue;
     }
+    if (res.created > 0) ingested += res.created;
+    else skipped++;
   }
   return { ingested, skipped, unsupported };
 }
@@ -332,6 +352,75 @@ export const syncAllFolders = internalAction({
       });
     }
     return { institutions: rows.length };
+  },
+});
+
+/**
+ * Scanner inbox "Try again" for one Drive file that ran out of automatic
+ * retries. `portfolio.retryFailedDriveFile` has already made the claim row
+ * claimable; this takes it and runs the file through the same path as the
+ * folder sync, as the folder's own Drive identity. Fetching the file by id
+ * (not re-listing the folder) means a file that has since gone away fails
+ * back into the inbox with a reason instead of silently never running.
+ *
+ * A dead-lettered row has used every attempt, so one failure here sends it
+ * straight back to the inbox: a person who pressed the button sees the
+ * result, rather than waiting through another half-hour of backoff.
+ */
+export const retryDriveFile = internalAction({
+  args: {
+    institutionId: v.optional(v.id("institutions")),
+    driveFileId: v.string(),
+  },
+  handler: async (ctx, args): Promise<void> => {
+    const claim = await ctx.runMutation(
+      internal.portfolioIngestions.claimDriveFile,
+      { institutionId: args.institutionId, driveFileId: args.driveFileId },
+    );
+    // A folder sync that ran in between already has it (or finished it).
+    if (claim.kind !== "claimed") return;
+    try {
+      const row: SyncRow | null = args.institutionId
+        ? await ctx.runQuery(internal.driveSyncState.getByInstitutionInternal, {
+            institutionId: args.institutionId,
+          })
+        : await ctx.runQuery(internal.driveSyncState.getDefaultInternal, {});
+      // The claim and the folder must be the same school's: settling under
+      // another id would strand the claim, and its roster would match the
+      // scan against the wrong school. (`getDefaultInternal` returns the first
+      // row of any school, so a legacy claim with no institution only runs
+      // against a legacy folder row with none either.)
+      if (!row || row.institutionId !== args.institutionId) {
+        throw new Error("Scanner folder is not connected");
+      }
+      const accessToken = await resolveTokenForRow(ctx, row);
+      const metaRes = await fetch(
+        `${DRIVE}/files/${encodeURIComponent(args.driveFileId)}?fields=id,name,mimeType&supportsAllDrives=true`,
+        { headers: { Authorization: `Bearer ${accessToken}` } },
+      );
+      if (!metaRes.ok) {
+        throw new Error(`Drive metadata failed (${metaRes.status})`);
+      }
+      const file = (await metaRes.json()) as DriveFile;
+      if (!isIngestibleMime(file.mimeType)) {
+        throw new Error(`Unsupported file type: ${file.mimeType ?? "unknown"}`);
+      }
+      await ingestClaimedDriveFile(ctx, row, accessToken, file, claim.claimToken);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      console.error(
+        `[driveSync.retryDriveFile] ${args.driveFileId} FAILED: ${message}`,
+      );
+      // Settles a claim the steps before ingestion still hold. A no-op when
+      // ingestClaimedDriveFile already failed it (the token no longer matches
+      // a "claimed" row).
+      await ctx.runMutation(internal.portfolioIngestions.failDriveFile, {
+        institutionId: args.institutionId,
+        driveFileId: args.driveFileId,
+        claimToken: claim.claimToken,
+        reason: message,
+      });
+    }
   },
 });
 

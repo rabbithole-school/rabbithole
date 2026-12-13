@@ -30,18 +30,14 @@ import { useState } from "react";
 import { useRouter } from "next/navigation";
 import { useMutation } from "convex/react";
 import { Box, Button, Flex, HStack, Input, Stack, Text } from "@chakra-ui/react";
-import { Check, RocketLaunch } from "@phosphor-icons/react";
+import { RocketLaunch } from "@phosphor-icons/react";
 import { api } from "@/convex/_generated/api";
 import type { Id } from "@/convex/_generated/dataModel";
 import { useContainedQuery } from "@/hooks/useContainedQuery";
 import { serverErrorMessage } from "@/lib/serverErrorMessage";
 import { toaster } from "@/lib/toaster";
-import {
-  QUEST_COPY,
-  QUEST_KINDS,
-  questKindLabel,
-  type QuestKind,
-} from "@/shared/questRows";
+import { QuestKindPicker } from "@/components/QuestKindPicker";
+import { QUEST_COPY, questKindLabel, type QuestKind } from "@/shared/questRows";
 
 /** The card as the tool row stores it (`messages.questProposalCard`). */
 export type QuestProposalCardData = {
@@ -230,45 +226,11 @@ export function QuestProposalCard({
                 {questKindLabel(shownKind)}
               </Text>
             ) : (
-              <HStack
-                role="radiogroup"
-                aria-label={QUEST_COPY.cardKindPrompt}
-                gap={0.5}
-                p={0.5}
-                bg="gray.100"
-                borderRadius="lg"
-                wrap="wrap"
-              >
-                {QUEST_KINDS.map((option) => {
-                  const on = option === kind;
-                  return (
-                    <Box
-                      key={option}
-                      as="button"
-                      role="radio"
-                      aria-checked={on}
-                      display="inline-flex"
-                      alignItems="center"
-                      gap={1}
-                      px={3}
-                      py={1}
-                      borderRadius="md"
-                      fontFamily="heading"
-                      fontSize="sm"
-                      fontWeight="600"
-                      whiteSpace="nowrap"
-                      cursor="pointer"
-                      bg={on ? "white" : "transparent"}
-                      color={on ? "violet.700" : "charcoal.500"}
-                      boxShadow={on ? "0 1px 2px rgba(16, 24, 40, 0.14)" : undefined}
-                      onClick={() => setKind(option)}
-                    >
-                      {on && <Check size={12} weight="bold" />}
-                      {questKindLabel(option)}
-                    </Box>
-                  );
-                })}
-              </HStack>
+              <QuestKindPicker
+                value={kind}
+                onChange={setKind}
+                ariaLabel={QUEST_COPY.cardKindPrompt}
+              />
             )}
           </Flex>
 

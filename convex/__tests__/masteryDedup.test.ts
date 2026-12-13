@@ -112,7 +112,30 @@ describe("masteryObservations.record — write-path dedup backstop", () => {
     expect((await currentLabels(t, scholarId)).length).toBe(2);
   });
 
-  test("never auto-merges misconceptions (own lifecycle), even exact duplicates", async () => {
+  test("a misconception re-filed on later runs collapses to one current row", async () => {
+    const t = convexTest(schema, modules);
+    const { scholarId, sessionId } = await seed(t);
+    const misconception = { evidenceType: "misconception_signal", masteryLevel: 1, domain: "Mathematics" };
+
+    // The observer files the same wrong idea on three runs without superseding.
+    const ids: Id<"masteryObservations">[] = [];
+    for (let i = 0; i < 3; i++) {
+      ids.push(
+        await t.mutation(
+          internal.masteryObservations.record,
+          recordArgs(scholarId, sessionId, "Believes a bigger denominator makes a bigger fraction", misconception),
+        ),
+      );
+    }
+
+    expect(await currentLabels(t, scholarId)).toEqual(["Believes a bigger denominator makes a bigger fraction"]);
+    const rows = await t.run(async (ctx) => Promise.all(ids.map((id) => ctx.db.get(id))));
+    // The newest stays current; the older copies are kept as audited history.
+    expect(rows.map((r) => r?.isSuperseded)).toEqual([true, true, false]);
+    expect(rows.map((r) => r?.autoSuperseded)).toEqual([true, true, undefined]);
+  });
+
+  test("a misconception never merges with a demonstration of the same label, either way", async () => {
     const t = convexTest(schema, modules);
     const { scholarId, sessionId } = await seed(t);
 
@@ -122,11 +145,46 @@ describe("masteryObservations.record — write-path dedup backstop", () => {
     );
     await t.mutation(
       internal.masteryObservations.record,
+      recordArgs(scholarId, sessionId, "Heavier objects fall faster", { evidenceType: "direct_demonstration" }),
+    );
+    await t.mutation(
+      internal.masteryObservations.record,
       recordArgs(scholarId, sessionId, "Heavier objects fall faster", { evidenceType: "misconception_signal", masteryLevel: 1 }),
     );
 
-    // Both misconceptions remain — they are not collapsed by the net.
-    expect((await currentLabels(t, scholarId)).length).toBe(2);
+    const current = await t.run(async (ctx) =>
+      (await ctx.db.query("masteryObservations").collect())
+        .filter((r) => r.scholarId === scholarId && !r.isSuperseded)
+        .map((r) => r.evidenceType)
+        .sort(),
+    );
+    // One current row per class: the second misconception replaced the first,
+    // and neither touched the demonstration.
+    expect(current).toEqual(["direct_demonstration", "misconception_signal"]);
+  });
+
+  test("re-observing an addressed misconception leaves one open row", async () => {
+    const t = convexTest(schema, modules);
+    const { scholarId, sessionId } = await seed(t);
+    const misconception = { evidenceType: "misconception_signal", masteryLevel: 1 };
+
+    const addressedId = await t.mutation(
+      internal.masteryObservations.record,
+      recordArgs(scholarId, sessionId, "Plants get their food from the soil", misconception),
+    );
+    await t.run(async (ctx) =>
+      ctx.db.patch(addressedId, { misconceptionStatus: "addressed", misconceptionAddressedAt: Date.now() }),
+    );
+    const freshId = await t.mutation(
+      internal.masteryObservations.record,
+      recordArgs(scholarId, sessionId, "Plants get their food from the soil", misconception),
+    );
+
+    const [addressed, fresh] = await t.run(async (ctx) => [await ctx.db.get(addressedId), await ctx.db.get(freshId)]);
+    // The schema's lifecycle: the fresh sighting is open and replaces the addressed row.
+    expect(addressed?.isSuperseded).toBe(true);
+    expect(fresh?.isSuperseded).toBe(false);
+    expect(fresh?.misconceptionStatus).not.toBe("addressed");
   });
 });
 

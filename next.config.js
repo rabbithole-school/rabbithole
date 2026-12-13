@@ -21,6 +21,14 @@ const nextConfig = {
     ];
   },
   async rewrites() {
+    // The Convex HTTP-actions origin: foo.convex.cloud → foo.convex.site in
+    // the cloud; NEXT_PUBLIC_CONVEX_SITE_URL for a local backend.
+    const cloudUrl = process.env.NEXT_PUBLIC_CONVEX_URL;
+    const convexSite = (
+      cloudUrl && cloudUrl.includes(".convex.cloud")
+        ? cloudUrl.replace(".convex.cloud", ".convex.site")
+        : process.env.NEXT_PUBLIC_CONVEX_SITE_URL
+    )?.replace(/\/+$/, "");
     return [
       {
         source: "/.well-known/oauth-authorization-server",
@@ -38,6 +46,16 @@ const nextConfig = {
         source: "/.well-known/oauth-protected-resource/:path*",
         destination: "/api/oauth/metadata/protected-resource",
       },
+      // MCP one-time upload links (convex/mcpUploads.ts): the connector client
+      // POSTs a file here and the Convex HTTP action files it.
+      ...(convexSite
+        ? [
+            {
+              source: "/api/mcp/upload/:token",
+              destination: `${convexSite}/mcp-upload/:token`,
+            },
+          ]
+        : []),
     ];
   },
   experimental: {

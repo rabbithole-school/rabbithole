@@ -217,8 +217,8 @@ export const scholarUpdate = authedMutation({
     }
     // App designer (TRA-301): a code app's html only changes in Edit. The same
     // server verdict that clamps a forged stream `mode` gates this direct write
-    // (History → Restore, a manual code edit), so a scholar under `never` or a
-    // still-locked `afterCompletion` cannot produce a version through it. A
+    // (History → Restore, a manual code edit), so a scholar under `never`
+    // cannot produce a version through it. A
     // teacher-role caller is never gated (see lib/workshopPolicy.ts).
     // Any session with an app (TRA-519): a non-app activity resolves to
     // `always`, so only an app activity's policy can refuse.

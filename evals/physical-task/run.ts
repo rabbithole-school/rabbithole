@@ -1,7 +1,7 @@
 /**
  * Physical-task appropriateness eval — main runner + REGRESSION GATE.
  *
- *   ANTHROPIC_API_KEY=... npx tsx evals/physical-task/run.ts [--samples N] [--out DIR] [--no-gate]
+ *   ANTHROPIC_API_KEY=... pnpm eval:tsx evals/physical-task/run.ts [--samples N] [--out DIR] [--no-gate]
  *
  * Feeds the REAL assembled tutor system prompt (buildSystemPrompt, with a real
  * physicalEnvironmentContext) + the REAL suggest_physical_task tool to the live

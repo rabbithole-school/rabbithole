@@ -18,6 +18,7 @@ import {
   CLAUDE_TAG_SLACK_USER_ID as CLAUDE,
   CLAUDE_TAG_TRANSCRIPT_NAME,
   claudeHasJoinedThread,
+  handedToClaudeByRabbithole,
   mentionsPeerBot,
   peerBotUserIds,
   relabelClaudeMessages,
@@ -73,6 +74,18 @@ const claudeThread: SlackMessage[] = [
 ];
 
 const plainThread: SlackMessage[] = claudeThread.slice(0, 2);
+
+/** A question a person asked Rabbithole to pass on: Rabbithole's own top-level
+ *  post tagging Claude, and nothing from Claude yet. */
+const handedOffThread: SlackMessage[] = [
+  {
+    ts: THREAD,
+    thread_ts: THREAD,
+    user: BOT,
+    bot_id: "B_RH",
+    text: `<@${CLAUDE}> <@U_LEHUA> asked me to pass this on to you:\n> How are we doing against the budget?\nPlease answer in this thread.`,
+  },
+];
 
 /** Answers every Slack call; `conversations.replies` returns `thread`. The
  *  speaker is UNMAPPED unless a test seeds them, so reaching runConversation
@@ -225,6 +238,25 @@ describe("peer-bot helpers", () => {
     ).toEqual(["U_LEHUA", "U_HOKU"]);
   });
 
+  test("a thread is handed to Claude only when Rabbithole's own root tags Claude", () => {
+    expect(handedToClaudeByRabbithole(handedOffThread, BOT)).toBe(true);
+    // A person's root that tags Claude, and Rabbithole's root that doesn't.
+    expect(handedToClaudeByRabbithole(claudeThread, BOT)).toBe(false);
+    expect(
+      handedToClaudeByRabbithole([{ ts: THREAD, user: BOT, bot_id: "B_RH", text: "Posted the roster." }], BOT),
+    ).toBe(false);
+    // A reply by Rabbithole that names Claude is not a root.
+    expect(
+      handedToClaudeByRabbithole(
+        [{ ts: "500.200", thread_ts: THREAD, user: BOT, bot_id: "B_RH", text: `Ask <@${CLAUDE}>` }],
+        BOT,
+      ),
+    ).toBe(false);
+    // Without our own id a root can't be told from another bot's.
+    expect(handedToClaudeByRabbithole(handedOffThread, null)).toBe(false);
+    expect(handedToClaudeByRabbithole([], BOT)).toBe(false);
+  });
+
   test("Claude has joined only once it has posted", () => {
     expect(claudeHasJoinedThread(plainThread)).toBe(false);
     // The requester's `@Claude go` is a mention, not Claude posting.
@@ -271,6 +303,13 @@ describe("routing a thread follow-up that isn't for Rabbithole", () => {
       text: "Opened a draft PR.",
     });
     expect(stub.calls()).toEqual([]);
+  });
+
+  test("a thread Rabbithole opened by tagging Claude is Claude's, even before Claude answers", async () => {
+    const t = convexTest(schema, modules);
+    await seedKnownThread(t);
+    const stub = await deliver(t, handedOffThread, { text: "and include last year too" });
+    expect(stub.posts()).toEqual([]);
   });
 
   test("an ordinary follow-up in a thread without Claude is still answered", async () => {

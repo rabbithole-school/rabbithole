@@ -5,9 +5,20 @@ import { api, internal } from "../_generated/api";
 import type { Id } from "../_generated/dataModel";
 import {
   cleanSpottedFlairText,
+  foundTruthIndices,
+  observerHiddenTruths,
   spottedFlairCorroborated,
   spottedFlairListedGoals,
+  unfoundTruthIndex,
 } from "../lib/spottedFlair";
+import {
+  OBSERVER_TOOL,
+  buildObserverRequest,
+  buildObserverUserMessage,
+  observerTool,
+  parseObserverResponse,
+} from "../lib/observerShared";
+import { buildObserverSystemPrompt } from "../prompts";
 import { withSpottedFlair } from "../../shared/spottedFlair";
 import { makeWorld } from "./factories/world";
 import {
@@ -317,3 +328,199 @@ describe("spottedFlair.award", () => {
   });
 });
 
+
+// ── Found truths: a world app's hidden truths earn flair when found ──────────
+
+const POND = {
+  world: "A pond where everything alive depends on something else",
+  invariants: [
+    "When one creature's food runs out, that creature starts to disappear too.",
+    "A creature with nothing hunting it grows in number until its own food runs short.",
+  ],
+  freedoms: [],
+  question: "What happens to your pond when one creature disappears?",
+  limits: ["No weapons"],
+};
+
+describe("found truths: helpers", () => {
+  test("a world's truths are never listed goals; a mission's still are", () => {
+    expect(spottedFlairListedGoals({ rubric: null, buildContract: POND })).toBeNull();
+    expect(
+      spottedFlairListedGoals({
+        buildContract: { gate: "Model a pond.", invariants: ["Frogs eat flies."] },
+      }),
+    ).toContain("Must be true: Frogs eat flies.");
+  });
+
+  test("only a world contract hands the observer hidden truths, split by found", () => {
+    expect(
+      observerHiddenTruths({ gate: "x", invariants: ["Frogs eat flies."] }, new Set()),
+    ).toBeNull();
+    expect(observerHiddenTruths(null, new Set())).toBeNull();
+    const truths = observerHiddenTruths(POND, new Set([0]));
+    expect(truths).toEqual({
+      world: POND.world,
+      question: POND.question,
+      unfound: [{ number: 2, text: POND.invariants[1] }],
+      found: [POND.invariants[0]],
+    });
+    expect(unfoundTruthIndex(truths, 2)).toBe(1);
+    expect(unfoundTruthIndex(truths, 1)).toBeNull();
+    expect(unfoundTruthIndex(truths, 7)).toBeNull();
+    expect(unfoundTruthIndex(truths, undefined)).toBeNull();
+    expect(foundTruthIndices([{ truthIndex: 1 }, {}, { truthIndex: 0 }])).toEqual(
+      new Set([0, 1]),
+    );
+  });
+});
+
+describe("found truths: observer prompt", () => {
+  const ctx = {
+    scholarName: "the scholar",
+    scholarId: "s",
+    title: "Pond",
+    unitContext: null,
+    spottedFlairOpen: true,
+    listedGoals: null,
+  };
+  const render = (
+    extra: Partial<Parameters<typeof buildObserverUserMessage>[4]>,
+  ) =>
+    buildObserverUserMessage("[m1] SCHOLAR: hi", [], [], [], { ...ctx, ...extra });
+
+  test("every other session's message and tool are unchanged", () => {
+    expect(render({ hiddenTruths: null })).toBe(render({}));
+    // A mission-shape app has no hidden truths, so its message is the same.
+    const mission = { gate: "Model a pond.", invariants: ["Frogs eat flies."] };
+    expect(
+      render({ hiddenTruths: observerHiddenTruths(mission, new Set()) }),
+    ).toBe(render({}));
+    // The spotted-flair block every non-world session carries, byte for byte.
+    expect(render({})).toContain("\n\n## Spotted flair: open\nAlready-listed goals: none.");
+    for (const absent of ["Hidden truths", "The world the app", "The question the scholar"]) {
+      expect(render({})).not.toContain(absent);
+    }
+    expect(observerTool()).toBe(OBSERVER_TOOL);
+    expect(observerTool({ foundTruths: false })).toBe(OBSERVER_TOOL);
+    expect(buildObserverRequest({ system: "s", userContent: "u" }).tools).toEqual([
+      OBSERVER_TOOL,
+    ]);
+    expect(buildObserverSystemPrompt(undefined, { appSession: true })).toBe(
+      buildObserverSystemPrompt(undefined, { appSession: true, foundTruths: false }),
+    );
+  });
+
+  test("a world app lists the unfound truths and holds back the found ones", () => {
+    const text = render({ hiddenTruths: observerHiddenTruths(POND, new Set([0])) });
+    expect(text).toContain("## Hidden truths");
+    expect(text).toContain(`The world the app is a model of: ${POND.world}`);
+    expect(text).toContain(`The question the scholar sees: ${POND.question}`);
+    expect(text).toContain(`2. ${POND.invariants[1]}`);
+    expect(text).toContain(`Already found in this session`);
+    expect(text).toContain(`- ${POND.invariants[0]}`);
+  });
+
+  test("spent caps still leave found truths open", () => {
+    const text = render({
+      spottedFlairOpen: false,
+      hiddenTruths: observerHiddenTruths(POND, new Set()),
+    });
+    expect(text).toContain("open for found truths only");
+    expect(text).toContain(`1. ${POND.invariants[0]}`);
+    const allFound = render({
+      spottedFlairOpen: false,
+      hiddenTruths: observerHiddenTruths(POND, new Set([0, 1])),
+    });
+    expect(allFound).toContain("## Spotted flair: closed");
+    expect(allFound).not.toContain("Hidden truths");
+  });
+
+  test("the world tool adds `truth`; the parser keeps it only on an award", () => {
+    const tool = observerTool({ foundTruths: true });
+    expect(tool.input_schema.properties.spottedFlair.properties).toHaveProperty("truth");
+    expect(OBSERVER_TOOL.input_schema.properties.spottedFlair.properties).not.toHaveProperty(
+      "truth",
+    );
+    const parse = (spottedFlair: unknown) =>
+      parseObserverResponse([
+        {
+          type: "tool_use",
+          name: "record_observations",
+          input: { observations: [], spottedFlair },
+        },
+      ] as never)?.spottedFlair;
+    const award = { decision: "award", sourceMessageId: "m1", label: "L", note: "N" };
+    expect(parse({ ...award, truth: 2 })).toEqual({ sourceMessageId: "m1", label: "L", note: "N", truth: 2 });
+    expect(parse({ ...award, truth: "1" })?.truth).toBe(1);
+    expect(parse(award)).not.toHaveProperty("truth");
+  });
+});
+
+function awardTruth(
+  t: ReturnType<typeof convexTest>,
+  sessionId: Id<"sessions">,
+  sourceMessageId: string,
+  truthIndex: number,
+) {
+  return t.run((ctx) =>
+    ctx.runMutation(internal.spottedFlair.award, {
+      sessionId,
+      sourceMessageId,
+      excerpt: "the frogs are dying because i took away all the flies",
+      label: "Frogs die out without flies",
+      note: "You took away the flies and watched the frogs disappear.",
+      truthIndex,
+    }),
+  );
+}
+
+describe("found truths: award", () => {
+  test("one per truth per session, outside the spotted caps", async () => {
+    const t = convexTest(schema, modules);
+    const { sessionId } = await seed(t);
+    // An idea of their own spends the session cap...
+    expect(await award(t, sessionId, "m1")).toBe("awarded");
+    // ...and found truths still land, one per truth.
+    expect(await awardTruth(t, sessionId, "m2", 0)).toBe("awarded");
+    expect(await awardTruth(t, sessionId, "m3", 0)).toBe("skipped: truth already found");
+    expect(await awardTruth(t, sessionId, "m4", 1)).toBe("awarded");
+    expect(await award(t, sessionId, "m5")).toBe("skipped: session_cap");
+    expect(
+      await t.run((ctx) => ctx.runQuery(internal.spottedFlair.foundTruths, { sessionId })),
+    ).toEqual([0, 1]);
+  });
+
+  test("found truths do not spend the scholar's weekly cap", async () => {
+    const t = convexTest(schema, modules);
+    const { scholar, sessionId } = await seed(t);
+    const other = await t.run((ctx) =>
+      ctx.db.insert("sessions", {
+        userId: scholar.id,
+        title: "Another",
+        isArchived: false,
+        lastMessageAt: Date.now(),
+      }),
+    );
+    expect(await awardTruth(t, sessionId, "t1", 0)).toBe("awarded");
+    expect(await awardTruth(t, sessionId, "t2", 1)).toBe("awarded");
+    expect(await award(t, sessionId, "a")).toBe("awarded");
+    expect(await award(t, other, "b")).toBe("awarded");
+  });
+
+  test("never on a rehearsal", async () => {
+    const t = convexTest(schema, modules);
+    const { sessionId } = await seed(t, true);
+    expect(await awardTruth(t, sessionId, "m1", 0)).toBe("skipped: test_drive");
+  });
+
+  test("the scholar sees label and note, never the truth or its index", async () => {
+    const t = convexTest(schema, modules);
+    const { world, scholar, sessionId } = await seed(t);
+    await awardTruth(t, sessionId, "m1", 1);
+    const asScholar = await world.as.scholar(scholar);
+    const mine = await asScholar.query(api.spottedFlair.forSession, { sessionId });
+    expect(mine).toHaveLength(1);
+    expect(Object.keys(mine[0]).sort()).toEqual(["earnedAt", "id", "label", "note"]);
+    expect(JSON.stringify(mine)).not.toContain(POND.invariants[1]);
+  });
+});

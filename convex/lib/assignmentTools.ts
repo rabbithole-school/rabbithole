@@ -388,7 +388,7 @@ export function storedWindowSummary(
   choices: GiveChoices | null,
 ): string {
   if (!stored || !choices) return "";
-  const closesAt = openUntilClosesAt(stored, choices.timeZone);
+  const closesAt = openUntilClosesAt(stored);
   if (closesAt != null) {
     return openUntilSummary(openUntilDayKey(closesAt, choices.timeZone), choices);
   }
@@ -1913,7 +1913,7 @@ export async function makeAssignmentTools(
   const clearActivityTool = betaTool({
     name: "clear_activity",
     description:
-      "Remove an activity from an assignment's schedule (un-plans a planned push, or clears a live one). Identify by assignmentId + activityId, or, for an app or a link given right now, by its pushId from get_schedule (exactly one of the two). This removes it for the assignment's WHOLE roster — before clearing in reply to an end-of-day past-due homework question, check the roster with get_assignment, and if it includes scholars beyond the ones named in the question, say so and confirm before clearing.",
+      "Remove an activity from an assignment's schedule (un-plans a planned push, or clears a live one). Identify by assignmentId + activityId, or, for an app or a link given right now, by its pushId from get_schedule (exactly one of the two). This removes it for the assignment's WHOLE roster — when the request names only some scholars, check the roster with get_assignment first, and if it includes others, say so and confirm before clearing.",
     inputSchema: {
       type: "object" as const,
       properties: {

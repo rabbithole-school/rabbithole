@@ -9,7 +9,11 @@ import { PaperPlaneTilt, WarningCircle } from "@phosphor-icons/react";
 import { FlairChips } from "./FlairChips";
 import { toaster } from "@/lib/toaster";
 import { confirmFinishAndSend } from "@/lib/confirmFinishAndSend";
-import { FINISH_AND_SEND_LABEL } from "@/shared/finishAndSend";
+import {
+  FINISH_AND_SEND_LABEL,
+  SEND_APP_CONFIRM,
+  SEND_APP_LABEL,
+} from "@/shared/finishAndSend";
 import { useQuestSession } from "./QuestShowing";
 
 export interface ArtifactDeliverableButtonProps {
@@ -28,6 +32,10 @@ export interface ArtifactDeliverableButtonProps {
   onSubmit?: () => Promise<void>;
   /** Finish without checking, even while criteria are still being prepared. */
   finishOnly?: boolean;
+  /** The work is the scholar's app in the Workshop: the hand-in reads as
+   *  "Send to teacher", a snapshot they keep building after, matching the
+   *  BunnyPad builder (shared/finishAndSend.ts SEND_APP_*). */
+  sendsApp?: boolean;
   /** When true, the check button is disabled (e.g., a previous AI
    *  response is still streaming). */
   checkDisabled?: boolean;
@@ -52,6 +60,7 @@ export function ArtifactDeliverableButton({
   deliverableSpec,
   onSubmit,
   finishOnly = false,
+  sendsApp = false,
   checkDisabled = false,
   isAiCheckingRubric = false,
   animateFlairArrivals = true,
@@ -139,7 +148,12 @@ export function ArtifactDeliverableButton({
 
   const runSubmit = async () => {
     if (!onSubmit || checkDisabled || isAiCheckingRubric || isSubmitting) return;
-    if (finishesActivity && !confirmFinishAndSend()) return;
+    if (
+      finishesActivity &&
+      !confirmFinishAndSend(sendsApp ? SEND_APP_CONFIRM : undefined)
+    ) {
+      return;
+    }
     setIsSubmitting(true);
     try {
       await onSubmit();
@@ -170,7 +184,9 @@ export function ArtifactDeliverableButton({
           <PaperPlaneTilt weight="fill" />
         ) : null}
         {finishesActivity
-          ? FINISH_AND_SEND_LABEL
+          ? sendsApp
+            ? SEND_APP_LABEL
+            : FINISH_AND_SEND_LABEL
           : "Check my work"}
       </Button>
     </Stack>

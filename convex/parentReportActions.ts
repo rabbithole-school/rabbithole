@@ -15,14 +15,22 @@ import {
   checkDraft,
   cleanDraft,
   parseEnrichmentList,
+  reportShape,
   splitDraftPieces,
   type UnitReading,
 } from "./lib/parentReport";
 import {
+  buildElsewherePickRequest,
+  buildElsewherePickSystemPrompt,
+  buildElsewhereReadingRequest,
+  buildElsewhereReadingSystemPrompt,
   buildUnitExtract,
   buildUnitReadingRequest,
   buildUnitReadingSystemPrompt,
+  ELSEWHERE_KINDS,
+  parseElsewherePick,
   parseUnitReadingNotes,
+  type ElsewhereCandidate,
 } from "./lib/parentReportReading";
 import { TUTOR_REFUSAL_FALLBACK_BETA, tutorRefusalFallback } from "./lib/tutorModel";
 import { recordAnthropicUsage } from "./usage";
@@ -30,7 +38,8 @@ import { ROLES } from "./lib/roles";
 
 // The model thinks before it writes, and its thinking counts against this cap.
 // At 1200 an SEL draft spent the budget thinking and saved cut off mid-sentence
-// (TRA-728); the report itself stays ~240 words by prompt.
+// (TRA-728); the report itself stays within MAX_REPORT_WORDS or
+// MAX_PARALLELS_REPORT_WORDS by prompt.
 const PARENT_REPORT_MAX_TOKENS = 16000;
 
 // The reading pass returns a few short JSON notes; thinking counts against this.
@@ -116,11 +125,17 @@ async function draftOne(
       });
       return;
     }
-    // Read the scholar's own turns in each of the class's main units first.
-    // Any failure there only means fewer notes; it never fails the draft.
-    const readings = await readUnits(ctx, anthropic, fallback, item.narrativeId, gathered.readingUnitIds, gathered.institutionId);
+    // Read the scholar's own turns in each of the class's main units first,
+    // and, alongside, their work for other classes for this subject. Any
+    // failure there only means fewer notes; it never fails the draft.
+    const reader = { ctx, anthropic, fallback, institutionId: gathered.institutionId };
+    const [readings, elsewhere] = await Promise.all([
+      readUnits(reader, item.narrativeId, gathered.readingUnitIds),
+      readElsewhere(reader, item.narrativeId, gathered.evidence.subject, gathered.elsewhereCandidates),
+    ]);
+    const shape = reportShape(gathered.evidence);
     const messages: Anthropic.MessageParam[] = [
-      { role: "user", content: buildParentReportUserPrompt(gathered.evidence, gathered.otherReports, readings) },
+      { role: "user", content: buildParentReportUserPrompt(gathered.evidence, gathered.otherReports, readings, elsewhere) },
     ];
     const ask = async (): Promise<string> => {
       const response = await anthropic.messages.create(
@@ -128,7 +143,7 @@ async function draftOne(
           model: PARENT_REPORT_MODEL,
           max_tokens: PARENT_REPORT_MAX_TOKENS,
           output_config: { effort: PARENT_REPORT_EFFORT },
-          system: buildParentReportSystemPrompt(),
+          system: buildParentReportSystemPrompt(shape),
           messages,
           // Server-side refusal fallback; postdates the pinned SDK's types.
           ...(fallback ? ({ fallbacks: "default" } as Record<string, unknown>) : {}),
@@ -171,7 +186,7 @@ async function draftOne(
     // result is kept even if it still trips the check, and if the revision
     // fails the first draft is kept: the teacher reads every draft before
     // publishing, and a second loop rarely helps.
-    const problems = checkDraft(draft.text, gathered.evidence.pronouns);
+    const problems = checkDraft(draft.text, gathered.evidence.pronouns, shape);
     if (problems.length > 0) {
       messages.push({ role: "user", content: buildRevisionRequest(problems) });
       try {
@@ -198,6 +213,38 @@ async function draftOne(
   }
 }
 
+type Reader = {
+  ctx: ActionCtx;
+  anthropic: Anthropic;
+  fallback: boolean;
+  institutionId: Id<"institutions"> | null;
+};
+
+/** One reading-pass call: the model's text, or null when it stopped for any
+ *  reason but finishing (a cut-off reply, a refusal). Usage is recorded. */
+async function askReader(r: Reader, system: string, request: string, effort: "low" | "medium"): Promise<string | null> {
+  const response = await r.anthropic.messages.create(
+    {
+      model: PARENT_REPORT_MODEL,
+      max_tokens: UNIT_READING_MAX_TOKENS,
+      output_config: { effort },
+      system,
+      messages: [{ role: "user", content: request }],
+      ...(r.fallback ? ({ fallbacks: "default" } as Record<string, unknown>) : {}),
+    },
+    r.fallback ? { headers: { "anthropic-beta": TUTOR_REFUSAL_FALLBACK_BETA } } : undefined,
+  );
+  await recordAnthropicUsage(r.ctx, {
+    source: "parent-report-draft",
+    role: ROLES.TEACHER,
+    institutionId: r.institutionId,
+    model: PARENT_REPORT_MODEL,
+    usage: response.usage,
+  });
+  if (response.stop_reason !== "end_turn") return null;
+  return response.content.map((b) => (b.type === "text" ? b.text : "")).join("\n");
+}
+
 /**
  * The reading pass for a class report: per unit (in parallel), the scholar's
  * own dated turns across its sessions this term go to the model, which returns
@@ -205,41 +252,16 @@ async function draftOne(
  * unit that fails in any way (no input, too few turns, a model error, a
  * refusal, a cut-off reply, unparseable output) contributes no notes.
  */
-async function readUnits(
-  ctx: ActionCtx,
-  anthropic: Anthropic,
-  fallback: boolean,
-  narrativeId: Id<"courseNarratives">,
-  unitIds: Id<"units">[],
-  institutionId: Id<"institutions"> | null,
-): Promise<UnitReading[]> {
+async function readUnits(r: Reader, narrativeId: Id<"courseNarratives">, unitIds: Id<"units">[]): Promise<UnitReading[]> {
   const results = await Promise.all(
     unitIds.map(async (unitId): Promise<UnitReading | null> => {
       try {
-        const input = await ctx.runQuery(internal.parentReports.unitReadingInput, { narrativeId, unitId });
+        const input = await r.ctx.runQuery(internal.parentReports.unitReadingInput, { narrativeId, unitId });
         if (!input) return null;
         const extract = buildUnitExtract(input);
         if (extract.scholarTurns < MIN_READING_TURNS) return null;
-        const response = await anthropic.messages.create(
-          {
-            model: PARENT_REPORT_MODEL,
-            max_tokens: UNIT_READING_MAX_TOKENS,
-            output_config: { effort: "medium" },
-            system: buildUnitReadingSystemPrompt(),
-            messages: [{ role: "user", content: buildUnitReadingRequest(input, extract) }],
-            ...(fallback ? ({ fallbacks: "default" } as Record<string, unknown>) : {}),
-          },
-          fallback ? { headers: { "anthropic-beta": TUTOR_REFUSAL_FALLBACK_BETA } } : undefined,
-        );
-        await recordAnthropicUsage(ctx, {
-          source: "parent-report-draft",
-          role: ROLES.TEACHER,
-          institutionId,
-          model: PARENT_REPORT_MODEL,
-          usage: response.usage,
-        });
-        if (response.stop_reason !== "end_turn") return null;
-        const raw = response.content.map((b) => (b.type === "text" ? b.text : "")).join("\n");
+        const raw = await askReader(r, buildUnitReadingSystemPrompt(), buildUnitReadingRequest(input, extract), "medium");
+        if (raw === null) return null;
         const notes = parseUnitReadingNotes(raw, input);
         return notes.length > 0 ? { unitTitle: input.unitTitle, notes } : null;
       } catch (e) {
@@ -248,5 +270,51 @@ async function readUnits(
       }
     }),
   );
-  return results.filter((r): r is UnitReading => r !== null);
+  return results.filter((x): x is UnitReading => x !== null);
+}
+
+/**
+ * The other-classes pass for a subject report: from the titles and
+ * descriptions of the scholar's other units this term, a picker chooses the
+ * few likely to show this subject (a math idea in a chemistry celebration),
+ * and each is read for moments the child used its ideas. One verified quote
+ * makes a note. As with `readUnits`, any failure only means fewer notes.
+ */
+async function readElsewhere(
+  r: Reader,
+  narrativeId: Id<"courseNarratives">,
+  subject: string,
+  candidates: ElsewhereCandidate[],
+): Promise<UnitReading[]> {
+  if (candidates.length === 0) return [];
+  let picked: ElsewhereCandidate[];
+  try {
+    const raw = await askReader(r, buildElsewherePickSystemPrompt(), buildElsewherePickRequest(subject, candidates), "low");
+    picked = raw === null ? [] : parseElsewherePick(raw, candidates.length).map((i) => candidates[i]);
+  } catch (e) {
+    console.warn(`[parentReports] other-classes pick skipped: ${e instanceof Error ? e.message : String(e)}`);
+    return [];
+  }
+  const results = await Promise.all(
+    picked.map(async (c): Promise<UnitReading | null> => {
+      try {
+        const input = await r.ctx.runQuery(internal.parentReports.unitReadingInput, {
+          narrativeId,
+          unitId: c.unitId as Id<"units">,
+          elsewhere: true,
+        });
+        if (!input) return null;
+        const extract = buildUnitExtract(input);
+        if (extract.scholarTurns === 0) return null;
+        const raw = await askReader(r, buildElsewhereReadingSystemPrompt(), buildElsewhereReadingRequest(input, extract), "medium");
+        if (raw === null) return null;
+        const notes = parseUnitReadingNotes(raw, input, ELSEWHERE_KINDS);
+        return notes.length > 0 ? { unitTitle: input.unitTitle, notes, fromClass: c.fromClass, scholarMade: c.scholarMade } : null;
+      } catch (e) {
+        console.warn(`[parentReports] other-classes reading skipped: ${e instanceof Error ? e.message : String(e)}`);
+        return null;
+      }
+    }),
+  );
+  return results.filter((x): x is UnitReading => x !== null);
 }

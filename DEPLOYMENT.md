@@ -379,7 +379,7 @@ Set these deployment-specific items before you rely on the related features.
 ### Chart rasterizer
 
 - **Path:** `convex/lib/chartRaster.ts`
-- **What it is:** Turns the screen-time chart SVGs into PNGs for the Friday check-in thread.
+- **What it is:** Turns the screen-time chart SVGs into PNGs in the thread of Friday's screen-time roundup.
 - **Published as:** A stub that throws, because the original renderer's license (MPL-2.0) is outside the dependency policy.
 - **While unset:** The roundup text posts; its chart images are skipped.
 - **Set it:** Implement rasterizeChartSvg with a renderer that runs in a Convex "use node" action.
@@ -511,6 +511,7 @@ Set these deployment-specific items before you rely on the related features.
 - `app/HomeLanding.tsx` — First-party landing-page branding, biographies, images, and links removed; public links stay neutral. No adopter action required.
 - `app/api/mcp/route.ts` — MCP route with the private admissions tools removed. The remaining tools register as before. No adopter action required.
 - `app/parent/[[...tab]]/page.tsx` — First-party admissions tab title removed. No adopter action required.
+- `app/scholar/page.tsx` — Scholar home with the private art-room world card removed. No adopter action required.
 - `app/school/__tests__/nav.test.ts` — Test file. Published and runnable; not a configuration point.
 - `app/school/devices/page.tsx` — Staff device view with a private status line removed. No adopter action required.
 - `app/school/directory/staff/page.tsx` — Staff-capability description neutralized. No adopter action required.
@@ -528,25 +529,33 @@ Set these deployment-specific items before you rely on the related features.
 - `convex/__tests__/alerts.test.ts` — Test file. Published and runnable; not a configuration point.
 - `convex/__tests__/applicantParent.test.ts` — Test file. Published and runnable; not a configuration point.
 - `convex/__tests__/calculatorLicense.test.ts` — Test file. Published and runnable; not a configuration point.
+- `convex/__tests__/competencyPure.test.ts` — Test file. Published and runnable; not a configuration point.
 - `convex/__tests__/customAppTools.test.ts` — Test file. Published and runnable; not a configuration point.
 - `convex/__tests__/customApps.test.ts` — Test file. Published and runnable; not a configuration point.
+- `convex/__tests__/eodCheckin.test.ts` — Test file. Published and runnable; not a configuration point.
 - `convex/__tests__/familyOnboarding.test.ts` — Test file. Published and runnable; not a configuration point.
 - `convex/__tests__/googleTokenEncryption.test.ts` — Test file with the private migration case removed. Published and runnable; not a configuration point.
 - `convex/__tests__/guestTutor.test.ts` — Test file with first-party origin cases removed. Published and runnable; not a configuration point.
 - `convex/__tests__/institutionPromptProfile.test.ts` — Test file. Published and runnable; not a configuration point.
 - `convex/__tests__/metaPrompts.test.ts` — Test file. Published and runnable; not a configuration point.
+- `convex/__tests__/persistentEntryReaders.test.ts` — Test file. Published and runnable; not a configuration point.
 - `convex/__tests__/promptVersion.test.ts` — Test file. Published and runnable; not a configuration point.
 - `convex/__tests__/scholarCodeTools.test.ts` — Test file. Published and runnable; not a configuration point.
+- `convex/__tests__/scholarScreenTime.test.ts` — Test file. Published and runnable; not a configuration point.
 - `convex/__tests__/slackBot.test.ts` — Test file. Published and runnable; not a configuration point.
+- `convex/__tests__/staffRoundupRoster.test.ts` — Test file. Published and runnable; not a configuration point.
 - `convex/auth.ts` — Auth configuration with a private-deployment branch removed. The keys to set are listed as environment entries.
 - `convex/calculatorLicenses.ts` — Calculator-license feature. A first-party physical-print pipeline removed; the rest is published as-is.
 - `convex/crons.ts` — Scheduled jobs with private jobs removed. No adopter action required.
+- `convex/deviceActivity.ts` — Screen-time reader with first-party attendance records removed, so absent days keep the bell-schedule split. No adopter action required.
+- `convex/eodCheckin.ts` — End-of-day check-in with first-party attendance records removed, so absent days keep the bell-schedule split. No adopter action required.
 - `convex/externalApps.ts` — External-app catalog. Private, provider-specific registration removed; the rest is published as-is.
 - `convex/http.ts` — HTTP routes with private endpoints removed. Optional-integration routes stay off until their environment variables are set.
 - `convex/improvementTraces.ts` — Improvement-trace sources. Private trace sources removed; the rest is published as-is.
 - `convex/institutions.ts` — Default-institution seed neutralized to a generic primary. Create institutions with institutions:ensureDefaults (see the external entry); identity lives in the brand and prompt-profile files.
 - `convex/lib/__tests__/deviceOpsTools.test.ts` — Device-tool gating test without the primary school's admissions check-in link tools. No adopter action required.
 - `convex/lib/aideTools.ts` — Staff-aide tools. Private, deployment-specific tools were removed; the rest is published as-is.
+- `convex/lib/badgeAward.ts` — Badge minting with the private art-room wall teaser removed. No adopter action required.
 - `convex/lib/cascade.ts` — Scholar and institution deletion cascades. Private-table entries removed; the rest is published as-is.
 - `convex/lib/customAppTools.ts` — Custom-app tools. Private sections removed; the rest is published as-is.
 - `convex/lib/deviceAppAccess.ts` — Managed-app display names with the primary school's own check-in kiosk app removed. No adopter action required.
@@ -558,11 +567,13 @@ Set these deployment-specific items before you rely on the related features.
 - `convex/lib/staticRouteSegments.ts` — Bug-report route words with the primary school's private display route removed. No adopter action required.
 - `convex/lib/storageReferences.ts` — Storage-reference check with the private tables removed. No adopter action required.
 - `convex/lib/toolLabels.ts` — Tool-activity labels with the private signage-panel labels removed. No adopter action required.
+- `convex/lib/tutorTurnJudge.ts` — The per-turn tutor judge rubric, with the school's axiom wording neutralized to a generic phrase. No adopter action required.
 - `convex/managedDeviceClaims.ts` — Managed device roster with private status fields removed. No adopter action required.
 - `convex/mcp.ts` — MCP connector functions with the private admissions tools removed. No adopter action required.
 - `convex/metaPrompts.ts` — Code-explorer repository URL neutralized to the public repository. No adopter action required.
 - `convex/parents.ts` — Parent portal reads. The guardian-forms list is removed from the Records tab query; the rest is published as-is.
 - `convex/practiceDigest.ts` — Practice digest. A private weekly quality-pulse path removed; the rest is published as-is.
+- `convex/readingWriting.ts` — Reading & writing evidence for the parent tab and the aides. The phonics-app summary (a private partner integration) is removed; the new-words reads are published as-is.
 - `convex/schema.ts` — Data-model source of truth with a few private-feature tables removed. No adopter action required.
 - `convex/scholarApps.ts` — Scholar-app wiring. A private-deployment branch removed; the rest is published as-is.
 - `convex/scholarHealthRecords.ts` — Health-records feature. Published and functional; no deployment configuration required.

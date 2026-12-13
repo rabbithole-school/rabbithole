@@ -770,6 +770,7 @@ describe("deviceActivity.dailyUsage — where the time went", () => {
       role: "user" | "assistant";
       at: number;
       byStaff?: true;
+      thread?: "tutor";
     }[] = [
       // Ask at 10:05, reply at 10:05:30 → 10:04 to 10:06:30 (2.5 min).
       { sessionId: builderSessionId, role: "user", at: local(TUESDAY, 10 * 60 + 5) },
@@ -777,6 +778,14 @@ describe("deviceActivity.dailyUsage — where the time went", () => {
         sessionId: builderSessionId,
         role: "assistant",
         at: local(TUESDAY, 10 * 60 + 5) + 30_000,
+      },
+      // A Play-mode chat with the tutor in the app's own session is playing,
+      // not building (lib/appTime.ts).
+      {
+        sessionId: builderSessionId,
+        role: "user",
+        at: local(TUESDAY, 10 * 60 + 10),
+        thread: "tutor",
       },
       // A turn in a DIFFERENT session never vouches for this app.
       { sessionId: tutorSessionId, role: "user", at: local(TUESDAY, 10 * 60 + 12) },
@@ -807,6 +816,7 @@ describe("deviceActivity.dailyUsage — where the time went", () => {
           content: "fixture",
           flagged: false,
           ...(message.byStaff ? { byStaff: true } : {}),
+          ...(message.thread ? { thread: message.thread } : {}),
         }),
       );
     }

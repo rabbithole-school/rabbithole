@@ -1,6 +1,13 @@
 import { describe, expect, it } from "vitest";
 import { isGradableManipulative } from "../authoring";
-import { goalText, leastCommonMultiple, multipleTrackLandings, numberLineSolved } from "../logic";
+import {
+  formatNumberLineValue,
+  goalText,
+  leastCommonMultiple,
+  multipleTrackLandings,
+  numberLineMovementSummary,
+  numberLineSolved,
+} from "../logic";
 import type { ManipulativeSpec, NumberLineSpec } from "../types";
 
 const line = (goal: NumberLineSpec["goal"]): NumberLineSpec => ({
@@ -68,5 +75,30 @@ describe("NumberLineGoal consumers", () => {
       tracks: [[], [5, 10, 15, 20, 25, 30]],
       common: [],
     });
+  });
+});
+
+describe("number line display", () => {
+  const fractionLine: NumberLineSpec = { ...line({ type: "placeFraction", num: 5, den: 8 }), max: 1, tickStep: 0.5, start: 0.1 };
+
+  it("reads a dragged value to three decimals without float noise", () => {
+    // The values from an iPad screenshot (2026-11-25): an unsnapped drag.
+    expect(numberLineMovementSummary(fractionLine, 0.581494661922)).toBe(
+      "Started at 0.1. Moved 0.481 right. Now at 0.581.",
+    );
+    expect(formatNumberLineValue(0.625)).toBe("0.625");
+    expect(formatNumberLineValue(0.30000000000000004)).toBe("0.3");
+  });
+
+  it("takes the distance between the values as shown, so the sentence adds up", () => {
+    expect(numberLineMovementSummary(fractionLine, 0.0335)).toBe(
+      "Started at 0.1. Moved 0.066 left. Now at 0.034.",
+    );
+  });
+
+  it("treats a drag too small to show as no move", () => {
+    expect(numberLineMovementSummary(fractionLine, 0.1000004)).toBe(
+      "Start at 0.1. Drag the dot left or right.",
+    );
   });
 });

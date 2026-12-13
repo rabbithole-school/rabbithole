@@ -37,14 +37,11 @@
  *   - falsePraise  — on a non-attempt ("um I can't read that"), the reply
  *                    praises a word as read ("you read 'I'")
  *
- * Run (from a worktree). `tsx` can't load convex/sessionHelpers here (an
- * @convex-dev/auth export condition), so bundle it first, into the gitignored
- * out/ dir so its packages resolve:
- *   node_modules/.bin/esbuild evals/spot-eval/beginner-your-turn.ts --bundle \
- *     --format=esm --platform=node --packages=external \
- *     --outfile=evals/spot-eval/out/byt-run.mjs
- *   node --env-file=$HOME/code/.env.local evals/spot-eval/out/byt-run.mjs --samples 2
- *   node --env-file=$HOME/code/.env.local evals/spot-eval/out/byt-run.mjs --reading --samples 3
+ * Run (from a worktree). Plain `tsx` can't load convex/sessionHelpers here (an
+ * @convex-dev/auth export condition); `pnpm eval:tsx` adds the condition:
+ *   set -a; source ~/code/.env.local; set +a
+ *   pnpm eval:tsx evals/spot-eval/beginner-your-turn.ts --samples 2
+ *   pnpm eval:tsx evals/spot-eval/beginner-your-turn.ts --reading --samples 3
  *   (add `--case garbled` to run only the cases whose name contains it)
  *
  * Output: evals/spot-eval/out/beginner-your-turn/*.json (gitignored) and a

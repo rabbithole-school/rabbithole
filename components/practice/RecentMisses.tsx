@@ -3,10 +3,9 @@
 /**
  * The ONE canonical rendering of a teacher-only "recent misses" card — the
  * missed problem's snapshotted stem, what the scholar wrote vs. the expected
- * answer, the classified error-pattern phrasing (if any), and the retained
- * scratchpad working (if any). Reuses NodeDrawer's existing white-card visual
- * vocabulary — the raw per-instance evidence card, distinct from the yellow
- * aggregate-flag callout — rather than inventing a new one (necessity bar).
+ * answer, and the retained scratchpad working (if any). Reuses NodeDrawer's
+ * existing white-card visual vocabulary — the raw per-instance evidence
+ * card — rather than inventing a new one (necessity bar).
  *
  * This subsumes what used to be two independently-implemented "their working"
  * (image-only) cards — one inline in `NodeDrawer`, one as `ReportSkillWorking`
@@ -32,7 +31,6 @@ export type RecentMiss = {
   answerText?: string;
   expectedAnswer?: string;
   workImageUrl?: string;
-  errorPattern?: string;
 };
 
 function formatMissDate(at: number): string {
@@ -94,11 +92,6 @@ export function RecentMissEntry({
           {miss.answerText && <>Wrote <b><FractionText value={miss.answerText} inline fontSize={12} color="inherit" align="left" /></b></>}
           {miss.answerText && miss.expectedAnswer && " · "}
           {miss.expectedAnswer && <>Expected <b><FractionText value={miss.expectedAnswer} inline fontSize={12} color="inherit" align="left" /></b></>}
-        </Text>
-      )}
-      {miss.errorPattern && (
-        <Text fontSize="xs" color="charcoal.500" mt={1} lineHeight="1.5">
-          {miss.errorPattern}
         </Text>
       )}
       {miss.workImageUrl && (

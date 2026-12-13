@@ -1,5 +1,10 @@
 import { describe, expect, test } from "vitest";
-import { appListItems, type SortableCatalogRow } from "./appListOrder";
+import {
+  appListItems,
+  sortByPlaying,
+  sortCatalog,
+  type SortableCatalogRow,
+} from "./appListOrder";
 
 type Row = SortableCatalogRow;
 
@@ -61,5 +66,77 @@ describe("appListItems", () => {
       "c:Custom never re-edited",
       "s:kept in server order",
     ]);
+  });
+});
+
+describe("sortByPlaying", () => {
+  type App = { id: string };
+  const apps = (...ids: string[]): App[] => ids.map((id) => ({ id }));
+  const ids = (list: App[]) => list.map((a) => a.id);
+  const MIN = 60_000;
+
+  test("most playing time first, then most building time", () => {
+    const times: Record<string, { buildingMs: number; playingMs: number }> = {
+      a: { buildingMs: 50 * MIN, playingMs: 5 * MIN },
+      b: { buildingMs: 0, playingMs: 40 * MIN },
+      c: { buildingMs: 9 * MIN, playingMs: 5 * MIN },
+    };
+    expect(
+      ids(sortByPlaying(apps("a", "b", "c"), (x) => times[x.id], () => 0)),
+    ).toEqual(["b", "a", "c"]);
+  });
+
+  test("a row still loading stands in at its on-screen time, and only moves down", () => {
+    const loaded = { b: { buildingMs: 0, playingMs: 20 * MIN } };
+    const onScreen: Record<string, number> = { a: 30 * MIN, b: 25 * MIN };
+    expect(
+      ids(
+        sortByPlaying(
+          apps("a", "b"),
+          (x) => loaded[x.id as "b"],
+          (x) => onScreen[x.id] ?? 0,
+        ),
+      ),
+    ).toEqual(["a", "b"]);
+    // a's real time lands: 30 min on screen, 25 of them building.
+    const landed = { ...loaded, a: { buildingMs: 25 * MIN, playingMs: 5 * MIN } };
+    expect(
+      ids(
+        sortByPlaying(
+          apps("a", "b"),
+          (x) => landed[x.id as "a" | "b"],
+          (x) => onScreen[x.id] ?? 0,
+        ),
+      ),
+    ).toEqual(["b", "a"]);
+  });
+
+  test("apps with no time keep the walk's order, so Show more appends", () => {
+    const times: Record<string, { buildingMs: number; playingMs: number }> = {
+      played: { buildingMs: 0, playingMs: MIN },
+    };
+    const zero = { buildingMs: 0, playingMs: 0 };
+    const first = ids(
+      sortByPlaying(
+        apps("new", "played", "older"),
+        (x) => times[x.id] ?? zero,
+        () => 0,
+      ),
+    );
+    expect(first).toEqual(["played", "new", "older"]);
+    const more = ids(
+      sortByPlaying(
+        apps("new", "played", "older", "oldest"),
+        (x) => times[x.id] ?? zero,
+        () => 0,
+      ),
+    );
+    expect(more).toEqual([...first, "oldest"]);
+  });
+
+  test("catalog apps record no play time, so Most played keeps them A–Z", () => {
+    expect(
+      sortCatalog([row("Zoo"), row("abacus")], "played").map((r) => r.name),
+    ).toEqual(["abacus", "Zoo"]);
   });
 });

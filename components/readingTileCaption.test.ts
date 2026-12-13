@@ -4,8 +4,7 @@ import { readingTileCaption } from "./readingTileCaption";
 describe("readingTileCaption", () => {
   test("reads 'Not set yet' with no level and no history — the FTUE-H-03 repro", () => {
     // Before this fix: an empty reading tile showed "—" / "current", which
-    // captions a blank value and reads as a stray word next to the
-    // Engagement tile's clearer empty state.
+    // captions a blank value.
     expect(readingTileCaption({ readingLevel: null, historyLength: 0 })).toBe("Not set yet");
   });
 

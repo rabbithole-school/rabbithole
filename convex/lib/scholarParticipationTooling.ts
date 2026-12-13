@@ -27,7 +27,7 @@
 // or holds managed hardware is real data; they carry
 // `extendedEducation: true` so the model can see the standing.
 
-import { isProgramGuest } from "./enrollmentStanding";
+import { isProgramGuest, isVisitor } from "./enrollmentStanding";
 import type { EnrollmentStanding } from "./enrollmentStanding";
 
 /**
@@ -51,10 +51,15 @@ export const INCLUDE_EXTENDED_EDUCATION_PROP = {
  * enrolled rows, keeping the common case byte-identical to before).
  * Typed as an optional prop — not a union — so spreading it keeps the
  * row a single shape and consumers never need widening casts.
+ *
+ * A visitor's row carries `visitor: true` instead. Visitors stay in
+ * enumerations (they sit in a regular class for the day), so the tag is
+ * how the model learns the child is visiting, not enrolled.
  */
 export function extendedEducationTag(scholar: {
   enrollmentStanding?: EnrollmentStanding | null;
-}): { extendedEducation?: true } {
+}): { extendedEducation?: true; visitor?: true } {
+  if (isVisitor(scholar)) return { visitor: true };
   return isProgramGuest({
     enrollmentStanding: scholar.enrollmentStanding ?? undefined,
   })

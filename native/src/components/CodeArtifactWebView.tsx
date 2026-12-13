@@ -47,13 +47,15 @@ import {
   View,
   type ViewStyle,
 } from "react-native";
-import { useAction, useMutation, useQuery } from "convex/react";
+import { useAction, useMutation } from "convex/react";
 import { ConvexError } from "convex/values";
 import WebView from "react-native-webview";
 
 import { api, type Id } from "@/lib/convex";
+import { useContainedQueryHoldingLast } from "@/hooks/useContainedQuery";
 import { AppPlaySessionTracker } from "@/hooks/useAppPlaySession";
 import { AppLoadingSkeleton } from "@/components/AppLoadingSkeleton";
+import { EmptyState } from "@/components/ui/EmptyState";
 import { createAppPlayInteractionSource } from "../../vendor/shared/appPlaySession";
 import {
   collectAppSnapshotConsoleLines,
@@ -489,6 +491,9 @@ export const CodeArtifactWebView = forwardRef<
       actions?: AppActionRegistration[];
     }) => {
       if (sessionArtifactId !== null) {
+        // Only the session's owner may write its state; a teacher's view
+        // would be refused with `Forbidden`.
+        if (!appAiEnabled) return;
         await updateSessionAppState({
           artifactId: sessionArtifactId,
           ...update,
@@ -543,6 +548,7 @@ export const CodeArtifactWebView = forwardRef<
       await write;
     },
     [
+      appAiEnabled,
       customAppStateKey,
       customAppStateUserId,
       customAppToken,
@@ -764,11 +770,20 @@ export const CodeArtifactWebView = forwardRef<
         : `${appStateIdentity}:${hashContent(sourceHtml)}`,
     [appStateIdentity, sourceHtml],
   );
-  const sessionAppState = useQuery(
+  // Contained: ExternalAppHost mounts this view at the app root and keeps it
+  // mounted, outside every screen's error boundary, so a plain useQuery would
+  // rethrow a failed read and abort the app. While a read is failing, the last
+  // state for the SAME artifact or app stands; with none, it reads as still
+  // loading (undefined), never as "no saved state" (null), so nothing is
+  // initialised from or written over an empty state that is really an error.
+  // A failure with nothing held shows "This app couldn't load" over the page
+  // (below) instead of waiting forever: Convex won't re-run a failed query on
+  // its own, and here no screen boundary offers a way out.
+  const sessionAppStateRead = useContainedQueryHoldingLast(
     api.appStates.getSessionState,
     sessionArtifactId !== null ? { artifactId: sessionArtifactId } : "skip",
   );
-  const customAppState = useQuery(
+  const customAppStateRead = useContainedQueryHoldingLast(
     api.appStates.getCustomAppState,
     customAppToken !== null &&
       customAppStateUserId !== null &&
@@ -780,8 +795,11 @@ export const CodeArtifactWebView = forwardRef<
         }
       : "skip",
   );
-  const appState =
-    sessionArtifactId !== null ? sessionAppState : customAppState;
+  const appStateRead =
+    sessionArtifactId !== null ? sessionAppStateRead : customAppStateRead;
+  const appState = appStateRead.data;
+  const appStateLoadFailed =
+    appStateRead.error !== undefined && appState === undefined;
   useEffect(() => {
     appStateSnapshotRef.current = appState;
   }, [appState]);
@@ -1241,6 +1259,22 @@ export const CodeArtifactWebView = forwardRef<
         injectedJavaScriptBeforeContentLoaded={NO_ZOOM_SCRIPT}
         allowsBackForwardNavigationGestures={false}
       />
+      {/* Over the page, which stays loaded and is still waiting for its
+          init, so Try again only re-runs the read and the page starts as soon
+          as an answer lands. */}
+      {appStateLoadFailed && (
+        <View style={[StyleSheet.absoluteFill, styles.loadFailed]}>
+          <EmptyState
+            title="This app couldn't load"
+            hint="Something went wrong on our end."
+            cta={{
+              label: "Try again",
+              onPress: appStateRead.retry,
+              primary: true,
+            }}
+          />
+        </View>
+      )}
     </View>
   );
 });
@@ -1264,4 +1298,9 @@ const NO_ZOOM_SCRIPT = `(function(){
 const styles = StyleSheet.create({
   captureSurface: { flex: 1, backgroundColor: "#ffffff" },
   webView: { flex: 1, backgroundColor: "#ffffff" },
+  loadFailed: {
+    alignItems: "center",
+    justifyContent: "center",
+    backgroundColor: "#ffffff",
+  },
 });

@@ -1,7 +1,7 @@
 // The MISSION of a session (TRA-519 B1/B5/B6): what this session's one job is,
 // and what steers the tutor's help. One pure derivation shared by prompt
-// assembly, the park-tool offer, the off-mission alert and free play, so they
-// can never disagree about which sessions have a mission.
+// assembly, the park-tool offer and free play, so they can never disagree
+// about which sessions have a mission.
 //
 // Vocabulary:
 //   • A mission is the scholar-facing name for the activity's existing
@@ -19,6 +19,7 @@
 import { isAppActivity } from "../../shared/appSurface";
 import { SCHOLAR_LED_APP_BUILDING } from "../../shared/missionCopy";
 import { isUnansweredOrDeclinedProposal } from "./questApproval";
+import { resolveBuildContract, type BuildContract } from "./buildContract";
 
 export type MissionActivity = {
   _id?: string;
@@ -27,11 +28,7 @@ export type MissionActivity = {
   appActivity?: boolean | null;
   deliverable?: { kind?: string | null } | null;
   advanceRubric?: unknown;
-  buildContract?: {
-    invariants: string[];
-    freedoms: string[];
-    gate?: string;
-  } | null;
+  buildContract?: BuildContract | null;
 };
 
 export type MissionSession = {
@@ -54,8 +51,17 @@ export type SessionMission = {
    *  the open mission line scholars see, and may be empty. */
   gate: string;
   freedoms: string[];
-  /** App activities only; [] otherwise. */
+  /** App activities only; [] otherwise. On a world-shape app these are what
+   *  stays real. */
   invariants: string[];
+  /** World-shape app only (lib/buildContract.ts): what the app is a model
+   *  of. `resolveSessionMission` always sets it (null for every other
+   *  mission); optional so hand-built fixtures of the mission shape still fit. */
+  world?: string | null;
+  /** World-shape app only: the one open question scholars see. */
+  question?: string | null;
+  /** World-shape app only: the teacher's own limits; [] otherwise. */
+  limits?: string[];
   /** The scholar's own Quest mission line, when the unit has one. */
   questLine: string | null;
   /** The session is in the scholar's own Quest (a scholar-authored unit). Its
@@ -186,6 +192,7 @@ export function resolveSessionMission(
         gate: unit.mission.gate.trim(),
         freedoms: [],
         invariants: [],
+        ...noWorld(),
         questLine,
         ownQuest: true,
         unlocksBuild: opts.unlocksBuild ?? null,
@@ -201,13 +208,22 @@ export function resolveSessionMission(
     // model; nothing in it holds a build back. With no contract the line is
     // empty, but the app still resolves a mission so its builder keeps the
     // safeguards and tools that ride on one (weapons, honesty, provocations,
-    // experiments, park_idea).
+    // experiments, park_idea). A world-shape contract adds its world,
+    // question and limits; its truths ride in `invariants` as before.
     const ownQuest = isQuestUnit(unit);
+    const resolved = resolveBuildContract(contract);
     return {
       source: contract ? "authored" : "default",
       gate: authoredGate || unit?.mission?.gate?.trim() || "",
       freedoms: contract?.freedoms ?? [],
       invariants: contract?.invariants ?? [],
+      ...(resolved?.shape === "world"
+        ? {
+            world: resolved.world,
+            question: resolved.question || null,
+            limits: resolved.limits,
+          }
+        : noWorld()),
       questLine,
       ownQuest,
       unlocksBuild: null,
@@ -221,11 +237,17 @@ export function resolveSessionMission(
     gate: authoredGate || fallback,
     freedoms: contract?.freedoms ?? [],
     invariants: [],
+    ...noWorld(),
     questLine,
     ownQuest: isQuestUnit(unit),
     unlocksBuild: opts.unlocksBuild ?? null,
     buildStepOpen: opts.buildStepOpen === true,
   };
+}
+
+/** The world fields of a mission that has no world. */
+function noWorld(): { world: null; question: null; limits: string[] } {
+  return { world: null, question: null, limits: [] };
 }
 
 // ── B6: learn before you build ───────────────────────────────────────────

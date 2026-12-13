@@ -171,9 +171,37 @@ async function resolveActivityMeta(
 // ─── Default cast ────────────────────────────────────────────────────
 
 /**
+ * Whether a stored profile is exactly this DEFAULT_CAST member, in every field
+ * the sim reads. Matching on content, not just name, is what lets a rebuilt
+ * default cast reach teachers whose copies predate it.
+ */
+function isSameCastMember(
+  row: Doc<"syntheticScholarProfiles">,
+  member: (typeof DEFAULT_CAST)[number],
+): boolean {
+  const a = row.misconception;
+  const b = member.misconception;
+  return (
+    row.name === member.name &&
+    row.readingLevel === member.readingLevel &&
+    row.dossier === member.dossier &&
+    row.traits.length === member.traits.length &&
+    row.traits.every((t, i) => t === member.traits[i]) &&
+    (row.archetype ?? null) === (member.archetype ?? null) &&
+    (row.grade ?? null) === (member.grade ?? null) &&
+    (row.backstory ?? null) === (member.backstory ?? null) &&
+    (a?.pattern ?? null) === (b?.pattern ?? null) &&
+    (a?.skillKey ?? null) === (b?.skillKey ?? null) &&
+    (a?.note ?? null) === (b?.note ?? null)
+  );
+}
+
+/**
  * Resolve the owner's reusable copies of the DEFAULT_CAST, creating any
- * that don't exist yet (idempotent by owner+name). Used when a teacher
- * kicks off without picking a cast.
+ * that don't exist yet (idempotent by owner + content). Used when a teacher
+ * kicks off without picking a cast. When DEFAULT_CAST changes, the next
+ * kickoff inserts fresh rows and leaves the old ones in place, so earlier
+ * experiments keep pointing at the profiles they actually ran.
  */
 async function ensureDefaultCast(
   ctx: MutationCtx,
@@ -185,7 +213,7 @@ async function ensureDefaultCast(
     .collect();
   const ids: Id<"syntheticScholarProfiles">[] = [];
   for (const member of DEFAULT_CAST) {
-    const match = existing.find((p) => p.name === member.name);
+    const match = existing.find((p) => isSameCastMember(p, member));
     if (match) {
       ids.push(match._id);
     } else {
@@ -198,6 +226,8 @@ async function ensureDefaultCast(
           traits: member.traits,
           archetype: member.archetype,
           misconception: member.misconception,
+          grade: member.grade,
+          backstory: member.backstory,
         }),
       );
     }
@@ -750,6 +780,8 @@ export const getRunInput = internalQuery({
         traits: p.traits,
         archetype: p.archetype ?? null,
         misconception: p.misconception ?? null,
+        grade: p.grade ?? null,
+        backstory: p.backstory ?? null,
       });
     }
     const expectedCastCount = exp.config.castProfileIds.length;
@@ -813,6 +845,10 @@ export const assemblePromptsForVariant = internalQuery({
         traits: p.traits,
         archetype: p.archetype ?? null,
         misconception: p.misconception ?? null,
+        // Kid-only fields: the sim kid gets them; assembleTutorPrompt reads
+        // only readingLevel, name and dossier, so the tutor never does.
+        grade: p.grade ?? null,
+        backstory: p.backstory ?? null,
         firstTurnPrompt: assembleTutorPrompt(p, activity, true),
         laterPrompt: assembleTutorPrompt(p, activity, false),
       });

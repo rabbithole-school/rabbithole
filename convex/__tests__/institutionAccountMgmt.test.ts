@@ -183,7 +183,7 @@ describe("createInstitutionStaff — school_admin only, institution-stamped", ()
 // ── enrollment links — the grant matrix ────────────────────────────────
 
 describe("enrollment links honor the grant matrix", () => {
-  test("operations staff CAN issue a parent enroll link", async () => {
+  test("operations staff CANNOT be handed a parent enroll link (they email an invite instead)", async () => {
     const t = convexTest(schema, modules);
     const { moli } = await seedInstitutions(t);
     const reg = await seedOperationsStaff(t, "reg", moli);
@@ -191,10 +191,9 @@ describe("enrollment links honor the grant matrix", () => {
     const scholar = await seedUser(t, "scholar", "s1", moli);
     await linkParentToScholar(t, parent, scholar, reg);
     const asReg = await withUser(t, reg);
-    const res = await asReg.mutation(api.enrollment.issueParentEnrollLink, {
-      parentId: parent,
-    });
-    expect(res.path).toContain("/enroll?token=");
+    await expect(
+      asReg.mutation(api.enrollment.issueParentEnrollLink, { parentId: parent }),
+    ).rejects.toThrow(/teacher or school admin who can see/);
   });
 
   test("operations staff CANNOT issue a parent link across institutions", async () => {

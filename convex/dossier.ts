@@ -1,3 +1,4 @@
+import { portfolioWorkTime } from "./lib/scanWorkDate";
 import { v } from "convex/values";
 import { internalQuery, internalMutation } from "./_generated/server";
 import { authedQuery, authedMutation } from "./lib/customFunctions";
@@ -57,7 +58,7 @@ export const learnerStatementsForTeacher = authedQuery({
         sourceItemId: item._id,
         sourceLabel: item.label || item.documentHeading || item.title,
         statements: item.learnerStatements,
-        createdAt: item._creationTime,
+        createdAt: portfolioWorkTime(item),
       });
     }
     return entries
@@ -155,12 +156,13 @@ export const interestsForTeacher = authedQuery({
     const isTeacher = requireTeacherOrSelf(ctx.user, args.scholarId);
     if (isTeacher) await requireActiveScholarAccess(ctx, ctx.user, args.scholarId);
 
-    // A scholar reading their own row gets the same projection a parent does:
-    // no menu picks, no dates, no session ids, no observer bookkeeping.
+    // A scholar reading their own row gets the "self" projection: no menu
+    // picks, no dates, no session ids, no observer bookkeeping. Parents never
+    // reach this query (requireTeacherOrSelf).
     return await readScholarInterests(
       ctx,
       args.scholarId,
-      isTeacher ? "teacher" : "parent",
+      isTeacher ? "teacher" : "self",
     );
   },
 });

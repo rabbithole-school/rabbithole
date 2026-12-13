@@ -2,7 +2,6 @@
 // are kept wired up; which ones are actually reachable is a separate list.
 export const PARENT_KNOWN_TABS = [
   "home",
-  "progress",
   "portfolio",
   "reports",
   "messages",
@@ -11,18 +10,19 @@ export const PARENT_KNOWN_TABS = [
   "homework",
   "calendar",
   "bunnypad",
+  "reading",
 ] as const;
 
 // The always-visible tabs, in nav order. Home is first, so the portal opens
 // on it; Records is last, since families visit it a few times a year
-// (Andy's call on the parent portal decision board, 2026-11-18). Progress
-// remains hidden until it is ready.
+// (Andy's call on the parent portal decision board, 2026-11-18).
 export const PARENT_VISIBLE_TABS = [
   "home",
   "portfolio",
   // End-of-term reports a teacher published (TRA-728).
   "reports",
   "math",
+  "reading",
   "homework",
   "calendar",
   "messages",
@@ -56,6 +56,7 @@ export function parentPortalMode({
 // subtab). The URL slug stays "math".
 export const PARENT_TAB_LABELS: Partial<Record<ParentTab, string>> = {
   math: "Math Skills",
+  reading: "Reading & writing",
   bunnypad: "BunnyPad",
   admissions: "Admissions",
 };

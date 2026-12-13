@@ -96,7 +96,9 @@ export async function isQuestUnitForScholar(
 
 /**
  * The canonical quest lifecycle. §4 of the design doc:
- *   offered   → an un-launched, non-terminal seed offer points at the unit.
+ *   offered   → an un-launched, non-terminal seed offer points at the unit,
+ *               or a Quest from the rebuild (`units.questApproval`) that is
+ *               approved but not begun: no session on it yet.
  *   active    → a live (plate-visible) session on the pair.
  *   finished  → the unit's completion badge is earned, or all activities done.
  *   retracted → the (scholar-owned) unit is deactivated; gone from every read.
@@ -127,6 +129,14 @@ export interface QuestFacts {
   badgeEarned: boolean;
   /** A pending/active seed points at the unit for this scholar (an open offer). */
   hasNonTerminalSeedOffer: boolean;
+  /**
+   * A Quest from the rebuild (`units.questApproval`, TRA-685/696) in state
+   * "approved": a teacher approved the scholar's proposal, or the scholar
+   * accepted a teacher's offer. With no live session yet it is waiting to
+   * launch, the way an open seed offer is, so it reads "offered" rather than
+   * "dormant" (which means a bare unit nobody is waiting on).
+   */
+  awaitingStart?: boolean;
   /** The unit has ≥1 online activity and every one is complete for the scholar. */
   allActivitiesComplete: boolean;
 }
@@ -164,7 +174,9 @@ export function deriveQuestState(facts: QuestFacts): DerivedQuestState {
     return { state: "finished" };
   }
   if (facts.hasLiveSession) return { state: "active" };
-  if (facts.hasNonTerminalSeedOffer) return { state: "offered" };
+  if (facts.hasNonTerminalSeedOffer || facts.awaitingStart) {
+    return { state: "offered" };
+  }
   return { state: "dormant" };
 }
 
@@ -386,8 +398,18 @@ export async function questsForScholar(
       const rawSessions = sessionsByUnit.get(uk) ?? [];
       const hasRawSession = rawSessions.length > 0;
       const badgeEarned = badgedUnitIds.has(uk);
-      const offeredAt = offeredAtByUnit.get(uk) ?? null;
-      const hasNonTerminalSeedOffer = offeredAt != null;
+      const seedOfferedAt = offeredAtByUnit.get(uk) ?? null;
+      const hasNonTerminalSeedOffer = seedOfferedAt != null;
+      // A rebuild Quest that is approved waits for its first session; its
+      // "offered" moment is the teacher's offer, or for the scholar's own
+      // proposal when they proposed it (the board says "drafted" then).
+      const approval = unit.questApproval;
+      const awaitingStart = approval?.state === "approved";
+      const offeredAt =
+        seedOfferedAt ??
+        (awaitingStart
+          ? (approval?.offeredAt ?? approval?.proposedAt ?? null)
+          : null);
 
       // Canonical quest progress (lib/scholarReads) — reads the same
       // assignment-blind completion ledger as the unit badge (no assignmentId
@@ -437,6 +459,7 @@ export async function questsForScholar(
         hasLiveSession,
         badgeEarned,
         hasNonTerminalSeedOffer,
+        awaitingStart,
         allActivitiesComplete,
       }).state;
 
@@ -446,14 +469,19 @@ export async function questsForScholar(
         .query("lessons")
         .withIndex("by_unit", (q) => q.eq("unitId", unit._id))
         .collect();
-      const unitIsDraft = isStructurallyDraft(
-        {
-          bigIdea: unit.bigIdea,
-          essentialQuestions: granuleTexts(unit.essentialQuestions),
-          enduringUnderstandings: granuleTexts(unit.enduringUnderstandings),
-        },
-        lessons.map((l) => ({ strand: l.strand, systemPrompt: l.systemPrompt })),
-      );
+      // A Quest from the rebuild is one thing the scholar makes, never
+      // designed curriculum, so a big idea or essential questions it lacks
+      // don't make it a Draft.
+      const unitIsDraft = unit.questApproval
+        ? false
+        : isStructurallyDraft(
+            {
+              bigIdea: unit.bigIdea,
+              essentialQuestions: granuleTexts(unit.essentialQuestions),
+              enduringUnderstandings: granuleTexts(unit.enduringUnderstandings),
+            },
+            lessons.map((l) => ({ strand: l.strand, systemPrompt: l.systemPrompt })),
+          );
 
       return {
         unitId: unit._id,
@@ -575,6 +603,7 @@ export async function questFactsForPair(
     hasLiveSession,
     badgeEarned,
     hasNonTerminalSeedOffer,
+    awaitingStart: unit.questApproval?.state === "approved",
     allActivitiesComplete,
   };
 }

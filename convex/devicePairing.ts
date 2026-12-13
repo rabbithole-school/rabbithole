@@ -84,7 +84,7 @@ import { getAuthSessionId } from "@convex-dev/auth/server";
 import { sha256Hex } from "./lib/oauthCrypto";
 import { resolveInstitutionLens, scholarInLens } from "./lib/institutionLens";
 import { ROLES } from "./lib/roles";
-import { isEnrolledScholar, isWithdrawn } from "./lib/enrollmentStanding";
+import { isProgramGuest, isWithdrawn } from "./lib/enrollmentStanding";
 import type { Doc, Id } from "./_generated/dataModel";
 import {
   unassignedManagedClaimPatch,
@@ -971,7 +971,8 @@ export const revokeDeviceSession = authedMutation({
  * Enrolled-only by default: Extended Education (program-guest) scholars usually
  * don't have their own paired devices (they use shared capture stations), so
  * they're excluded unless a caller explicitly opts in — matching the
- * roster-wide standard (users.listScholars). `enrollmentStanding` is still
+ * roster-wide standard (users.listScholars). A visitor is listed: a visiting
+ * child is handed a BunnyPad for their visit day. `enrollmentStanding` is still
  * returned so a guest-inclusive caller can label them.
  */
 export const listPairableScholars = authedQuery({
@@ -999,7 +1000,7 @@ export const listPairableScholars = authedQuery({
     for (const s of scholars) {
       if (
         !isWithdrawn(s) &&
-        (args.includeProgramGuests === true || isEnrolledScholar(s)) &&
+        (args.includeProgramGuests === true || !isProgramGuest(s)) &&
         (await scholarInLens(ctx, lens, s))
       ) {
         inLens.push(s);

@@ -326,6 +326,56 @@ describe("comingUpForSelf", () => {
     expect(after.groups.map((g) => g.dayKey)).toEqual(["2026-08-26"]);
   });
 
+  test("the answer holds for the whole institution-local day, and rollsAt is when it ends", async () => {
+    // The cards keep sending one `now` until `rollsAt`, so every `now` before
+    // it must give the same answer. Tokyo (UTC+9) keeps the boundary off UTC
+    // midnight.
+    const t = convexTest(schema, modules);
+    const { scholarId, teacherId, unitId, lessonId } = await seedWorld(t, {
+      timeZone: "Asia/Tokyo",
+    });
+    const planned = await makeActivity(t, lessonId, "Thursday class work");
+    await seedAssignment(t, {
+      teacherId,
+      scholarId,
+      unitId,
+      schedule: [
+        {
+          activityId: planned,
+          mode: "classFocus",
+          startsAt: Date.parse("2026-08-26T01:00:00Z"),
+        },
+      ],
+    });
+    const asScholar = await withUser(t, scholarId);
+
+    // Tue 2026-08-25 00:00 in Tokyo.
+    const tokyoMidnight = Date.parse("2026-08-24T15:00:00Z");
+    // Mon 2026-08-24, 00:01 and 23:59 in Tokyo.
+    const earlyMonday = Date.parse("2026-08-23T15:01:00Z");
+    const lateMonday = tokyoMidnight - 60_000;
+
+    const early = await asScholar.query(api.assignments.comingUpForSelf, {
+      now: earlyMonday,
+      includeWebActivities: true,
+    });
+    const late = await asScholar.query(api.assignments.comingUpForSelf, {
+      now: lateMonday,
+      includeWebActivities: true,
+    });
+
+    expect(early.rollsAt).toBe(tokyoMidnight);
+    expect(early.groups.map((g) => g.dayKey)).toEqual(["2026-08-26"]);
+    expect(late).toEqual(early);
+
+    const tuesday = await asScholar.query(api.assignments.comingUpForSelf, {
+      now: tokyoMidnight,
+      includeWebActivities: true,
+    });
+    expect(tuesday.dayKey).toBe("2026-08-25");
+    expect(tuesday.rollsAt).toBe(tokyoMidnight + 24 * 60 * 60 * 1000);
+  });
+
   test("horizon jumps across a closure longer than 60 days", async () => {
     // Summer break: a single closure row spanning ~13 weeks. A bounded
     // calendar-offset scan (≤60 days) would return a partial/empty horizon; the

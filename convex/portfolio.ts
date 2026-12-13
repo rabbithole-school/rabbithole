@@ -1,4 +1,6 @@
 import { assignmentInstitutionId } from "./lib/assignmentAuthority";
+import { schoolSubjectOptions } from "./lib/classLink";
+import { resolveUnitSubject } from "./lib/unitSubject";
 import { v } from "convex/values";
 import {
   internalMutation,
@@ -23,9 +25,15 @@ import {
   isProcessed,
   needsReview,
   openFields,
+  isHandCuratedSource,
+  staffOnlyWasChosen,
 } from "./lib/portfolioStatus";
 import { deleteMeterTakeRow, markStaffTookOver } from "./lib/decibelMeterTakes";
-import { reconcilePortfolioMaterialization } from "./portfolioMaterialize";
+import {
+  dateOfflineSessionByPages,
+  reconcilePortfolioMaterialization,
+} from "./portfolioMaterialize";
+import { reconsolidateMovedNote } from "./masteryObservations";
 import { clearScanAssessment } from "./portfolioAssess";
 import { maybeScheduleArtifactAssessment } from "./granuleAssessment";
 import {
@@ -58,7 +66,15 @@ import {
   institutionIdInLens,
   type ResolvedInstitutionLens,
 } from "./lib/institutionLens";
-import { timeZoneForScholar } from "./lib/institutionTime";
+import { timeZoneForInstitution, timeZoneForScholar } from "./lib/institutionTime";
+import {
+  earliestWorkDayKey,
+  isDayKey,
+  portfolioWorkTime,
+  resolveWorkDate,
+  workDateForDayKey,
+} from "./lib/scanWorkDate";
+import { dayKeyForTimezone } from "../shared/institutionDay";
 import {
   attributedScholarIds,
 } from "./lib/portfolioAttributions";
@@ -69,6 +85,8 @@ import {
 } from "./lib/schoolMediaConsent";
 import { activityResourceDisplayRows } from "./lib/activityResourceDisplay";
 import { normalizeDocumentHeading } from "./lib/pdfSegments";
+import { plainScanFailureReason } from "./lib/scanFailureReason";
+import { isIngestibleMime } from "./lib/ingestMimes";
 import {
   hasSchoolOperationsAccessAtInstitution,
   schoolOperationsInstitutionIds,
@@ -189,6 +207,43 @@ async function canManageAssignment(
   );
 }
 
+/** The school a scan belongs to: its stamp, else its scholars' school (older
+ *  rows predate the stamp). */
+async function scanInstitutionId(
+  ctx: QueryCtx,
+  item: Doc<"portfolioItems">,
+): Promise<Id<"institutions"> | null> {
+  if (item.institutionId) return item.institutionId;
+  for (const scholarId of await attributedScholarIds(ctx, item)) {
+    const institutionId = (await ctx.db.get(scholarId))?.institutionId;
+    if (institutionId) return institutionId;
+  }
+  return null;
+}
+
+/**
+ * Filing a scan stays inside one school. The caller must reach the scan
+ * (an inbox scan with no scholar yet is checked against their school), may
+ * only use an assignment the filing picker would offer them, and that
+ * assignment must belong to the scan's school.
+ */
+async function requireFilingWithinSchool(
+  ctx: QueryCtx & { user: Doc<"users"> },
+  item: Doc<"portfolioItems">,
+  assignment: Doc<"assignments"> | null,
+) {
+  await requirePortfolioItemAccess(ctx, item);
+  if (!assignment) return;
+  if (!(await canManageAssignment(ctx, assignment))) {
+    throw new Error("Forbidden: that assignment isn't at a school you run");
+  }
+  const assignmentSchool = await assignmentInstitutionId(ctx, assignment);
+  const scanSchool = await scanInstitutionId(ctx, item);
+  if (scanSchool && scanSchool !== assignmentSchool) {
+    throw new Error("That assignment belongs to another school than this scan");
+  }
+}
+
 // How long a thumbnail may sit "pending" before the UI stops showing a spinner
 // and falls back to the file icon. Real generation is sub-second; anything this
 // old means the generate action never completed (e.g. it hit the action time
@@ -226,6 +281,10 @@ function publicView(r: Doc<"portfolioItems">) {
     aiCaption: r.aiCaption,
     documentHeading: r.documentHeading,
     label: r.label,
+    // "" (read, no subject) shows the same as never read: no subject.
+    subject: r.subject || undefined,
+    // The day the work was done; undefined is "Now" (dated by arrival).
+    workDate: r.workDate,
     detectedName: r.detectedName,
     matchStatus: r.matchStatus,
     matchConfidence: r.matchConfidence,
@@ -553,13 +612,27 @@ export const setFamilyVisibility = authedMutation({
     if ((await attributedScholarIds(ctx, item)).length === 0) {
       throw new Error("Assign at least one scholar before sharing");
     }
+    // Sharing a scan that has a scholar and no assignment also files it as
+    // No assignment (Andy, 2026-12-10: such a scan is finished, and shares
+    // like one filed that way). The family portfolio, the scholar's own
+    // portfolio and parent messages read only filed scans, and an unfiled scan
+    // may be a record nobody has sorted yet, so it reaches them only once a
+    // staffer has looked at it and chosen to share.
+    const fileAsNoAssignment =
+      args.familyVisibility === "attributed_families" &&
+      !assignmentResolved(item);
     if (args.familyVisibility === "attributed_families") {
-      const shareableCapture = item.source === "capture_station";
-      if (
-        (!item.assignmentId && !shareableCapture) ||
-        !assignmentResolved(item)
-      ) {
-        throw new Error("File this scan to an assignment before sharing");
+      // A scan still waiting in the inbox for a scholar can't be shared.
+      if (fileAsNoAssignment && needsReview(item)) {
+        throw new Error("Choose a scholar before sharing");
+      }
+      // Filing as No assignment clears the assignment and activity, and with
+      // the activity its deliverable. A scan that has either still needs a
+      // staffer to choose, so ask rather than drop them.
+      if (fileAsNoAssignment && (item.assignmentId || item.activityId)) {
+        throw new Error(
+          "Choose an assignment, or No assignment, before sharing",
+        );
       }
       const scholarIds = await attributedScholarIds(ctx, item);
       const eligibility = await portfolioFamilySharingEligibility(
@@ -571,17 +644,151 @@ export const setFamilyVisibility = authedMutation({
         throw new Error(eligibility.blocker ?? "Family sharing is unavailable.");
       }
     }
+    if (fileAsNoAssignment) {
+      await applyPortfolioItemAssignment(ctx, item, null);
+    }
     await markStaffTookOver(ctx, item);
     await ctx.db.patch(item._id, {
       familyVisibility: args.familyVisibility,
+      familyVisibilitySetAt: Date.now(),
     });
   },
 });
 
 /**
+ * The subjects a scan can be given: its school's class names
+ * (`schoolSubjectOptions`). The upload queue's subject picker. `at` comes from
+ * the client, rounded to the day, so this query never reads the clock.
+ */
+export const subjectOptionsForItem = authedQuery({
+  args: { itemId: v.id("portfolioItems"), at: v.number() },
+  returns: v.array(v.string()),
+  handler: async (ctx, args) => {
+    requireScholarAdmin(ctx);
+    const item = await ctx.db.get(args.itemId);
+    if (!item) return [];
+    await requirePortfolioItemAccess(ctx, item);
+    return await schoolSubjectOptions(
+      ctx,
+      (await scanInstitutionId(ctx, item)) ?? undefined,
+      args.at,
+    );
+  },
+});
+
+/**
+ * Set or clear a scan's subject (portfolioItems.subject): where the family
+ * portfolio groups it when its assignment names none. It must be one of the
+ * school's classes; a near miss ("Mathematics") files under the one class it
+ * fits. Clearing stores "" so a later backfill leaves the choice alone.
+ */
+export const setSubject = authedMutation({
+  args: {
+    itemId: v.id("portfolioItems"),
+    subject: v.union(v.string(), v.null()),
+  },
+  handler: async (ctx, args) => {
+    requireScholarAdmin(ctx);
+    const item = await ctx.db.get(args.itemId);
+    if (!item) throw new Error("Item not found");
+    await requirePortfolioItemAccess(ctx, item);
+    await markStaffTookOver(ctx, item);
+    const given = args.subject?.trim() ?? "";
+    if (!given) {
+      await ctx.db.patch(item._id, { subject: "" });
+      return;
+    }
+    const options = await schoolSubjectOptions(
+      ctx,
+      (await scanInstitutionId(ctx, item)) ?? undefined,
+      Date.now(),
+    );
+    const resolved = resolveUnitSubject(given, options);
+    if (options.length === 0 || resolved.kind !== "ok") {
+      throw new Error(`“${given}” isn't one of the school's subjects`);
+    }
+    await ctx.db.patch(item._id, { subject: resolved.subject });
+  },
+});
+
+/**
+ * Set or clear the day a scan's work was done (portfolioItems.workDate): the
+ * upload queue's Date row. `day` is a school-local day key (YYYY-MM-DD); null
+ * is "Now", dating the work by its arrival again. Notes the observer already
+ * took from the scan move to the new day with it.
+ */
+export const setWorkDate = authedMutation({
+  args: {
+    itemId: v.id("portfolioItems"),
+    day: v.union(v.string(), v.null()),
+  },
+  handler: async (ctx, args) => {
+    requireScholarAdmin(ctx);
+    const item = await ctx.db.get(args.itemId);
+    if (!item) throw new Error("Item not found");
+    await requirePortfolioItemAccess(ctx, item);
+    let workDate: number | undefined;
+    if (args.day !== null) {
+      if (!isDayKey(args.day)) throw new Error(`“${args.day}” isn't a date`);
+      const timeZone = await scanTimeZone(ctx, item);
+      if (args.day > dayKeyForTimezone(Date.now(), timeZone)) {
+        throw new Error("A scan can't be dated after today");
+      }
+      if (args.day < earliestWorkDayKey(dayKeyForTimezone(item._creationTime, timeZone))) {
+        throw new Error("A scan can't be dated more than a year before it came in");
+      }
+      workDate = workDateForDayKey(args.day, timeZone);
+    }
+    await markStaffTookOver(ctx, item);
+    await applyWorkDate(ctx, item, workDate);
+  },
+});
+
+/** The time zone a scan's days are counted in: its school's. */
+async function scanTimeZone(ctx: QueryCtx, item: Doc<"portfolioItems">): Promise<string> {
+  return await timeZoneForInstitution(ctx, (await scanInstitutionId(ctx, item)) ?? undefined);
+}
+
+/**
+ * Set or clear the day a scan's work was done, and move what is dated by it:
+ * the scan's own notes, and the completions and rubric notes of the sessions
+ * it filed into. A deliverable's `submittedAt` stays the hand-in time: rubric
+ * checks use it to tell which submission they read.
+ */
+async function applyWorkDate(
+  ctx: MutationCtx,
+  item: Doc<"portfolioItems">,
+  workDate: number | undefined,
+): Promise<void> {
+  await ctx.db.patch(item._id, { workDate });
+  const at = portfolioWorkTime({ ...item, workDate });
+  for (const note of await ctx.db
+    .query("masteryObservations")
+    .withIndex("by_portfolioItem", (q) => q.eq("portfolioItemId", item._id))
+    .collect()) {
+    await ctx.db.patch(note._id, {
+      observedAt: at,
+      // A fluency reading made with the note moves with it; a teacher's own
+      // reading (setFluency) keeps the time she made it.
+      ...(note.fluencyObservedAt === note.observedAt ? { fluencyObservedAt: at } : {}),
+    });
+    await reconsolidateMovedNote(ctx, note._id);
+  }
+  for (const deliverable of await ctx.db
+    .query("deliverables")
+    .withIndex("by_portfolioItem", (q) => q.eq("portfolioItemId", item._id))
+    .collect()) {
+    await dateOfflineSessionByPages(ctx, deliverable.sessionId as Id<"sessions">);
+  }
+}
+
+/**
  * Resolve an item's assignment. Pass an `assignmentId` to tag it, or omit it
  * to mark the item as not belonging to any assignment ("none"). Either way the
- * assignment field becomes "filled", so the item can leave the review queue.
+ * assignment field becomes "filled", so the item can leave the review queue,
+ * and either way it is shared with families unless a teacher chose staff only
+ * (`staffOnlyWasChosen`). A capture or talk filed as "none" keeps whatever
+ * sharing it had (`isHandCuratedSource`).
  */
 async function applyPortfolioItemAssignment(
   ctx: MutationCtx & { user: Doc<"users"> },
@@ -617,21 +824,25 @@ async function applyPortfolioItemAssignment(
     // scheduled work to a scholar who joined only for the game-time activity.
     const clearActivity =
       item.activityId != null && item.assignmentId !== assignment._id;
-    const familyVisibility =
-      item.assignmentId && item.familyVisibility === "staff_only"
-        ? "staff_only"
-        : "attributed_families";
     await ctx.db.patch(item._id, {
       assignmentId: assignment._id,
       assignmentStatus: "confirmed",
-      familyVisibility,
+      familyVisibility: staffOnlyWasChosen(item)
+        ? "staff_only"
+        : "attributed_families",
       ...(clearActivity ? { activityId: undefined } : {}),
     });
   } else {
     await ctx.db.patch(item._id, {
       assignmentId: undefined,
       assignmentStatus: "none",
-      familyVisibility: "staff_only",
+      ...(isHandCuratedSource(item.source)
+        ? {}
+        : {
+            familyVisibility: staffOnlyWasChosen(item)
+              ? ("staff_only" as const)
+              : ("attributed_families" as const),
+          }),
       activityId: undefined,
     });
   }
@@ -652,6 +863,7 @@ export const setAssignment = authedMutation({
       ? await ctx.db.get(args.assignmentId)
       : null;
     if (args.assignmentId && !assignment) throw new Error("Assignment not found");
+    await requireFilingWithinSchool(ctx, item, assignment);
     await applyPortfolioItemAssignment(ctx, item, assignment);
   },
 });
@@ -673,6 +885,7 @@ export const setAssignments = authedMutation({
     for (const itemId of itemIds) {
       const item = await ctx.db.get(itemId);
       if (!item) throw new Error("Item not found");
+      await requireFilingWithinSchool(ctx, item, assignment);
       await applyPortfolioItemAssignment(ctx, item, assignment);
     }
     return { updated: itemIds.length };
@@ -728,6 +941,8 @@ export async function deletePortfolioItem(
   options: {
     dismissDriveFile: boolean;
     dismissedBy?: Id<"users">;
+    // The scanner inbox's Try again hands the file to a fresh placeholder.
+    keepFile?: boolean;
   },
 ): Promise<void> {
     const itemId = item._id;
@@ -744,7 +959,7 @@ export async function deletePortfolioItem(
       ).map((attachment) => attachment.storageId),
     );
     for (const blobId of [
-      item.fileStorageId,
+      options.keepFile ? undefined : item.fileStorageId,
       item.thumbStorageId,
       item.magicStorageId,
       item.magicThumbStorageId,
@@ -1117,13 +1332,21 @@ async function guardianWorkEntries(
   };
   // Work filed to a program the child is NOT in reads as unfiled, never as
   // that program's subject: its class and unit are the foreign program's.
+  // A scan's own subject (portfolioItems.subject, picked from the school's
+  // classes) places only work with no assignment. Work filed to one takes its
+  // class and unit's subject, or none: the upload queue shows a scan's own
+  // subject only while it has no assignment, so staff could neither see nor
+  // fix one that placed assignment work.
   const subjectForItem = async (
     assignmentId: Id<"assignments"> | undefined,
     activityId: Id<"activities"> | undefined,
+    ownSubject?: string,
   ): Promise<string | null> => {
     if (!subjectFor) return null;
     if (await courseIdForAssignment(ctx, assignmentId)) return null;
-    const subject = await subjectFor(assignmentId, activityId);
+    const subject =
+      (await subjectFor(assignmentId, activityId)) ||
+      (assignmentId ? null : ownSubject?.trim() || null);
     // Only an empty subject has no slug; that is Other work.
     return subject && portfolioSubjectSlug(subject) ? subject : null;
   };
@@ -1168,8 +1391,14 @@ async function guardianWorkEntries(
         item: {
           _id: item._id,
           courseId,
-          subject: await subjectForItem(item.assignmentId, item.activityId),
-          _creationTime: item._creationTime,
+          subject: await subjectForItem(
+            item.assignmentId,
+            item.activityId,
+            item.subject,
+          ),
+          // When the work was done (the date on the page), which orders and
+          // dates it for families and the recent-days read.
+          _creationTime: portfolioWorkTime(item),
           kind: "file" as const,
           title: item.title,
           fileMimeType: item.fileMimeType,
@@ -1694,13 +1923,16 @@ export async function visiblePortfolioItems(
 export const listForSelf = authedQuery({
   args: {},
   handler: async (ctx) => {
-    const visibleItems = await visiblePortfolioItems(ctx, ctx.user._id);
+    // Placed and ordered by when the work was done, as the family sees it.
+    const visibleItems = (await visiblePortfolioItems(ctx, ctx.user._id)).sort(
+      (a, b) => portfolioWorkTime(b) - portfolioWorkTime(a),
+    );
     return await Promise.all(
       visibleItems.map(async (item) => {
           const attributionCount = (await attributedScholarIds(ctx, item)).length;
           return {
             _id: item._id,
-            _creationTime: item._creationTime,
+            _creationTime: portfolioWorkTime(item),
             title: item.title,
             fileMimeType: item.fileMimeType,
             hasFile: item.fileStorageId != null,
@@ -1733,10 +1965,10 @@ export const getFileUrlForSelf = authedQuery({
 
 /**
  * Scanner feed for the inbox panel: every processed-pipeline item split into
- * "To Review" (scholar and/or assignment still open) and "Processed" (both
- * resolved). Each item is enriched with the resolved scholar name + assignment
- * title and which fields are still open, so the panel can render the right
- * pickers without extra round-trips.
+ * "To Review" (no scholar yet) and "Processed" (has a scholar, with or without
+ * an assignment). Each item is enriched with the resolved scholar name +
+ * assignment title and which fields are still open, so the panel can render
+ * the right pickers without extra round-trips.
  */
 function enrich(
   r: Doc<"portfolioItems">,
@@ -1936,43 +2168,6 @@ async function takeByProcessingMatch(
   );
 }
 
-async function takeByProcessingAssignment(
-  ctx: Pick<QueryCtx, "db">,
-  lens: ResolvedInstitutionLens,
-  assignmentStatus: Doc<"portfolioItems">["assignmentStatus"],
-  limit: number,
-) {
-  const institutionValues = institutionValuesForLens(lens);
-  if (institutionValues === null) {
-    return await ctx.db
-      .query("portfolioItems")
-      .withIndex("by_processing_assignment", (q) =>
-        q
-          .eq("processingStatus", "ready")
-          .eq("assignmentStatus", assignmentStatus),
-      )
-      .order("desc")
-      .take(limit);
-  }
-  return newestRows(
-    await Promise.all(
-      institutionValues.map((institutionId) =>
-        ctx.db
-          .query("portfolioItems")
-          .withIndex("by_institution_processing_assignment", (q) =>
-            q
-              .eq("institutionId", institutionId)
-              .eq("processingStatus", "ready")
-              .eq("assignmentStatus", assignmentStatus),
-          )
-          .order("desc")
-          .take(limit),
-      ),
-    ),
-    limit,
-  );
-}
-
 type ScannerScope = {
   lens: ResolvedInstitutionLens;
   ordinaryLens: ResolvedInstitutionLens | null;
@@ -2064,6 +2259,302 @@ async function filterScannerScope(
   return rows.filter((_, index) => matches[index]);
 }
 
+// ── Scans that couldn't be read ─────────────────────────────────────────
+//
+// Two places hold a scan that failed for good, and before 2026-11-24 neither
+// reached a person: a folder-sync file that used every automatic retry
+// (`driveFileIngestions`, status "failed" with no `retryAt`, and no portfolio
+// item at all), and an upload / photo / Drive pick whose placeholder errored
+// (`portfolioItems`, processingStatus "error"). The inbox's "Couldn't read"
+// section is the one rendering of both, newest first, until someone retries
+// or deletes each one.
+
+const FAILED_SCAN_LIMIT = 25;
+const RETRYABLE_ITEM_SOURCES = new Set<Doc<"portfolioItems">["source"]>([
+  "google_drive",
+  "upload",
+  "photo",
+]);
+
+function isDeadLettered(row: Doc<"driveFileIngestions">): boolean {
+  return row.status === "failed" && row.retryAt == null;
+}
+
+async function takeDeadLetteredDriveFiles(
+  ctx: Pick<QueryCtx, "db">,
+  lens: ResolvedInstitutionLens,
+  limit: number,
+): Promise<Doc<"driveFileIngestions">[]> {
+  // A platform admin's "all" lens reads every school one by one, so one
+  // school's backlog can't crowd the others out of a single index range.
+  const institutionValues =
+    institutionValuesForLens(lens) ?? [
+      ...(await ctx.db.query("institutions").collect()).map((i) => i._id),
+      undefined,
+    ];
+  const groups = await Promise.all(
+    institutionValues.map((institutionId) =>
+      ctx.db
+        .query("driveFileIngestions")
+        .withIndex("by_status_institution", (q) =>
+          q.eq("status", "failed").eq("institutionId", institutionId),
+        )
+        .order("desc")
+        .take(limit * 4),
+    ),
+  );
+  const deadLettered = groups.flat().filter(isDeadLettered);
+  const unhandled = await Promise.all(
+    deadLettered.map(async (row) => !(await driveFileHandled(ctx, row.driveFileId))),
+  );
+  return deadLettered
+    .filter((_, index) => unhandled[index])
+    .sort((a, b) => b._creationTime - a._creationTime)
+    .slice(0, limit);
+}
+
+/**
+ * A dead-lettered claim can sit beside items for the same file (segments a
+ * failed attempt managed to write, or a later Drive pick) or a deletion
+ * tombstone. Those items are in the inbox already, or someone deleted them on
+ * purpose, so the claim is neither shown nor retryable: a retry would bring
+ * back a deleted scan or duplicate segments.
+ */
+async function driveFileHandled(
+  ctx: Pick<QueryCtx, "db">,
+  driveFileId: string,
+): Promise<boolean> {
+  const item = await ctx.db
+    .query("portfolioItems")
+    .withIndex("by_driveFileId", (q) => q.eq("driveFileId", driveFileId))
+    .first();
+  if (item) return true;
+  const dismissal = await ctx.db
+    .query("driveFileDismissals")
+    .withIndex("by_driveFileId", (q) => q.eq("driveFileId", driveFileId))
+    .first();
+  return dismissal !== null;
+}
+
+/**
+ * An errored placeholder whose scan landed anyway: the stale sweep marked it
+ * "error" while the read was still finishing, so its file (or its Drive file)
+ * now also belongs to real items. It is not a failure, and deleting it would
+ * delete a live item's file, so it stays out of the section.
+ */
+async function erroredItemWasSuperseded(
+  ctx: Pick<QueryCtx, "db">,
+  item: Doc<"portfolioItems">,
+): Promise<boolean> {
+  if (item.fileStorageId) {
+    const sharers = await ctx.db
+      .query("portfolioItems")
+      .withIndex("by_file_storage", (q) => q.eq("fileStorageId", item.fileStorageId))
+      .take(2);
+    if (sharers.some((other) => other._id !== item._id)) return true;
+  }
+  if (item.driveFileId) {
+    const siblings = await ctx.db
+      .query("portfolioItems")
+      .withIndex("by_driveFileId", (q) => q.eq("driveFileId", item.driveFileId))
+      .take(2);
+    if (siblings.some((other) => other._id !== item._id)) return true;
+  }
+  return false;
+}
+
+/** An errored item can be read again only from its own stored file. */
+async function canRetryErroredItem(
+  ctx: Pick<QueryCtx, "db">,
+  item: Doc<"portfolioItems">,
+): Promise<boolean> {
+  return (
+    item.processingStatus === "error" &&
+    RETRYABLE_ITEM_SOURCES.has(item.source) &&
+    !!item.fileStorageId &&
+    (await ctx.db.system.get(item.fileStorageId)) !== null &&
+    !(await erroredItemWasSuperseded(ctx, item))
+  );
+}
+
+async function failedScansInScope(
+  ctx: Pick<QueryCtx, "db">,
+  scope: ScannerScope,
+) {
+  // Folder-sync scans belong to a school's own inbox, never a program
+  // group's, so a program-group scope (ordinaryLens null) sees none of them.
+  const driveRows = scope.ordinaryLens
+    ? await takeDeadLetteredDriveFiles(ctx, scope.ordinaryLens, FAILED_SCAN_LIMIT)
+    : [];
+  const erroredRows = await filterScannerScope(
+    ctx,
+    await takeByProcessingStatus(ctx, scope.lens, "error", FAILED_SCAN_LIMIT),
+    scope,
+  );
+  const superseded = await Promise.all(
+    erroredRows.map((item) => erroredItemWasSuperseded(ctx, item)),
+  );
+  const itemRows = erroredRows.filter((_, index) => !superseded[index]);
+  const failed = [
+    ...driveRows.map((row) => ({
+      kind: "drive" as const,
+      ingestionId: row._id,
+      fileName: row.fileName ?? "Scan from the scanner folder",
+      receivedAt: row._creationTime,
+      reason: plainScanFailureReason(row.failureReason),
+      canRetry: true,
+    })),
+    ...(await Promise.all(
+      itemRows.map(async (item) => ({
+        kind: "item" as const,
+        itemId: item._id,
+        fileName: item.title,
+        receivedAt: item._creationTime,
+        reason: plainScanFailureReason(item.processingError),
+        canRetry: await canRetryErroredItem(ctx, item),
+      })),
+    )),
+  ];
+  return failed
+    .sort((a, b) => b.receivedAt - a.receivedAt)
+    .slice(0, FAILED_SCAN_LIMIT);
+}
+
+/**
+ * The same gate as the card itself: operations access at the scan's school,
+ * through the inbox's own lens (so a platform admin's school switcher works).
+ * Returns that lens.
+ */
+async function requireFailedScanScope(
+  ctx: QueryCtx & { user: Doc<"users"> },
+  institutionId: Id<"institutions"> | undefined,
+  scopeArg: string | undefined,
+): Promise<ResolvedInstitutionLens> {
+  requireScholarAdmin(ctx);
+  const scope = await resolveScannerScope(ctx, { scope: scopeArg });
+  if (!scope.ordinaryLens || !institutionIdInLens(scope.ordinaryLens, institutionId)) {
+    throw new Error("That scan is outside your school.");
+  }
+  return scope.ordinaryLens;
+}
+
+/** The dead-lettered claim a scanner-inbox caller may act on, or a throw. */
+async function requireFailedDriveFileAccess(
+  ctx: QueryCtx & { user: Doc<"users"> },
+  ingestionId: Id<"driveFileIngestions">,
+  scopeArg: string | undefined,
+): Promise<Doc<"driveFileIngestions">> {
+  const row = await ctx.db.get(ingestionId);
+  if (!row || !isDeadLettered(row)) {
+    throw new Error("That scan is no longer waiting to be retried.");
+  }
+  await requireFailedScanScope(ctx, row.institutionId, scopeArg);
+  return row;
+}
+
+/**
+ * "Try again" on a folder-sync scan that ran out of retries. Makes its claim
+ * claimable now (attempts are kept, so a failure dead-letters it straight
+ * back into the inbox) and hands it to `driveSync.retryDriveFile`, which
+ * reads it with the folder's own Drive identity, so the person pressing the
+ * button needs no Google account of their own.
+ */
+export const retryFailedDriveFile = authedMutation({
+  args: {
+    ingestionId: v.id("driveFileIngestions"),
+    scope: v.optional(v.string()),
+  },
+  handler: async (ctx, args) => {
+    const row = await requireFailedDriveFileAccess(ctx, args.ingestionId, args.scope);
+    if (await driveFileHandled(ctx, row.driveFileId)) {
+      throw new Error("That scan is already in the inbox, or was deleted.");
+    }
+    await ctx.db.patch(row._id, { retryAt: Date.now() });
+    await ctx.scheduler.runAfter(0, internal.driveSync.retryDriveFile, {
+      institutionId: row.institutionId,
+      driveFileId: row.driveFileId,
+    });
+  },
+});
+
+/**
+ * Delete a folder-sync scan that couldn't be read. The tombstone keeps the
+ * folder sync from picking the file up again (the same rule as deleting an
+ * item); a deliberate Drive pick still imports it.
+ */
+export const removeFailedDriveFile = authedMutation({
+  args: {
+    ingestionId: v.id("driveFileIngestions"),
+    scope: v.optional(v.string()),
+  },
+  handler: async (ctx, args) => {
+    const row = await requireFailedDriveFileAccess(ctx, args.ingestionId, args.scope);
+    const dismissed = await ctx.db
+      .query("driveFileDismissals")
+      .withIndex("by_driveFileId", (q) => q.eq("driveFileId", row.driveFileId))
+      .first();
+    if (!dismissed) {
+      await ctx.db.insert("driveFileDismissals", {
+        driveFileId: row.driveFileId,
+        institutionId: row.institutionId,
+        dismissedBy: ctx.user._id,
+      });
+    }
+    await ctx.db.delete(row._id);
+  },
+});
+
+/**
+ * "Try again" on an upload, photo or Drive pick that errored. The errored row
+ * is swapped for a fresh placeholder on the same stored file, so the inbox's
+ * in-progress spinner and the stale sweep (both keyed on creation time) treat
+ * it as the new attempt it is. Deleting the inbox row is the other way out
+ * (`deleteItem`).
+ */
+export const retryFailedItem = authedMutation({
+  args: {
+    itemId: v.id("portfolioItems"),
+    scope: v.optional(v.string()),
+  },
+  handler: async (ctx, args) => {
+    const item = await ctx.db.get(args.itemId);
+    if (!item || item.processingStatus !== "error") {
+      throw new Error("That scan is no longer waiting to be retried.");
+    }
+    const lens = await requireFailedScanScope(ctx, item.institutionId, args.scope);
+    if (!(await canRetryErroredItem(ctx, item)) || !item.fileStorageId) {
+      throw new Error("This scan’s file is gone. Delete it and upload it again.");
+    }
+    const source = item.source as "google_drive" | "upload" | "photo";
+    // A legacy row with no school rides the primary school, as it does in the
+    // inbox, so the re-read matches against that roster rather than every one.
+    const institutionId = item.institutionId ?? lens.primaryInstitution?._id;
+    const placeholderItemId = await insertPlaceholderRow(ctx, {
+      source,
+      title: item.title,
+      fileStorageId: item.fileStorageId,
+      fileMimeType: item.fileMimeType,
+      fileSizeBytes: item.fileSizeBytes,
+      driveFileId: item.driveFileId,
+      uploadedBy: item.uploadedBy ?? ctx.user._id,
+      institutionId,
+    });
+    // The usual teardown (attributions, a filing made mid-read, thumbnails),
+    // minus the file, which the new placeholder now owns. No tombstone: this
+    // is the same scan coming back.
+    await deletePortfolioItem(ctx, item, { dismissDriveFile: false, keepFile: true });
+    await ctx.scheduler.runAfter(0, internal.portfolioActions.ingestScan, {
+      source,
+      driveFileId: item.driveFileId,
+      originalStorageId: item.fileStorageId,
+      fileMimeType: item.fileMimeType,
+      title: item.title,
+      placeholderItemId,
+      institutionId,
+    });
+  },
+});
+
 export const scannerFeed = authedQuery({
   args: {
     scope: v.optional(v.string()),
@@ -2117,7 +2608,9 @@ export const scannerFeed = authedQuery({
 
     // Bound every index read before enrichment. Review candidates are selected
     // separately so older unresolved scans do not disappear behind newer filed
-    // work as portfolio history grows.
+    // work as portfolio history grows. Only a missing scholar puts a scan in
+    // review (`needsReview`), so the candidates are the scans with no settled
+    // scholar match; an open assignment alone doesn't.
     const REVIEW_CANDIDATE_LIMIT = 100;
     const PROCESSED_CANDIDATE_LIMIT = 150;
     const reviewCandidateGroups = await Promise.all([
@@ -2131,18 +2624,6 @@ export const scannerFeed = authedQuery({
         ctx,
         scope.lens,
         "ambiguous",
-        REVIEW_CANDIDATE_LIMIT,
-      ),
-      takeByProcessingAssignment(
-        ctx,
-        scope.lens,
-        undefined,
-        REVIEW_CANDIDATE_LIMIT,
-      ),
-      takeByProcessingAssignment(
-        ctx,
-        scope.lens,
-        "unresolved",
         REVIEW_CANDIDATE_LIMIT,
       ),
     ]);
@@ -2273,14 +2754,16 @@ export const scannerFeed = authedQuery({
       if (needsReview(r)) toReview.push(item);
       else processed.push(item);
     }
-    return { processing, toReview, processed };
+    const failed = await failedScansInScope(ctx, scope);
+    return { failed, processing, toReview, processed };
   },
 });
 
 /**
- * Counts for the header control: items needing review (badge) + items still
- * processing (spinner). One always-on query so the header reflects in-flight
- * work even while the drawer is closed (scannerFeed is skipped when closed).
+ * Counts for the header control: items needing review (badge: no scholar
+ * yet, per `needsReview`) + items still processing (spinner). One always-on
+ * query so the header reflects in-flight work even while the drawer is closed
+ * (scannerFeed is skipped when closed).
  */
 export const scannerCounts = authedQuery({
   args: {
@@ -2291,13 +2774,13 @@ export const scannerCounts = authedQuery({
     const scope = await resolveScannerScope(ctx, args);
     const { reviewableGroups } = scope;
     if (!scope.ordinaryLens && scope.reviewableGroups.length === 0) {
-      return { toReview: 0, processing: 0, reviewableGroups };
+      return { toReview: 0, processing: 0, failed: 0, reviewableGroups };
     }
+    // The same candidates as scannerFeed's To review: scans with no settled
+    // scholar. A scholar with no assignment is not waiting on anyone.
     const reviewGroups = await Promise.all([
       takeByProcessingMatch(ctx, scope.lens, "unmatched", 100),
       takeByProcessingMatch(ctx, scope.lens, "ambiguous", 100),
-      takeByProcessingAssignment(ctx, scope.lens, undefined, 100),
-      takeByProcessingAssignment(ctx, scope.lens, "unresolved", 100),
     ]);
     const reviewCandidates = await filterScannerScope(
       ctx,
@@ -2331,7 +2814,16 @@ export const scannerCounts = authedQuery({
         row._creationTime >= cutoff,
     );
 
-    return { toReview, processing: processingRows.length, reviewableGroups };
+    // A scan that couldn't be read needs a person as much as one waiting for
+    // review does, so the header badge counts both (the drawer may be closed).
+    const failed = (await failedScansInScope(ctx, scope)).length;
+
+    return {
+      toReview,
+      processing: processingRows.length,
+      failed,
+      reviewableGroups,
+    };
   },
 });
 
@@ -2790,6 +3282,13 @@ export const itemsMissingThumb = internalQuery({
   },
 });
 
+/** The date the intake read found written on a page (lib/scanWorkDate.ts). */
+const writtenDateValidator = v.object({
+  year: v.union(v.number(), v.null()),
+  month: v.number(),
+  day: v.number(),
+});
+
 /** Internal: write the vision-extraction outputs. */
 export const aiPatchExtraction = internalMutation({
   args: {
@@ -2801,6 +3300,7 @@ export const aiPatchExtraction = internalMutation({
     // Optionally upgrade the title from the AI caption when the Drive
     // filename was junk ("scan_0042.pdf").
     title: v.optional(v.string()),
+    writtenDate: v.optional(writtenDateValidator),
   },
   handler: async (ctx, args) => {
     const patch: Partial<Doc<"portfolioItems">> = {};
@@ -2812,6 +3312,18 @@ export const aiPatchExtraction = internalMutation({
     }
     if (args.title !== undefined) patch.title = args.title;
     await ctx.db.patch(args.itemId, patch);
+
+    // The date written on the page, unless the scan already has one: staff
+    // may have set it while this read was running.
+    const item = args.writtenDate ? await ctx.db.get(args.itemId) : null;
+    if (args.writtenDate && item && item.workDate === undefined) {
+      const workDate = resolveWorkDate(
+        args.writtenDate,
+        item._creationTime,
+        await scanTimeZone(ctx, item),
+      );
+      if (workDate !== undefined) await applyWorkDate(ctx, item, workDate);
+    }
 
     // OCR/caption just landed — if this item already materialized a
     // deliverable for a baseline/exit-ticket activity, (re)assess it now
@@ -2841,6 +3353,87 @@ export const aiPatchDocumentHeading = internalMutation({
     await ctx.db.patch(args.itemId, {
       documentHeading: normalizeDocumentHeading(args.documentHeading),
     });
+  },
+});
+
+/** Internal: the school's subjects a scan's subject is picked from (its class
+ *  names, `schoolSubjectOptions`). `at` comes from the calling action. */
+export const subjectOptionsForIntake = internalQuery({
+  args: {
+    institutionId: v.optional(v.id("institutions")),
+    at: v.number(),
+  },
+  returns: v.array(v.string()),
+  handler: async (ctx, args) =>
+    await schoolSubjectOptions(ctx, args.institutionId, args.at),
+});
+
+/** Internal: one page of scans read before intake picked a subject, for
+ *  `portfolioActions.backfillScanSubjects`, each with its school's class
+ *  names. Paged so a run never reads the whole table in one query.
+ *  - Only scans with no assignment: work filed to one takes its family tile
+ *    from the unit's subject, so a read there changes nothing a family sees.
+ *  - Only files intake itself can read (`isIngestibleMime`): anything else (a
+ *    recording, a video, a Drive doc) would cost a model call that fails.
+ *  - A scan whose school is unknown or has no classes yet is counted, not
+ *    returned: there is nothing to pick from, and it stays unread so a run
+ *    after the timetable is set up still reaches it. */
+export const subjectBackfillCandidates = internalQuery({
+  args: {
+    at: v.number(),
+    cursor: v.union(v.string(), v.null()),
+    numItems: v.number(),
+  },
+  handler: async (ctx, args) => {
+    const page = await ctx.db
+      .query("portfolioItems")
+      .withIndex("by_processingStatus", (q) =>
+        q.eq("processingStatus", "ready"),
+      )
+      .paginate({ cursor: args.cursor, numItems: args.numItems });
+    const subjectsBySchool = new Map<Id<"institutions">, string[]>();
+    const candidates = [];
+    let noSubjects = 0;
+    for (const item of page.page) {
+      if (item.subject !== undefined || item.fileStorageId == null) continue;
+      if (item.assignmentId !== undefined) continue;
+      if (!isIngestibleMime(item.fileMimeType ?? "application/pdf")) continue;
+      const institutionId = await scanInstitutionId(ctx, item);
+      let subjects = institutionId ? subjectsBySchool.get(institutionId) : [];
+      if (subjects === undefined && institutionId) {
+        subjects = await schoolSubjectOptions(ctx, institutionId, args.at);
+        subjectsBySchool.set(institutionId, subjects);
+      }
+      if (!institutionId || !subjects?.length) {
+        noSubjects += 1;
+        continue;
+      }
+      candidates.push({
+        _id: item._id,
+        title: item.title,
+        institutionId,
+        fileStorageId: item.fileStorageId,
+        fileMimeType: item.fileMimeType ?? null,
+        subjects,
+      });
+    }
+    return {
+      candidates,
+      noSubjects,
+      continueCursor: page.continueCursor,
+      isDone: page.isDone,
+    };
+  },
+});
+
+/** Internal: write a scan's subject from a read of the page. Never over a
+ *  subject staff set while the read was running. */
+export const aiPatchSubject = internalMutation({
+  args: { itemId: v.id("portfolioItems"), subject: v.string() },
+  handler: async (ctx, args) => {
+    const item = await ctx.db.get(args.itemId);
+    if (!item || item.subject !== undefined) return;
+    await ctx.db.patch(args.itemId, { subject: args.subject.trim() });
   },
 });
 
@@ -3015,7 +3608,11 @@ export const insertSegment = internalMutation({
       v.literal("matched"),
       v.literal("none"),
     ),
+    // One of the school's class names, or "" when the read found none fits
+    // (lib/scanSubject.ts). Absent when the school has no classes.
+    subject: v.optional(v.string()),
     institutionId: v.optional(v.id("institutions")),
+    writtenDate: v.optional(writtenDateValidator),
   },
   handler: async (ctx, args) => {
     if (args.driveFileId) {
@@ -3027,12 +3624,18 @@ export const insertSegment = internalMutation({
           )
           .collect()
       ).find((item) =>
-        item.pageRange == null && args.pageRange == null
-          ? true
-          : item.pageRange != null &&
-            args.pageRange != null &&
-            item.pageRange.start === args.pageRange.start &&
-            item.pageRange.end === args.pageRange.end,
+        // Upsert onto segments an earlier attempt wrote, never onto this
+        // run's own placeholder: a Drive-picked image has no page range
+        // either, so matching it returned the placeholder, which the run
+        // then deleted, and the image was never filed.
+        item.processingStatus !== "ready"
+          ? false
+          : item.pageRange == null && args.pageRange == null
+            ? true
+            : item.pageRange != null &&
+              args.pageRange != null &&
+              item.pageRange.start === args.pageRange.start &&
+              item.pageRange.end === args.pageRange.end,
       );
       if (existing) {
         if (existing.fileStorageId !== args.fileStorageId) {
@@ -3061,9 +3664,20 @@ export const insertSegment = internalMutation({
       matchConfidence: args.matchConfidence,
       assignmentId: args.assignmentId,
       assignmentStatus: args.assignmentStatus,
+      subject: args.subject,
       institutionId: args.institutionId,
+      workDate: args.writtenDate
+        ? resolveWorkDate(
+            args.writtenDate,
+            Date.now(),
+            await timeZoneForInstitution(ctx, args.institutionId),
+          )
+        : undefined,
       processingStatus: "ready",
       thumbStatus: "pending",
+      // Only an AI match to an assignment the scholar is on shares on
+      // arrival. A scan filed as "none" because no assignment is active
+      // anywhere waits staff-only for a teacher, who can share or refile it.
       familyVisibility:
         args.assignmentId && args.assignmentStatus === "matched"
           ? "attributed_families"
@@ -3165,29 +3779,45 @@ export const insertPlaceholder = internalMutation({
     uploadedBy: v.id("users"),
     institutionId: v.optional(v.id("institutions")),
   },
-  handler: async (ctx, args) => {
-    return await ctx.db.insert("portfolioItems", {
-      title: args.title,
-      source: args.source,
-      fileStorageId: args.fileStorageId,
-      fileMimeType: args.fileMimeType,
-      fileSizeBytes: args.fileSizeBytes,
-      driveFileId: args.driveFileId,
-      uploadedBy: args.uploadedBy,
-      institutionId: args.institutionId,
-      matchStatus: "unmatched",
-      processingStatus: "pending",
-      familyVisibility: "staff_only",
-    });
-  },
+  handler: async (ctx, args) => await insertPlaceholderRow(ctx, args),
 });
+
+/** The in-flight inbox row an upload, pick or retry shows while it's read. */
+async function insertPlaceholderRow(
+  ctx: Pick<MutationCtx, "db">,
+  args: {
+    source: "google_drive" | "upload" | "photo";
+    title: string;
+    fileStorageId: Id<"_storage">;
+    fileMimeType?: string;
+    fileSizeBytes?: number;
+    driveFileId?: string;
+    uploadedBy: Id<"users">;
+    institutionId?: Id<"institutions">;
+  },
+): Promise<Id<"portfolioItems">> {
+  return await ctx.db.insert("portfolioItems", {
+    title: args.title,
+    source: args.source,
+    fileStorageId: args.fileStorageId,
+    fileMimeType: args.fileMimeType,
+    fileSizeBytes: args.fileSizeBytes,
+    driveFileId: args.driveFileId,
+    uploadedBy: args.uploadedBy,
+    institutionId: args.institutionId,
+    matchStatus: "unmatched",
+    processingStatus: "pending",
+    familyVisibility: "staff_only",
+  });
+}
 
 /**
  * Internal: delete a placeholder iff it's safe to drop. Two gates:
  *
- *   1. processingStatus must still be in-flight (pending/extracting/matching).
- *      Anything else means the placeholder already settled or errored and
- *      isn't ours to delete.
+ *   1. processingStatus must still be in-flight (pending/extracting/matching),
+ *      or "error" from the stale sweep racing a run that then finished (only
+ *      a finished run calls this). A "ready" row already settled and isn't
+ *      ours to delete.
  *   2. The teacher hasn't manually triaged the row mid-flight. The classifier
  *      ("matching" state) takes a few seconds, and a teacher who picks
  *      Scholar/Activity during that window must not have their decision
@@ -3201,10 +3831,15 @@ export const deletePlaceholderIfPending = internalMutation({
   handler: async (ctx, args) => {
     const item = await ctx.db.get(args.itemId);
     if (!item) return { deleted: false };
+    // "error" counts too: only a run that finished calls this, so an error on
+    // its own placeholder was the stale sweep firing while the read was still
+    // going. Left behind, that row would surface in the inbox as a failure
+    // sharing a live item's file.
     const inFlight =
       item.processingStatus === "pending" ||
       item.processingStatus === "extracting" ||
-      item.processingStatus === "matching";
+      item.processingStatus === "matching" ||
+      item.processingStatus === "error";
     if (!inFlight) return { deleted: false };
     // Teacher already triaged it — promote, don't delete.
     if (item.matchStatus === "confirmed" || item.assignmentStatus === "confirmed") {

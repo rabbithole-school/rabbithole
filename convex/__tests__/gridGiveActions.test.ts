@@ -26,7 +26,7 @@ import { NOT_YOUR_GIVE } from "../assignments";
 import { NOT_A_PRACTICE_SKILL } from "../lib/skillPractice";
 import { WHOLE_NUMBER_ARITHMETIC_DOMAIN } from "../seed/wholeNumberArithmeticGraph";
 import { dayEndForDayKey } from "../../shared/institutionDay";
-import { isOpenUntil } from "../../shared/openUntil";
+import { pushOpenUntil } from "../lib/pushes";
 import { writeSchedule } from "../lib/scheduleStore";
 import { coreGrid } from "../masterSchedule";
 import { gridGivesFor } from "../lib/gridGives";
@@ -228,7 +228,7 @@ describe("moveGive", () => {
         finish: { kind: "openUntil", dayKey: closeDay },
       });
       const [push] = await w.pushes();
-      expect(isOpenUntil({ mode: "classFocus", ...push }, timeZone)).toBe(true);
+      expect(pushOpenUntil(push)).toBe(push.endsAt);
       return { ...w, push };
     }
 
@@ -246,7 +246,7 @@ describe("moveGive", () => {
         // The drag keeps the stored finish (TRA-726).
         timing: { kind: "openUntil" },
       });
-      expect(isOpenUntil({ mode: "classFocus", ...open[0] }, timeZone)).toBe(true);
+      expect(pushOpenUntil(open[0])).toBe(w.push.endsAt);
     });
 
     test("a closing time before the end of its day is kept exactly", async () => {
@@ -257,7 +257,8 @@ describe("moveGive", () => {
       // An older or aide-made row that closes at 11 pm Friday.
       await w.t.run((ctx) => writeSchedule(ctx, assignmentId, [{
         activityId: w.first, mode: "classFocus",
-        startsAt: at("09:30"), endsAt: at("23:00", "2026-11-13"), scholarIds: [],
+        startsAt: at("09:30"), endsAt: at("23:00", "2026-11-13"), openUntilKind: true,
+        scholarIds: [],
       }]));
       const [push] = await w.pushes();
       await w.teacher.mutation(api.gridGiveActions.moveGive, {
@@ -277,7 +278,7 @@ describe("moveGive", () => {
       });
       const [open] = (await w.pushes()).filter((p) => p.clearedAt === undefined);
       expect(open).toMatchObject({ startsAt: at("00:00", thursday), endsAt: w.push.endsAt });
-      expect(isOpenUntil({ mode: "classFocus", ...open }, timeZone)).toBe(true);
+      expect(pushOpenUntil(open)).toBe(w.push.endsAt);
     });
 
     test("moved onto its closing day: allowed, still open until then (TRA-726)", async () => {
@@ -290,7 +291,7 @@ describe("moveGive", () => {
       expect(open).toMatchObject({
         startsAt: at("13:00", thursday), endsAt: w.push.endsAt, timing: { kind: "openUntil" },
       });
-      expect(isOpenUntil({ mode: "classFocus", ...open, openUntilKind: true }, timeZone)).toBe(true);
+      expect(pushOpenUntil(open)).toBe(w.push.endsAt);
     });
 
     test("moved past its closing day: refused in a sentence, nothing changes", async () => {

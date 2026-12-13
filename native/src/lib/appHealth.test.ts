@@ -14,6 +14,10 @@ import {
   type LaunchJournal,
   type PendingHealthReport,
 } from "./appHealth";
+import {
+  crashSignatureKey,
+  crashSymptom,
+} from "../../../convex/lib/bugReportSignature";
 
 const BUILD = "canary 1.0.70 (70) abc123def";
 // 2026-10-16 01:46:10 UTC = 2026-10-15 15:46:10 HST
@@ -170,6 +174,31 @@ describe("reports", () => {
 
   it("a non-Error throw still reports", () => {
     expect(jsCrashReport(journal(), "boom", T0).description).toContain("boom");
+  });
+
+  it("a contained render crash files under the same server signature as the abort", () => {
+    const error = new Error(
+      "[CONVEX Q(memberships:myMemberships)] [Request ID: 0123abcd4567ef89] Server Error",
+    );
+    const home = journal({ route: "/" });
+    const aborted = jsCrashReport(home, error, T0, "\n    in HomeScreen");
+    const contained = jsCrashReport(home, error, T0, "\n    in HomeScreen", {
+      contained: true,
+    });
+    // Its own id, so a real crash later in the same launch isn't dropped by
+    // the server's one-report-per-id rule as a duplicate of this one.
+    expect(contained.id).toBe("launch-1:js_crash_contained");
+    expect(aborted.id).toBe("launch-1:js_crash");
+    expect(contained.description).toContain(
+      "Contained: the app stayed open and offered Try again.",
+    );
+    expect(aborted.description).not.toContain("Contained:");
+    const key = (description: string) =>
+      crashSignatureKey({ trigger: "js_crash", url: "/", description });
+    expect(key(contained.description)).toBe(key(aborted.description));
+    expect(crashSymptom("js_crash", contained.description)).toBe(
+      "JS render crash (Error): Convex server error.",
+    );
   });
 });
 

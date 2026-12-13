@@ -116,12 +116,23 @@ export function applyKeyToInputBuffer(buffer: InputBuffer, key: string): string 
 export function sanitizePadInput(
   answerType: PadAnswerType,
   raw: string,
-  opts?: { allowUnit?: boolean },
+  opts?: {
+    allowUnit?: boolean;
+    /**
+     * Operator characters this one field must keep verbatim, wherever they
+     * sit ("×", "÷", a binary "-"): a field that OFFERS an operator key must
+     * not strip what that key typed on the next edit. The caller passes
+     * exactly the keys it offers; absent ⇒ unchanged.
+     */
+    operators?: readonly string[];
+  },
 ): string {
   const allowUnit = opts?.allowUnit === true;
+  const operators = opts?.operators ?? [];
   let out = "";
   for (const ch of raw) {
-    if (ch >= "0" && ch <= "9") out += ch;
+    if (operators.includes(ch)) out += ch;
+    else if (ch >= "0" && ch <= "9") out += ch;
     else if (ch === "-" && out === "") out += ch;
     else if (ch === "." && answerType === "decimal") out += ch;
     else if (ch === "/" && padAcceptsFraction(answerType)) out += ch;

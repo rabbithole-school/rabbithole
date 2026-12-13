@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { AppState, type AppStateStatus } from "react-native";
+import { currentAppState } from "@/lib/appState";
 
 import {
   remainingAsamAwakeMs,
@@ -15,7 +16,7 @@ export function useAsamDisplayPolicy(
   inSingleAppMode: boolean,
 ): AsamDisplayPolicy {
   const [appState, setAppState] = useState<AppStateStatus>(
-    AppState.currentState,
+    currentAppState(),
   );
   const [lastActivityAt, setLastActivityAt] = useState<number | null>(null);
   const [now, setNow] = useState(() => Date.now());

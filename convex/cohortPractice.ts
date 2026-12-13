@@ -16,6 +16,7 @@ import { v } from "convex/values";
 import { ELECTIVE_PRACTICE_DOMAINS } from "./knowledgeNodes";
 import { teacherQuery } from "./lib/customFunctions";
 import { filterToAccessibleScholars, requireActiveScholarAccess } from "./lib/access";
+import { scholarInstitutionId } from "./lib/scholarEnrollment";
 import {
   computeFrontier,
   isDemonstratedSource,
@@ -28,10 +29,12 @@ import type { FactFluencyState } from "./lib/practice/factFluency";
 import { loadFastMathProgress } from "./lib/practice/fastMathRead";
 import type { FactOp } from "../shared/factKey";
 import { buildNodeReadings, normalizeLabel } from "./lib/nodeDepthHelpers";
-import { openPracticeFlags } from "./lib/practiceFlags";
 import { WHOLE_NUMBER_ARITHMETIC_DOMAIN } from "./seed/wholeNumberArithmeticGraph";
 import { PRACTICE_DOMAINS } from "./lib/practice/domains";
-import { frontierGradeValue, mathLevel } from "./lib/practice/frontierGrade";
+import { frontierGradeValue, learnedPace, mathLevel } from "./lib/practice/frontierGrade";
+import { learnedSkillKeys } from "./mathPortrait";
+import { PaceClock } from "./lib/paceWindow";
+import { paceReading, type PaceReading } from "../shared/paceLens";
 import {
   automaticityProxy,
   masteryOf,
@@ -222,7 +225,7 @@ export const masteryForScholars = teacherQuery({
       const scholar = await ctx.db.get(scholarId);
       if (!scholar || scholar.role !== "scholar") continue;
 
-      const [masteryRows, observations, practiceFlags] = await Promise.all([
+      const [masteryRows, observations] = await Promise.all([
         ctx.db
           .query("practiceMastery")
           .withIndex("by_scholar_domain", (q) =>
@@ -235,7 +238,6 @@ export const masteryForScholars = teacherQuery({
             q.eq("scholarId", scholarId).eq("domain", domain),
           )
           .collect(),
-        openPracticeFlags(ctx, scholarId, { domain }, now),
       ]);
       const masteryByKey = new Map(
         masteryRows.map((row) => [row.skillKey, row]),
@@ -318,10 +320,6 @@ export const masteryForScholars = teacherQuery({
       const depthByNode = new Map(
         depthReadings.map((reading) => [reading.nodeKey, reading]),
       );
-      const practiceFlaggedKeys = new Set(
-        practiceFlags.map((flag) => flag.nodeKey),
-      );
-
       const readings = orderedNodes.map((node) => {
         const row = masteryByKey.get(node.nodeKey);
         const state = masteryState(row);
@@ -346,14 +344,13 @@ export const masteryForScholars = teacherQuery({
           missStreak: row?.missStreak ?? 0,
         };
         const depth = depthByNode.get(node.nodeKey);
-        const practiceFlag = practiceFlaggedKeys.has(node.nodeKey);
         return {
           nodeKey: node.nodeKey,
           mastery: masteryOf(treeNode),
           automaticity: automaticityProxy(treeNode),
           depth: depth?.depth ?? 0,
           frontier: treeNode.frontier,
-          flagged: depth?.hasOpenMisconception === true || practiceFlag,
+          flagged: depth?.hasOpenMisconception === true,
         };
       });
 
@@ -741,6 +738,74 @@ export const crossDomainMasteryForScholars = teacherQuery({
     }
 
     return { scholars };
+  },
+});
+
+/**
+ * The Pace lens on Skills › Math (shared/paceLens.ts) for one scholar: each
+ * area's pace and math's overall pace over the last school month, from the
+ * skills that turned fluent in it. A skill counts as learned when it took
+ * misses on the way (`learnedSkillKeys`, the rule the term pace uses: two
+ * in a grade the scholar already has solid, since one slip there is no new
+ * learning); one that went fluent clean was already known, and adds nothing.
+ *
+ * One scholar per query, so a big class can't push a single read past
+ * Convex's limits; the matrix fans out with `useQueries` and only while the
+ * lens is on. Each area's months use that area's catalog, the overall months
+ * the whole catalog, as the portrait's term pace does (mathPortrait.ts), so
+ * the cells explain the "Across all math" row.
+ */
+export const paceForScholar = teacherQuery({
+  args: { scholarId: v.id("users") },
+  handler: async (ctx, args) => {
+    await requireActiveScholarAccess(ctx, ctx.user, args.scholarId);
+    const scholar = await ctx.db.get(args.scholarId);
+    if (!scholar || scholar.role !== "scholar") return null;
+
+    const gradeByKeyByDomain = new Map<string, Map<string, string | null | undefined>>();
+    const catalogGrades = new Map<string, string | null | undefined>();
+    for (const { domain } of PRACTICE_DOMAINS) {
+      const nodes = await ctx.db
+        .query("knowledgeNodes")
+        .withIndex("by_domain", (q) => q.eq("domain", domain))
+        .collect();
+      for (const node of nodes) catalogGrades.set(node.nodeKey, node.grade);
+      if (!nodes.some((node) => node.grade)) continue;
+      gradeByKeyByDomain.set(domain, new Map(nodes.map((node) => [node.nodeKey, node.grade])));
+    }
+
+    // t11-ok: a month-long window; a page left open a day reads a day-old month.
+    const clock = new PaceClock(ctx, Date.now());
+    const window = await clock.lastSchoolMonth(
+      await scholarInstitutionId(ctx, args.scholarId),
+      scholar._creationTime,
+    );
+    if (!window) return { overall: null, domains: [] };
+    const rows = await ctx.db
+      .query("practiceMastery")
+      .withIndex("by_scholar", (q) => q.eq("scholarId", args.scholarId))
+      .collect();
+    const learned = await learnedSkillKeys(ctx.db, args.scholarId, rows, catalogGrades, window.startMs, window.endMs);
+    const reading = (paceRows: typeof rows, grades: ReadonlyMap<string, string | null | undefined>) => {
+      const pace = learnedPace(paceRows, grades, learned, window.startMs, window.endMs, window.schoolMonths);
+      return paceReading({
+        learnedMonths: pace.learnedMonths,
+        learned: pace.learnedSkills,
+        known: pace.knownSkills,
+        schoolMonths: window.schoolMonths,
+      });
+    };
+    const rowsByDomain = new Map<string, typeof rows>();
+    for (const row of rows) {
+      const bucket = rowsByDomain.get(row.domain);
+      if (bucket) bucket.push(row);
+      else rowsByDomain.set(row.domain, [row]);
+    }
+    const domains: { domain: string; pace: PaceReading }[] = [];
+    for (const [domain, grades] of gradeByKeyByDomain) {
+      domains.push({ domain, pace: reading(rowsByDomain.get(domain) ?? [], grades) });
+    }
+    return { overall: reading(rows, catalogGrades), domains };
   },
 });
 

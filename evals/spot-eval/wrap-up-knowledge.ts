@@ -29,7 +29,7 @@
  *
  * Run:
  *   set -a; source ~/code/.env.local; set +a
- *   npx tsx evals/spot-eval/wrap-up-knowledge.ts [--n 3]
+ *   pnpm eval:tsx evals/spot-eval/wrap-up-knowledge.ts [--n 3]
  * Output (gitignored): evals/spot-eval/out/wrap-up-knowledge/{runs.json,report.md}
  */
 import Anthropic from "@anthropic-ai/sdk";

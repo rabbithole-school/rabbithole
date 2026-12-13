@@ -174,6 +174,7 @@ describe("give: one activity of a unit, now", () => {
           activityId,
           mode: "classFocus",
           endsAt: now + HOUR,
+          openUntilKind: false,
         },
       }),
     );
@@ -193,6 +194,7 @@ describe("give: one activity of a unit, now", () => {
         activityId,
         mode: "classFocus",
         endsAt: now + HOUR,
+        openUntilKind: false,
       }),
     );
 

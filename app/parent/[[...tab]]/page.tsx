@@ -299,7 +299,9 @@ function ParentView() {
               applicantOnly={applicantOnly}
             />
           </Box>
-          {showAide && <ParentAideDock activeChildId={activeChild} />}
+          {showAide && (
+            <ParentAideDock activeChildId={activeChild} />
+          )}
         </Flex>
       </Flex>
     </Shell>

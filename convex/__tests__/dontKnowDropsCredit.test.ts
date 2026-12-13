@@ -185,6 +185,47 @@ describe("don't-know drops never-demonstrated credit", () => {
     });
     const dependent = await t.run(async (ctx) => ctx.db.get(dependentId));
     expect(dependent?.frontier).toBe(false);
+
+    // Re-earning the skill unlocks the dependent again. Its other
+    // prerequisites are credited so this gate is the only thing holding it.
+    await t.run(async (ctx) => {
+      const dep = (await ctx.db.get(dependentId))!;
+      const others = (
+        await ctx.db
+          .query("knowledgeNodeEdges")
+          .withIndex("by_to", (q) => q.eq("toKey", dep.skillKey))
+          .collect()
+      ).filter((e) => e.kind === "buildsOn" && e.fromKey !== GATE);
+      for (const e of others) {
+        const node = await ctx.db
+          .query("knowledgeNodes")
+          .withIndex("by_nodeKey", (q) => q.eq("nodeKey", e.fromKey))
+          .first();
+        await ctx.db.insert("practiceMastery", {
+          scholarId,
+          skillKey: e.fromKey,
+          domain: node?.domain ?? dep.domain,
+          repetition: 5,
+          halfLifeDays: 30,
+          lastPracticedAt: Date.now(),
+          frontier: false,
+          source: "practice",
+          updatedAt: Date.now(),
+        });
+      }
+    });
+    for (let i = 0; i < 6; i++) {
+      await asScholar.mutation(api.practiceSkills.submitAnswer, { scholarId, itemId, answer: "14" });
+    }
+    const gate = await t.run(async (ctx) =>
+      ctx.db
+        .query("practiceMastery")
+        .withIndex("by_scholar_skill", (q) => q.eq("scholarId", scholarId).eq("skillKey", GATE))
+        .first(),
+    );
+    expect(gate?.frontierAdvancedAt).toBeDefined();
+    const reopened = await t.run(async (ctx) => ctx.db.get(dependentId));
+    expect(reopened?.frontier).toBe(true);
   });
 
   test("a second tap writes an ordinary miss (nothing left to drop)", async () => {
@@ -252,6 +293,27 @@ describe("don't-know drops never-demonstrated credit", () => {
     });
     const row = await t.run(async (ctx) => ctx.db.get(masteryId));
     expect(row?.repetition).toBe(3);
+  });
+
+  test("re-probe credit: inferred credit drops, a probe she answered herself is kept", async () => {
+    const inferred = await setup({ source: "reprobe" });
+    await inferred.asScholar.mutation(api.practiceSkills.submitAnswer, {
+      scholarId: inferred.scholarId,
+      itemId: inferred.itemId,
+      answer: "",
+      dontKnow: true,
+    });
+    expect((await inferred.t.run(async (ctx) => ctx.db.get(inferred.masteryId)))?.repetition).toBe(0);
+
+    const shown = await setup({ source: "reprobe" });
+    await priorAttempt(shown.t, shown.scholarId, { lane: "reprobe", source: "reprobe" });
+    await shown.asScholar.mutation(api.practiceSkills.submitAnswer, {
+      scholarId: shown.scholarId,
+      itemId: shown.itemId,
+      answer: "",
+      dontKnow: true,
+    });
+    expect((await shown.t.run(async (ctx) => ctx.db.get(shown.masteryId)))?.repetition).toBe(3);
   });
 
   test("reprobe-labelled credit that once advanced the frontier is kept", async () => {

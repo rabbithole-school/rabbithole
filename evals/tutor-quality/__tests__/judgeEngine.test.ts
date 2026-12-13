@@ -14,6 +14,9 @@ import {
   extractJson,
   judgeEngineName,
   judgeProvenance,
+  judgeUsage,
+  recordJudgeUsage,
+  resetJudgeUsage,
   validateToolInput,
   type JudgeTool,
 } from "../lib/judgeEngine";
@@ -174,5 +177,22 @@ describe("assertJudgeNotWeaker id normalisation", () => {
   test("accepts dotted ids for both judge and tutor", () => {
     expect(() => assertJudgeNotWeaker(["claude-opus-5.5"], "claude-fable-5.1")).not.toThrow();
     expect(() => assertJudgeNotWeaker(["claude-opus-5.5"], "claude-opus-4.8")).toThrow(/weaker/);
+  });
+});
+
+describe("judge usage accounting", () => {
+  test("sums every call's tokens by model and resets", () => {
+    resetJudgeUsage();
+    recordJudgeUsage(MODELS.OPUS_5_5, { input_tokens: 100, output_tokens: 40, cache_read_input_tokens: 7000 });
+    recordJudgeUsage(MODELS.OPUS_5_5, { input_tokens: 50, output_tokens: 10, cache_creation_input_tokens: 7000 });
+    expect(judgeUsage()[MODELS.OPUS_5_5]).toEqual({
+      inputTokens: 150,
+      cacheWriteTokens: 7000,
+      cacheWrite1hTokens: 0,
+      cacheReadTokens: 7000,
+      outputTokens: 50,
+    });
+    resetJudgeUsage();
+    expect(judgeUsage()).toEqual({});
   });
 });

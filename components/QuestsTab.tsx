@@ -4,10 +4,12 @@
  * Teacher-facing Quests tab.
  *
  * One row per scholar. Each row lists that scholar's Quests
- * (units.authorScholarId = scholar). "New Quest" creates a new
- * scholar-owned Unit with one seeded lesson + kickoff activity.
- * Clicking a Quest opens the full Unit Designer at
- * /teacher/curriculum/<id> — same editing surface as any other unit.
+ * (units.authorScholarId = scholar). "Suggest a Quest" offers one through
+ * `questProposals.offerQuest` (TRA-696): one thing the scholar makes (an app,
+ * a presentation or a Python program), already approved, with the teacher as
+ * advisor, on the scholar's Quests tab as "Picked for you". An offer not yet
+ * started opens its conversation in Messages; any other Quest opens the Unit
+ * Designer at /teacher/curriculum/<id>.
  *
  * Previously this tab maintained its own one-off task model
  * (activities.scholarId) with bespoke dialogs. That was unified into
@@ -16,7 +18,6 @@
  */
 
 import { useState } from "react";
-import { useRouter } from "next/navigation";
 import NextLink from "next/link";
 import { useMutation, useQuery } from "convex/react";
 import { api } from "@/convex/_generated/api";
@@ -38,6 +39,7 @@ import {
 } from "@chakra-ui/react";
 import {
   MagnifyingGlass,
+  RocketLaunch,
   ShootingStar,
 } from "@phosphor-icons/react";
 import { PageHeader } from "@/components/ui/PageHeader";
@@ -63,7 +65,10 @@ import {
   ActivityCardTitle,
 } from "@/components/ui/ActivityCard";
 import { toaster } from "@/lib/toaster";
+import { serverErrorMessage } from "@/lib/serverErrorMessage";
 import { formatRelative } from "@/lib/relativeTime";
+import { QuestKindPicker } from "@/components/QuestKindPicker";
+import { questKindLabel, type QuestKind } from "@/shared/questRows";
 import { useActiveInstitution } from "@/hooks/useActiveInstitution";
 import { QUEST_LIFECYCLE_LABELS } from "@/components/questLifecycleLabels";
 
@@ -173,7 +178,11 @@ function QuestCard({ u }: { u: QuestUnitRow }) {
   return (
     <ActivityCard
       density="compact"
-      href={curriculumUnitHref(u._id)}
+      href={
+        u.offerThreadId
+          ? `/teacher/messages?thread=${u.offerThreadId}`
+          : curriculumUnitHref(u._id)
+      }
       ariaLabel={u.title}
     >
       <HStack gap={2} minW={0}>
@@ -244,8 +253,9 @@ function QuestCard({ u }: { u: QuestUnitRow }) {
         </ActivityCardMeta>
       )}
       <ActivityCardMeta fontSize="2xs" mt={0.5}>
-        {u.lessonCount} lesson{u.lessonCount === 1 ? "" : "s"} ·{" "}
-        {u.activityCount} activit{u.activityCount === 1 ? "y" : "ies"}
+        {/* A Quest from the rebuild is one thing the scholar makes: say what. */}
+        {(u.questKind && questKindLabel(u.questKind)) ||
+          `${u.lessonCount} lesson${u.lessonCount === 1 ? "" : "s"} · ${u.activityCount} activit${u.activityCount === 1 ? "y" : "ies"}`}
         {u.source === "teacher" ? " · 🌠 destination" : " · self-made"}
       </ActivityCardMeta>
     </ActivityCard>
@@ -253,7 +263,6 @@ function QuestCard({ u }: { u: QuestUnitRow }) {
 }
 
 export function QuestsTab() {
-  const router = useRouter();
   const { scopeParam } = useActiveInstitution();
   const scholars = useQuery(api.users.listScholars, {
     institutionScope: scopeParam,
@@ -280,7 +289,7 @@ export function QuestsTab() {
   const [participation, setParticipation] =
     useState<ScholarParticipationSelection>(DEFAULT_SCHOLAR_PARTICIPATION);
   // Groups + affinity for the scope tier. The scholar rows themselves still
-  // come from listScholars above (the "Suggest a quest" dialog names a scholar
+  // come from listScholars above (the "Suggest a Quest" dialog names a scholar
   // from that same list, guests included).
   const { groups, myScholarIds } = useScholarRoster({
     includeProgramGuests: participation.extendedEducation,
@@ -427,7 +436,7 @@ export function QuestsTab() {
               aria-label="Search scholars or Quest titles"
               placeholder={
                 units.length === 0
-                  ? "No Quests yet — use 'Suggest a quest' to start one"
+                  ? "No Quests yet — use 'Suggest a Quest' to start one"
                   : "Search scholars or Quest titles…"
               }
               size="sm"
@@ -529,14 +538,14 @@ export function QuestsTab() {
             onClick={() => setPickerOpen(true)}
           >
             <ShootingStar size={14} weight="fill" style={{ marginRight: 4 }} />
-            Suggest a quest
+            Suggest a Quest
           </Button>
         </Flex>
 
         {units.length === 0 ? (
           <EmptyState
             title="No Quests yet"
-            hint="Use “Suggest a quest” to set the first destination."
+            hint="Use “Suggest a Quest” to offer a scholar something to make."
           />
         ) : filteredUnits.length === 0 ? (
           <EmptyState title="No matches." />
@@ -651,11 +660,9 @@ export function QuestsTab() {
           scholarId={addingFor.scholarId}
           scholarName={addingFor.scholarName}
           onClose={() => setAddingFor(null)}
-          onCreated={(unitId) => {
-            setAddingFor(null);
-            // New Quest → Edit tab (the outline); Summary would be empty.
-            router.push(curriculumUnitHref(unitId, { pane: "edit" }));
-          }}
+          // The offer lands in the Suggested lane right here; it has no
+          // lessons to design, so the board stays put.
+          onOffered={() => setAddingFor(null)}
         />
       )}
     </>
@@ -685,7 +692,7 @@ function ScholarPickerDialog({
             <Dialog.Header px={6} pt={6} pb={2}>
               <Dialog.Title asChild>
                 <Heading size="md" color="navy.500" fontFamily="heading">
-                  Suggest a quest to which scholar?
+                  Suggest a Quest to which scholar?
                 </Heading>
               </Dialog.Title>
             </Dialog.Header>
@@ -724,44 +731,67 @@ function ScholarPickerDialog({
   );
 }
 
-// ── Dialog: create a new Quest for a scholar ─────────────────────────
+// ── Dialog: offer a Quest to a scholar ───────────────────────────────
+
+/** The mission limit `questProposals.offerQuest` enforces
+ *  (units.QUEST_MISSION_LIMITS), as the proposal card reads it too. */
+const MISSION_MAX = 140;
+/** The name limit it enforces (questProposals.QUEST_PROPOSAL_TITLE_MAX). */
+const TITLE_MAX = 80;
 
 function AddQuestDialog({
   scholarId,
   scholarName,
   onClose,
-  onCreated,
+  onOffered,
 }: {
   scholarId: Id<"users">;
   scholarName: string;
   onClose: () => void;
-  onCreated: (unitId: Id<"units">) => void;
+  onOffered: () => void;
 }) {
-  const create = useMutation(api.units.createAndOfferQuestForScholar);
+  const offer = useMutation(api.questProposals.offerQuest);
+  const [kind, setKind] = useState<QuestKind>("app");
   const [title, setTitle] = useState("");
+  const [mission, setMission] = useState("");
   const [submitting, setSubmitting] = useState(false);
+  const ready = !!title.trim() && !!mission.trim() && !submitting;
 
   const handleSubmit = async () => {
-    if (!title.trim()) return;
+    if (!ready) return;
     setSubmitting(true);
     try {
-      const result = await create({
+      await offer({
         scholarId,
+        kind,
         title: title.trim(),
+        mission: mission.trim(),
       });
       toaster.success({
-        title: `🌠 Suggested to ${scholarName}`,
-        description: "It's in their “Suggested by your teacher” list now — a guided destination they can start when ready.",
+        title: `Offered to ${scholarName}`,
+        description:
+          "It's on their Quests tab, picked for them by you, and you're its advisor. Its conversation is in Messages.",
       });
-      onCreated(result.unitId);
+      onOffered();
     } catch (e) {
       toaster.error({
-        title: "Failed",
-        description: e instanceof Error ? e.message : String(e),
+        title: "Couldn't offer the Quest",
+        // Production hides a plain Error's text, and a refusal here is
+        // usually that this scholar isn't one you can offer to.
+        description: serverErrorMessage(
+          e,
+          "Something went wrong, or this scholar isn't one you can offer a Quest to.",
+        ),
       });
       setSubmitting(false);
     }
   };
+
+  const fieldLabel = (text: string) => (
+    <Text fontSize="sm" color="charcoal.500" fontFamily="heading" fontWeight="600">
+      {text}
+    </Text>
+  );
 
   return (
     <Dialog.Root open={true} onOpenChange={(d) => !d.open && onClose()}>
@@ -771,39 +801,53 @@ function AddQuestDialog({
           <StyledDialogContent maxW="540px">
             <Dialog.Header px={6} pt={6} pb={2}>
               <Stack gap={0.5}>
-                <SectionEyebrow>{`Suggest a quest to ${scholarName}`}</SectionEyebrow>
+                <SectionEyebrow>{`Suggest a Quest to ${scholarName}`}</SectionEyebrow>
                 <Dialog.Title asChild>
                   <Heading size="md" color="navy.500" fontFamily="heading">
-                    What&apos;s the quest?
+                    What will they make?
                   </Heading>
                 </Dialog.Title>
               </Stack>
             </Dialog.Header>
             <Dialog.Body px={6} py={4}>
               <Stack gap={4}>
-                <Text fontSize="xs" color="charcoal.400" fontFamily="body">
-                  Drops it into {scholarName}&apos;s “Suggested by your teacher”
-                  list as a guided destination. You&apos;ll land in the
-                  Designer to flesh it out (lessons, activities, a badge). It
-                  only becomes a quest in progress once they start it.
+                <Text fontSize="sm" color="charcoal.500" fontFamily="body">
+                  A Quest is one thing {scholarName} makes. It goes on their
+                  Quests tab as picked for them by you, already approved, and
+                  you become its advisor. They see the name and the mission.
                 </Text>
+                <Stack gap={1.5}>
+                  {fieldLabel("It will be")}
+                  <QuestKindPicker
+                    value={kind}
+                    onChange={setKind}
+                    ariaLabel="It will be"
+                    disabled={submitting}
+                  />
+                </Stack>
                 <Stack gap={1}>
-                  <Text
-                    fontSize="xs"
-                    color="charcoal.400"
-                    fontFamily="heading"
-                    fontWeight="600"
-                  >
-                    Quest title
-                  </Text>
+                  {fieldLabel("Name")}
                   <Input
                     value={title}
-                    onChange={(e) => setTitle(e.target.value)}
-                    placeholder="e.g. Word Detective — morphology"
+                    onChange={(e) => setTitle(e.target.value.slice(0, TITLE_MAX))}
+                    maxLength={TITLE_MAX}
+                    placeholder="e.g. Tide Pool Guide"
+                    aria-label="Name"
                     disabled={submitting}
                     autoFocus
+                  />
+                </Stack>
+                <Stack gap={1}>
+                  {fieldLabel("Mission")}
+                  <Input
+                    value={mission}
+                    onChange={(e) => setMission(e.target.value.slice(0, MISSION_MAX))}
+                    maxLength={MISSION_MAX}
+                    placeholder="What they'll make, and who it's for"
+                    aria-label="Mission"
+                    disabled={submitting}
                     onKeyDown={(e) => {
-                      if (e.key === "Enter" && title.trim() && !submitting) {
+                      if (e.key === "Enter" && !e.nativeEvent.isComposing) {
                         handleSubmit();
                       }
                     }}
@@ -823,17 +867,17 @@ function AddQuestDialog({
                   _hover={{ bg: "violet.600" }}
                   fontFamily="heading"
                   fontWeight="600"
-                  disabled={!title.trim() || submitting}
+                  disabled={!ready}
                   onClick={handleSubmit}
                 >
                   {submitting ? (
                     <>
-                      <Spinner size="xs" mr={2} /> Suggesting...
+                      <Spinner size="xs" mr={2} /> Offering...
                     </>
                   ) : (
                     <>
-                      <ShootingStar size={14} weight="fill" style={{ marginRight: 4 }} />
-                      Suggest it
+                      <RocketLaunch size={14} weight="fill" style={{ marginRight: 4 }} />
+                      Offer it
                     </>
                   )}
                 </Button>

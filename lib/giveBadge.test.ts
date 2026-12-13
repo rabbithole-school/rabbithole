@@ -60,6 +60,7 @@ describe("giveBadge", () => {
       mode: "classFocus" as const,
       setAt: local("2026-11-17T09:00:00"),
       endsAt: local("2026-11-21T00:00:00"), // end of Fri, Nov 20
+      openUntilKind: true,
     };
     expect(giveBadge(entry, { nowMs: NOW, timeZone: TZ })).toEqual({
       kind: "openUntil",
@@ -76,6 +77,7 @@ describe("giveBadge", () => {
       mode: "classFocus" as const,
       setAt: NOW,
       endsAt: local("2026-11-25T00:00:00"), // end of Tue, Nov 24
+      openUntilKind: true,
     };
     expect(giveBadge(entry, { nowMs: NOW, timeZone: TZ })).toMatchObject({
       text: "Open until Tue, Nov 24",
@@ -90,10 +92,28 @@ describe("giveBadge", () => {
           setAt: null,
           startsAt: local("2026-11-17T09:00:00"),
           endsAt: local("2026-11-21T00:00:00"),
+          openUntilKind: true,
         },
         { nowMs: local("2026-11-21T08:00:00"), timeZone: TZ },
       ),
     ).toEqual({ kind: "openUntil", text: "Open until Fri", closed: false });
+  });
+
+  it("reads the stored finish, never the dates (TRA-726)", () => {
+    // Open until today, given today.
+    expect(
+      giveBadge(
+        { mode: "classFocus", setAt: NOW, endsAt: local("2026-11-18T00:00:00"), openUntilKind: true },
+        { nowMs: NOW, timeZone: TZ },
+      ),
+    ).toEqual({ kind: "openUntil", text: "Open until Tue", closed: false });
+    // Stored in class, with an end on a later day.
+    expect(
+      giveBadge(
+        { mode: "classFocus", setAt: NOW, endsAt: local("2026-11-21T00:00:00"), openUntilKind: false },
+        { nowMs: NOW, timeZone: TZ },
+      ),
+    ).toEqual({ kind: "inClass", text: IN_CLASS_LABEL });
   });
 
   it("says No end date for a give that stays until the teacher clears it", () => {

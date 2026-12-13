@@ -138,6 +138,16 @@ export function duplicateActivityDesign(
             ...(source.buildContract.gate
               ? { gate: source.buildContract.gate }
               : {}),
+            // The world shape's own fields (lib/buildContract.ts).
+            ...(source.buildContract.world !== undefined
+              ? { world: source.buildContract.world }
+              : {}),
+            ...(source.buildContract.question !== undefined
+              ? { question: source.buildContract.question }
+              : {}),
+            ...(source.buildContract.limits
+              ? { limits: [...source.buildContract.limits] }
+              : {}),
           }
         : undefined,
     allowSilence: isApp ? source.allowSilence : undefined,

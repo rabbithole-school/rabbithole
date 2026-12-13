@@ -2,6 +2,7 @@ import { defineSchema, defineTable } from "convex/server";
 import { v, type Infer } from "convex/values";
 import { authTables } from "@convex-dev/auth/server";
 import { ROLES } from "./lib/roles";
+import { aideDocumentKindValidator } from "./lib/aideDocumentKinds";
 import {
   seedOriginValidator,
   seedStatusValidator,
@@ -230,8 +231,8 @@ const guardianFormAnswersValidator = v.union(
 );
 
 // Validated union of the six documented arithmetic error patterns (Ashlock
-// taxonomy; see convex/lib/practice/errorPatterns.ts — the same taxonomy
-// real scholars' practiceErrorEvents are tagged with). Explicit literals give a
+// taxonomy; see convex/lib/practice/errorPatterns.ts — the taxonomy the old
+// practiceErrorEvents rows are tagged with). Explicit literals give a
 // precise document type; the compile-time assertion below keeps this set in
 // exact sync with the canonical ErrorPattern union (adding a pattern there
 // breaks the build until it's added here too).
@@ -383,12 +384,12 @@ const sessionTableFields = {
     // at the end of a build (set_provocation). Shown in the Flair tab under
     // "Something to figure out"; each call replaces it, empty clears it.
     provocation: v.optional(v.string()),
-    // Vibecode only: the scholar's PARKING LOT. Feature requests the designer
-    // declined to build in the assignment version (no domain twin, or asked
-    // before the contract's gate was met) are parked here, never refused, so
-    // the scholar keeps ownership of the idea for the free-play version they
-    // build after the assignment. Appended by the designer's park_idea tool;
-    // rendered as chips in the Workshop (web + native).
+    // The scholar's PARKING LOT: ideas saved for later, never refused. In the
+    // App designer's stance only weapons and what one app cannot do are
+    // parked; in a tutor-stance mission a tangent waits here until the gate
+    // is met (convex/prompts.ts). Parked ideas are unparked and built in the
+    // same session (park_idea / unpark_idea); rendered as chips in the
+    // Workshop (web + native).
     parkingLot: v.optional(
       v.array(
         v.object({
@@ -417,13 +418,13 @@ const sessionTableFields = {
         to: v.optional(v.number()),
       }),
     ),
-    // Vibecode only: this session is the scholar's FREE PLAY version — their
-    // own copy of the app after the assignment version is done, where the
-    // parked ideas get built. Created by sessions.startFreePlay from the
-    // assignment session (`freePlayOf`), which it copies the app and the
-    // parking lot from. Counts toward nothing: no completion, no deliverable,
-    // no starter autosave, no assignment scope (assignmentId stays unset), and
-    // the designer runs with no model contract (lib/freePlay.ts).
+    // LEGACY (no writer since 2026-11-09, f40d9efad): a free-play COPY of an
+    // app session (`freePlayOf` = the session it copied). None are made now:
+    // "Build it now" simply continues building in the same session (no copy is
+    // made). Old copies still open, and lib/freePlayLineage.ts walks them so
+    // archive and app time cover them. They count toward nothing (no
+    // completion, deliverable or assignment scope). Never key new behaviour or
+    // metrics on these fields; see .claude/rules/rabbithole-app-activities.md.
     freePlay: v.optional(v.boolean()),
     freePlayOf: v.optional(v.id("sessions")),
     // A TILE SESSION: a scholar opened a first-party app from their Apps
@@ -502,6 +503,16 @@ const sessionTableFields = {
     // job's live scheduler state before trusting it.
     observerPendingJobId: v.optional(v.id("_scheduled_functions")),
     observerPendingSince: v.optional(v.number()),
+    // The pending job is a flush (session ended, or the unread turns would
+    // outgrow the transcript window): a later turn never pushes it out.
+    // Cleared with the two fields above when a run begins.
+    observerPendingFlush: v.optional(v.boolean()),
+    // Newest scholar turn (`_creationTime`) the last observer pass that got a
+    // model answer had read (lib/observerShared.ts observerReadWatermark). A
+    // run with no scholar turn newer than this skips the model call unless a
+    // caller forces it. Separate from alertEvidenceThrough, which only an
+    // alerting pass advances.
+    observerReadThrough: v.optional(v.number()),
     // The post-tool tutor message that naturally closes the activity. Completion
     // UI is anchored immediately after this message so later voluntary chat
     // cannot make a new question look like part of the completion handoff.
@@ -554,6 +565,11 @@ const sessionTableFields = {
           earnedAt: v.number(),
           removedAt: v.optional(v.number()),
           removedBy: v.optional(v.id("users")),
+          // A found truth: the index into the world contract's `invariants`
+          // that this flair matched (convex/lib/spottedFlair.ts). Only the
+          // index is kept, never the teacher's sentence. Absent on flair for
+          // an idea of the scholar's own.
+          truthIndex: v.optional(v.number()),
         }),
       ),
     ),
@@ -1285,10 +1301,17 @@ export default defineSchema({
     // default to the primary institution, hiding guests.
     institutionId: v.optional(v.id("institutions")),
     // Program guests participate in Extended Education offerings without
-    // inheriting full-school operations. Absent preserves the legacy meaning:
-    // a fully enrolled scholar.
+    // inheriting full-school operations. A visitor is a child visiting, not
+    // enrolled (an applicant's discovery visit): they sit in a regular class
+    // for the day but are not counted as one of the school's scholars. Absent
+    // preserves the legacy meaning: a fully enrolled scholar. See
+    // lib/enrollmentStanding.ts.
     enrollmentStanding: v.optional(
-      v.union(v.literal("enrolled"), v.literal("program_guest")),
+      v.union(
+        v.literal("enrolled"),
+        v.literal("program_guest"),
+        v.literal("visitor"),
+      ),
     ),
     // Withdrawn: the scholar has left the school. Set (an ISO date, e.g.
     // "2026-11-14") on the day they left; absent = a current scholar. A
@@ -1322,7 +1345,7 @@ export default defineSchema({
     //     only to a scholar-admin caller (null on a self-read), it is not in
     //     the shared aide read-tool layer that parents also reach, and it is in
     //     no export, one-sheet, or printed form.
-    //  2. Consumed by staff-facing generators (end-of-day check-in, class
+    //  2. Consumed by staff-facing generators (class
     //     digest, staff aide, observer) and by parent-report DRAFTS
     //     (parentReports.ts), which a teacher who knows the family reads and
     //     edits before anything is published (Andy, 2026-11-18). Other peer-
@@ -1345,12 +1368,9 @@ export default defineSchema({
     // WRITE mode (TRA-503): own | voice — how the scholar's words get in.
     // Unset = own. Teacher-set only.
     writeMode: v.optional(writeModeValidator),
-    // WRITING-DERIVED grade estimate, INFO-ONLY (TRA-513): shown under the Write
-    // row of the profile, never promoted into `readingLevel`. Every input is the
-    // scholar's own TYPED tutor chat (dictated turns and handwriting are excluded);
-    // nothing observes what they can READ. Not a
-    // Lexile measure, not a normed assessment, not a screener. Stored only when
-    // drawn from >= MIN_TYPED_WORDS_FOR_ESTIMATE typed words.
+    // WRITING-DERIVED grade estimate from the scholar's typed tutor chat
+    // (TRA-513). No longer written (Dec 2026): nothing read it. The three
+    // readingLevelSuggestion* fields stay only for existing rows.
     readingLevelSuggestion: v.optional(v.string()),
     /** When `readingLevelSuggestion` was computed. Without it the age is unknowable. */
     readingLevelSuggestionAt: v.optional(v.number()),
@@ -2632,23 +2652,26 @@ export default defineSchema({
 
   analyses: defineTable({
     sessionId: v.id("sessions"),
-    engagementScore: v.optional(v.number()),
-    complexityLevel: v.optional(v.number()),
+    engagementScore: v.optional(v.number()), // no longer written (Dec 2026)
+    complexityLevel: v.optional(v.number()), // no longer written (Dec 2026)
+    // LEGACY: no longer written (Dec 2026). The observer answers "does an
+    // adult need to come over?" instead (convex/comeOverAlert.ts); old rows
+    // keep their scores.
     onTaskScore: v.optional(v.number()),
     topics: v.optional(v.array(v.string())),
     learningIndicators: v.optional(v.array(v.string())),
     concernFlags: v.optional(v.array(v.string())),
     summary: v.optional(v.string()),
-    suggestedIntervention: v.optional(v.string()),
-    promptVersion: v.optional(v.string()),
+    suggestedIntervention: v.optional(v.string()), // no longer written (Dec 2026)
+    promptVersion: v.optional(v.string()), // no longer written (Dec 2026)
     // TRA-515: the observer's judgment of the grade at which a typical child
     // produces the LANGUAGE (vocabulary + sentence complexity) the scholar
     // used in the window it read — spoken turns count; spelling doesn't. Canonical
     // level (`normalizeReadingLevel`). Stored only when drawn from at least
-    // MIN_SCHOLAR_WORDS_FOR_TALK_JUDGMENT scholar words (`talkWords`). Evidence
-    // for the profile's Talk row; it never sets the talk level.
+    // MIN_SCHOLAR_WORDS_FOR_TALK_JUDGMENT scholar words. Evidence for the
+    // profile's Talk row; it never sets the talk level.
     talkLevel: v.optional(v.string()),
-    talkWords: v.optional(v.number()),
+    talkWords: v.optional(v.number()), // no longer written (Dec 2026)
   }).index("by_session", ["sessionId"]),
 
   observations: defineTable({
@@ -3142,9 +3165,9 @@ export default defineSchema({
     .index("by_scholar_revealedAt", ["scholarId", "revealedAt"]),
 
   // OBSERVATION: the durable, stateful funnel for a rare scholar-facing
-  // "moment" opened from the learning record. `practiceChoiceEvents` and
-  // `practiceErrorEvents` are intentional SIBLING ledgers: immutable telemetry
-  // for teacher/observer reads, while this table is scholar-facing and patched
+  // "moment" opened from the learning record. `practiceChoiceEvents` is an
+  // intentional SIBLING ledger: immutable telemetry for teacher/observer
+  // reads, while this table is scholar-facing and patched
   // as its interaction outcome advances. Combining them in one
   // kind-discriminated table would blur privacy boundaries and force unrelated
   // mutability and index needs into one contract.
@@ -3263,7 +3286,7 @@ export default defineSchema({
 
   // ─── Instructional "Launchpad" per-scholar lifecycle ledger (v1) ──────────
   // ONE offer row per (scholar, key). Like `momentEvents` (and unlike the
-  // immutable `practiceChoiceEvents`/`practiceErrorEvents` telemetry siblings)
+  // immutable `practiceChoiceEvents` telemetry sibling)
   // this is a scholar-facing, PATCHED lifecycle row. Independent nullable
   // timestamps record the funnel — shown → (skip=try | show) → viewed /
   // completed / dismissed — plus an append-only `retrievals` log for later
@@ -3557,10 +3580,8 @@ export default defineSchema({
     // multiple-choice answer stored as its option label rather than its wire
     // index, a manipulative's opaque state capped to its own bound). Optional +
     // additive: legacy rows (and a Don't-Know, which carries no answer) simply
-    // have none. Without it a
-    // miss is an undiagnosable boolean — the error classifier
-    // (`practiceErrorEvents`) is derived from THIS text, so it stays silent on
-    // any miss the classifier can't read, and no teacher surface can say more
+    // have none. Without it a miss is an undiagnosable boolean, and no teacher
+    // surface (the node drawer's recent misses, the Daily Reader) can say more
     // than "got it wrong." Teacher/analytics-only; never re-served to a scholar.
     answerText: v.optional(v.string()),
     // Marks a GRADE-ONLY retry submission (the `record:false` re-attempt during
@@ -3578,6 +3599,11 @@ export default defineSchema({
     // boundary. Optional for rolling compatibility: legacy rows without it retain
     // the previous retry + lane rules, while every new writer stamps a value.
     breakerEligible: v.optional(v.boolean()),
+    // When the practice come-over question was asked after this miss
+    // (convex/practiceComeOver.ts). Stamped once, as the ask starts; the
+    // sitting's own stamped rows pace the asks (one per 2 minutes, 20 per
+    // sitting). Absent on every row nobody asked about.
+    comeOverAskedAt: v.optional(v.number()),
     // True only when the server rendered answer-producing worked steps or a
     // teaching scaffold with this graded attempt. Additive telemetry lets
     // resilience recovery reject assisted "fresh" evidence without asking the
@@ -3588,6 +3614,10 @@ export default defineSchema({
     // sets `scaffolded`: neither is a bare demonstration. This separate flag
     // preserves which provenance occurred.
     selfReportedHelp: v.optional(v.boolean()),
+    // The scholar's "That was a lucky guess" — the same admission as
+    // `selfReportedHelp` with a different reason, so it also sets `scaffolded`
+    // and shares `helpAdmissionUndo`. At most one of the two is set.
+    selfReportedGuess: v.optional(v.boolean()),
     // Exactly what the admission changed, so an un-press restores THAT and
     // nothing else. Without it an undo would have to guess, and the wrong guess
     // hands back a fluency claim that was never earned (a server-detected
@@ -3683,6 +3713,17 @@ export default defineSchema({
     breakerLifecycle: v.optional(
       v.object({
         version: v.literal(2),
+        // How the episode began. Absent: the three-misses-in-a-row step-in,
+        // which submitAnswer stopped opening on 2026-11-22; these rows are
+        // history, plus any step-in still open at deploy time, which runs to
+        // its end. "persistent": the next-sitting walkthrough of a
+        // skill the weekly classifier calls persistent
+        // (lib/practice/restedSkills.ts `persistentPlan`), written lazily by
+        // `recordBreakerRecoveryLifecycle` on the trigger attempt of an EARLIER
+        // sitting. Readers that count or resume step-ins ignore persistent
+        // entries: they are not "three misses in a row", and their trigger sits
+        // outside any live miss streak.
+        entry: v.optional(v.literal("persistent")),
         triggerNodeKey: v.string(),
         triggeredAt: v.number(),
         repairShownAt: v.optional(v.number()),
@@ -3720,12 +3761,10 @@ export default defineSchema({
     ),
     // The scholar's own working, as a cropped PNG of the Scratchpad, captured
     // automatically when this attempt was a MISS (never on a correct answer, and
-    // never when the pad is empty). It exists because the thing that is supposed
-    // to carry "where they went wrong" — `practiceErrorEvents` — is derived from
-    // the ANSWER, so it stays silent on any miss the classifier can't read, and
-    // it encodes a buggy-algorithm PATTERN, never HOW FAR the scholar got. A kid
-    // who set the problem up correctly and slipped at step 3 is otherwise
-    // indistinguishable from one who never started; the working is the only
+    // never when the pad is empty). It exists because the typed answer
+    // (`answerText`) records only where the scholar ended up, never HOW FAR
+    // they got. A kid who set the problem up correctly and slipped at step 3 is
+    // otherwise indistinguishable from one who never started; the working is the only
     // record of the difference.
     //
     // Never exposed as a browsable record to the scholar or a parent. Same-problem
@@ -3781,6 +3820,11 @@ export default defineSchema({
     // any domain would invalidate every loaded page), so the domain lives in
     // the index. Legacy rows without `domain` fall outside every range.
     .index("by_scholar_domain_createdAt", ["scholarId", "domain", "createdAt"])
+    // A scholar's persistent-skill openers (`breakerLifecycle.entry`). An
+    // opener lives on an EARLIER sitting's miss, so no createdAt range finds
+    // one that ran just now; restingSkillKeys reads this (empty for nearly
+    // every scholar) to rest a skill whose opener stopped this sitting.
+    .index("by_scholar_lifecycle_entry", ["scholarId", "breakerLifecycle.entry"])
     .index("by_createdAt", ["createdAt"]),
 
   // ─── Reimagined closure headline cache (governed generation) ─────────
@@ -4155,18 +4199,15 @@ export default defineSchema({
     updatedAt: v.number(),
   }).index("by_scholar_domain", ["scholarId", "domain"]),
 
-  // Practice-derived error events (Wave C, "C3" — raise-the-ceiling plan §7).
-  // One append-only row per CLASSIFIED wrong answer in the drill: the
-  // buggy-algorithm pattern (Ashlock literature) the classifier
-  // (convex/lib/practice/errorPatterns.ts) recognised at grade time. This is
-  // the OBSERVER-channel signal that feeds the teacher-only misconception flag
-  // on a node — it is NOT a write to the teacher's authored record
-  // (masteryObservations), and unlike that table it needs no sessionId (practice
-  // has no session entity). A flag opens when ≥3 of the SAME pattern land inside
-  // a rolling 14-day window (convex/lib/practice/errorFlags.ts) and auto-clears
-  // by construction once the errors stop (old rows age past the window). Rows
-  // are teacher-only on read; never surfaced to the scholar. `nodeKey` == the
-  // knowledgeNodes join key (a.k.a. skillKey on the per-scholar tables).
+  // LEGACY (Dec 2026): no reader and no writer. One row per wrong drill answer
+  // the retired buggy-arithmetic classifier recognised (Ashlock patterns). The
+  // classifier, the ≥3-in-14-days practice flag, auto-remediation and the
+  // weekly friction line were deleted; the table stays defined so existing
+  // rows still validate. Only delete paths touch it: the scholar-delete
+  // cascade (lib/cascade.ts, by_scholar), the clone purge
+  // (adminCloneScholar.ts, by_scholar) and retired-item content repair
+  // (practiceSkills.ts, by_item). A later cleanup can drop the table once
+  // someone with prod approval clears the remaining rows.
   practiceErrorEvents: defineTable({
     scholarId: v.id("users"),
     nodeKey: v.string(),
@@ -4176,9 +4217,6 @@ export default defineSchema({
     createdAt: v.number(),
   })
     .index("by_scholar", ["scholarId"])
-    .index("by_scholar_domain", ["scholarId", "domain"])
-    .index("by_scholar_domain_createdAt", ["scholarId", "domain", "createdAt"])
-    .index("by_scholar_node", ["scholarId", "nodeKey"])
     .index("by_item", ["itemId"]),
 
   // Scholar practice-choice events — an append-only OBSERVATION record of the
@@ -4204,6 +4242,37 @@ export default defineSchema({
   })
     .index("by_scholar_createdAt", ["scholarId", "createdAt"])
     .index("by_scholar_domain_strand", ["scholarId", "domain", "strand"]),
+
+  // A scholar's "new words": one row per (scholar, word), the first time they
+  // used an uncommon real word in their own messages (the rule lives in
+  // lib/newWords.ts). Written by the daily ingest in convex/scholarNewWords.ts
+  // so the parent Reading & writing tab and the teacher profile read a small
+  // table instead of rescanning every transcript. A row only ever moves to an
+  // earlier first use; it is never otherwise edited.
+  scholarNewWords: defineTable({
+    scholarId: v.id("users"),
+    word: v.string(),
+    tier: v.union(v.literal("uncommon"), v.literal("rare")),
+    // The `_creationTime` of the message where the word first appeared.
+    firstUsedAt: v.number(),
+    // That message's sentence holding the word, as the child wrote it, capped.
+    sentence: v.string(),
+    sessionId: v.id("sessions"),
+    // True when that message was dictated (speech-to-text can mishear a
+    // child), so the parent tab can say so beside the sentence.
+    spoken: v.optional(v.boolean()),
+  })
+    .index("by_scholar_word", ["scholarId", "word"])
+    .index("by_scholar_firstUsedAt", ["scholarId", "firstUsedAt"]),
+
+  // The ingest cursor for scholarNewWords, one row per scholar. Messages up to
+  // `ingestedThrough` have been read; `firstWritingAt` is the scholar's first
+  // counted message ever, which sets the "words they already had" baseline.
+  scholarNewWordsIngest: defineTable({
+    scholarId: v.id("users"),
+    ingestedThrough: v.number(),
+    firstWritingAt: v.optional(v.number()),
+  }).index("by_scholar", ["scholarId"]),
 
   // Tune-up checkpoint (§4B) — an offer-based, untimed, UNSCORED mixed-topic
   // retention check that audits fluent skills, especially INFERRED credit
@@ -4292,7 +4361,12 @@ export default defineSchema({
     evidenceType: v.string(),
     attemptContext: v.string(),
     studentInitiated: v.boolean(),
+    // The standards the tagger linked this note to (convex/standardsMapper.ts).
+    // Missing: the tagger never read it; [] : read, nothing found.
     standardIds: v.optional(v.array(v.id("standards"))),
+    // Tags a teacher took off ("Doesn't fit" on Skills › Science). The tagger
+    // never writes these back, a re-tag included (patchStandardIds).
+    rejectedStandardIds: v.optional(v.array(v.id("standards"))),
     supersedesId: v.optional(v.id("masteryObservations")),
     isSuperseded: v.boolean(),
     // Set when this row was superseded by the write-path dedup BACKSTOP
@@ -4328,9 +4402,8 @@ export default defineSchema({
     fluencyObservedAt: v.optional(v.number()),
     // ─── PCM dimension tag (assessment-and-goals §4) ────────────────────
     // Optional observer tag placing this evidence on one of Carl's four PCM
-    // dimensions, populated ONLY where the observer judged it clear-cut.
-    // Absent = untagged (the common case) — the binder still counts the row,
-    // it just doesn't attribute it to a dimension. Never a kid-facing grade.
+    // dimensions. No longer written (Dec 2026): nothing read it. Session
+    // signals keep their tag.
     pcmDimension: v.optional(pcmDimensionValidator),
   })
     .index("by_scholar", ["scholarId"])
@@ -4351,6 +4424,171 @@ export default defineSchema({
     // Without this a per-scholar-day read is an unbounded `by_scholar` scan
     // over a scholar's entire lifetime of observations.
     .index("by_scholar_observedAt", ["scholarId", "observedAt"]),
+
+  // ─── Competency scores (the standards lens for reading and writing) ──
+  // One row per (scholar, framework competency, scoring pass): where a model
+  // placed the child's OWN work on the Common Core grade scale, in half
+  // grades (K = 0; finishing grade N reads N + 1.0, the `mathLevel` scale).
+  // Frameworks are data (shared/competencyFrameworks.ts); the scorer is
+  // convex/competencyScoring.ts, run only on a teacher's request.
+  //
+  // Supersession like masteryObservations: a new pass inserts fresh rows and
+  // marks the previous current ones `isSuperseded`, so history is kept for
+  // growth over time. Parent competencies (writing) are NEVER stored — their
+  // level is a read-time roll-up (shared/competencyLevels.ts). `status:
+  // "no_data"` rows carry why (too few fit pieces, or the tasks never asked
+  // for the skill) and are never a low number.
+  //
+  // TEACHER-FACING, with one narrow family read: the parent Reading & writing
+  // page and the parent aide see levels, the strengths' and weaknesses' points with quoted
+  // spans stripped, and piece titles and dates, never a quote
+  // (convex/competencyScores.ts → parentCompetencyAreas, the only reader
+  // beside the teacher reads). No scholar or tutor-context read touches it.
+  competencyScores: defineTable({
+    scholarId: v.id("users"),
+    institutionId: v.optional(v.id("institutions")),
+    framework: v.string(),
+    competency: v.string(),
+    // "suggestion": a suggested rating for a teacher-rated part
+    // (`Competency.suggestedFrom`), read from the scholar's filed Decibel
+    // meter takes. It never counts as the rating: a teacher confirms it
+    // through competencyRatings, and no family or report read returns it.
+    status: v.union(v.literal("level"), v.literal("no_data"), v.literal("suggestion")),
+    // Set only on a "suggestion" row; its points are in `strengths`, each
+    // tied to a take by `refId`.
+    suggestedRating: v.optional(
+      v.union(v.literal("developing"), v.literal("in_progress"), v.literal("proficient")),
+    ),
+    // Median of the scorer runs; min of their lows; max of their highs.
+    level: v.optional(v.number()),
+    low: v.optional(v.number()),
+    high: v.optional(v.number()),
+    // Each run's level, in run order.
+    runs: v.optional(v.array(v.number())),
+    // From the median run, so the words match the number. `refId`: the piece
+    // a suggestion's point rests on (a take's portfolio item).
+    strengths: v.array(v.object({ point: v.string(), quote: v.string(), refId: v.optional(v.string()) })),
+    weaknesses: v.array(v.object({ point: v.string(), quote: v.string() })),
+    rationale: v.optional(v.string()),
+    // Skills the tasks never asked for (the fit check) — never weaknesses.
+    notElicited: v.array(v.string()),
+    noDataReason: v.optional(
+      v.union(
+        v.literal("no_pieces"),
+        v.literal("too_few_pieces"),
+        v.literal("not_elicited"),
+      ),
+    ),
+    // The fit pieces the level was read from.
+    pieces: v.array(
+      v.object({
+        kind: v.union(
+          v.literal("writing"),
+          v.literal("scan"),
+          v.literal("submitted"),
+          v.literal("answers"),
+          // A Decibel meter take (refId: its portfolio item), on a suggestion row.
+          v.literal("decibel_take"),
+        ),
+        refId: v.string(),
+        // The session a teacher reads the piece in (writing boxes, submitted
+        // text, answers). Absent on a scan and on rows scored before
+        // 2026-11-25, which forScholar resolves from refId.
+        sessionId: v.optional(v.id("sessions")),
+        title: v.string(),
+        date: v.number(),
+        // Fingerprint of the piece as the scorer read it
+        // (lib/competencyEvidence.ts → pieceContentHash). Absent on rows
+        // scored before 2026-11-25.
+        contentHash: v.optional(v.string()),
+      }),
+    ),
+    pieceCount: v.number(),
+    // Fingerprint of the instructions this row was placed under: the
+    // placement rubric for a level or no-data row, the oral rubric plus the
+    // takes for a suggestion (competencyScoring.ts). A later pass whose fit
+    // pieces and rubric hash both match keeps this row instead of re-placing
+    // it. Absent on rows scored before 2026-11-25.
+    rubricHash: v.optional(v.string()),
+    // Fingerprint of everything the pass read; equal → the next pass skips.
+    evidenceHash: v.string(),
+    model: v.string(),
+    frameworkVersion: v.number(),
+    scoredAt: v.number(),
+    isSuperseded: v.boolean(),
+    // A teacher's level wins over the model's on every surface. Carried onto
+    // the next pass's row until a teacher clears it.
+    override: v.optional(
+      v.object({
+        level: v.number(),
+        note: v.optional(v.string()),
+        byUserId: v.id("users"),
+        at: v.number(),
+      }),
+    ),
+  })
+    .index("by_scholar_framework_current", ["scholarId", "framework", "isSuperseded"])
+    .index("by_scholar_framework_competency", ["scholarId", "framework", "competency", "scoredAt"]),
+
+  // ─── Competency fit verdicts (the scorer's memory of the fit check) ──
+  // One row per (scholar, framework, evidence piece): for each competency,
+  // whether the fit check judged this piece fair evidence for it. A verdict
+  // is decided once and reused, so re-running the scorer can't reshuffle
+  // which pieces a level rests on. It is re-judged only when the piece's
+  // content changes (`contentHash`) or that competency's fit rubric changes
+  // (the entry's `rubricHash`, from the fit prompt and that competency's
+  // guidance: convex/competencyScoring.ts). competencyScores can't carry it:
+  // its rows record only the pieces that fit, and are superseded per pass.
+  // Internal to the scorer; no teacher, family, scholar or tutor read.
+  competencyFitVerdicts: defineTable({
+    scholarId: v.id("users"),
+    institutionId: v.optional(v.id("institutions")),
+    framework: v.string(),
+    // `${kind}:${refId}` of the evidence piece.
+    pieceKey: v.string(),
+    contentHash: v.string(),
+    verdicts: v.array(
+      v.object({
+        competency: v.string(),
+        rubricHash: v.string(),
+        fit: v.boolean(),
+        // "model": the fit check said so. "seeded": carried over from a
+        // competencyScores row scored before verdicts were stored.
+        source: v.union(v.literal("model"), v.literal("seeded")),
+        at: v.number(),
+      }),
+    ),
+    updatedAt: v.number(),
+  }).index("by_scholar_framework", ["scholarId", "framework"]),
+
+  // ─── Competency ratings (a teacher's hand rating, three steps) ────────
+  // Some framework competencies are rated by a teacher, never scored by a
+  // model: reading fluency's four parts (accuracy, automaticity, rate,
+  // prosody), each developing / in progress / proficient
+  // (shared/competencyFrameworks.ts → COMPETENCY_RATINGS). That is a
+  // different kind of fact from competencyScores — a person's judgment made
+  // whenever they choose, with no evidence pieces, runs or grade level — so
+  // it gets its own table rather than optional fields on the scorer's rows,
+  // and a scoring pass can never supersede it.
+  //
+  // Supersession like competencyScores: a new rating marks the previous
+  // current row for that competency `isSuperseded`, so history is kept.
+  // Clearing supersedes with no new current row.
+  //
+  // TEACHER-FACING, with the one narrow family read competencyScores has:
+  // the parent Reading & writing page sees a rated part's label and rating
+  // only (convex/competencyScores.ts → parentCompetencyAreas).
+  competencyRatings: defineTable({
+    scholarId: v.id("users"),
+    institutionId: v.optional(v.id("institutions")),
+    framework: v.string(),
+    competency: v.string(),
+    rating: v.union(v.literal("developing"), v.literal("in_progress"), v.literal("proficient")),
+    note: v.optional(v.string()),
+    ratedBy: v.id("users"),
+    ratedAt: v.number(),
+    isSuperseded: v.boolean(),
+  }).index("by_scholar_framework_current", ["scholarId", "framework", "isSuperseded"]),
 
   teacherMasteryOverrides: defineTable({
     scholarId: v.id("users"),
@@ -4576,9 +4814,7 @@ export default defineSchema({
     sessionId: v.id("sessions"),
     studentInitiated: v.boolean(),
     transcriptExcerpt: v.optional(v.string()),
-    // Optional PCM tag (assessment-and-goals §4). A connection is almost
-    // always "connections"-dimension evidence, but the observer may tag a
-    // prompted-vs-unprompted nuance; absent = untagged.
+    // Optional PCM tag (assessment-and-goals §4). No longer written (Dec 2026).
     pcmDimension: v.optional(pcmDimensionValidator),
   })
     .index("by_scholar", ["scholarId"])
@@ -5237,14 +5473,18 @@ export default defineSchema({
     // kind="vibecode" only: the scholar edit policy for the App designer's
     // Edit | Play control (TRA-301, review/teacher-build-flow.html §2 states
     // F–H). "always" (and absent) offers both segments; "never" renders no
-    // control at all (Play is the only state); "afterCompletion" locks Edit
-    // until the scholar's activityCompletions row exists. A teacher's own
-    // build session is never gated. Enforced server-side per turn
+    // control at all (Play is the only state). A teacher's own build session
+    // is never gated. Enforced server-side per turn
     // (convex/lib/workshopPolicy.ts); clients only render what the read says.
+    // Read every stored value through `editAccessOf` (shared/workshopMode.ts).
     editAccess: v.optional(
       v.union(
         v.literal("always"),
         v.literal("never"),
+        // LEGACY (retired 2026-11-23, branch claude/app-finish-snapshot):
+        // "afterCompletion" locked Edit until the scholar finished. Finishing
+        // changes no rules, so no writer offers it and `editAccessOf` reads it
+        // as "always". Old rows keep it; no migration.
         v.literal("afterCompletion"),
       ),
     ),
@@ -5264,11 +5504,22 @@ export default defineSchema({
     // its old name for stored rows. Written by the teacher's aide alongside the
     // build brief; absent on legacy activities, where the designer behaves as
     // before. See review/designer-steering-plan.html.
+    //
+    // WORLD shape (2026-11-23): a non-empty `world` marks it. `world` is what
+    // the app is a model of (≤80 chars), `invariants` hold what stays real
+    // (1–3 truths, hidden from scholars), `question` is the one open question
+    // scholars see (≤90), `limits` are the teacher's own constraints (0–5).
+    // A world row stores `freedoms: []` and no `gate`. Rows without a world
+    // keep the mission shape above. Read every row through
+    // `resolveBuildContract` (lib/buildContract.ts), never the raw fields.
     buildContract: v.optional(
       v.object({
         invariants: v.array(v.string()),
         freedoms: v.array(v.string()),
         gate: v.optional(v.string()),
+        world: v.optional(v.string()),
+        question: v.optional(v.string()),
+        limits: v.optional(v.array(v.string())),
       }),
     ),
     // RETIRED (kind="vibecode"): let the designer end a turn without replying
@@ -6785,12 +7036,12 @@ export default defineSchema({
       v.object({
         kind: v.literal("homework"),
       }),
-      // TRA-726 step 1 (widen): "Open until a date", a focus whose window runs
-      // to the end of a later school day. Read exactly as a `focus` ending on
-      // a later day is read today (lib/pushes.ts `isTimedFocusKind`,
-      // shared/openUntil.ts `isOpenUntil`). Only the TRA-726 backfill writes
-      // it, and the schedule store keeps it on rows that have it; writers
-      // switch to it in a later step, and the date guess retires after that.
+      // "Open until a date" (TRA-726): a focus whose window runs to the end of
+      // its closing day. Every reader treats it as a timed focus
+      // (lib/pushes.ts `isTimedFocusKind`) except where it asks whether the
+      // give is open-until, which only this kind answers yes
+      // (shared/openUntil.ts `isOpenUntil`). Writers store it from the
+      // teacher's finish; nothing reads a give's dates to decide.
       v.object({ kind: v.literal("openUntil") }),
     ),
 
@@ -7903,7 +8154,9 @@ export default defineSchema({
   mcpServiceTokens: defineTable({
     institutionId: v.id("institutions"),
     userId: v.id("users"),
-    kind: v.union(v.literal("teacher"), v.literal("staff")),
+    // "finance" is the primary school's Finance service account: finance:read
+    // only, always read-only, issued by a platform admin (mcpServiceAccounts.ts).
+    kind: v.union(v.literal("teacher"), v.literal("staff"), v.literal("finance")),
     tokenHash: v.string(), // sha256 hex of the plaintext token
     tokenHint: v.string(), // last 4 chars of the plaintext, for display
     // true: the token signs in as the institution's READ-ONLY service user
@@ -7921,6 +8174,24 @@ export default defineSchema({
     .index("by_hash", ["tokenHash"])
     .index("by_institution", ["institutionId"])
     .index("by_user", ["userId"]),
+
+  // One-time upload links for files sent over the MCP connector
+  // (convex/mcpUploads.ts). A connector client (Claude Tag, Claude Code) holds
+  // the file on its own disk, and a file can't travel inside a tool call, so
+  // upload_scholar_document over MCP mints one of these, bound to who asked,
+  // which scholar and what kind of document. The client POSTs the bytes to
+  // rabbithole.school/api/mcp/upload/<token> (rewritten in next.config.js to
+  // the /mcp-upload/ HTTP action). Only the token's sha256 is stored; a ticket
+  // works once and expires after 10 minutes.
+  mcpUploadTickets: defineTable({
+    tokenHash: v.string(), // sha256 hex of the plaintext token
+    callerUserId: v.id("users"),
+    scholarId: v.id("users"),
+    kind: aideDocumentKindValidator,
+    title: v.string(),
+    expiresAt: v.number(),
+    usedAt: v.optional(v.number()),
+  }).index("by_hash", ["tokenHash"]),
 
   // ── SLACK BOT (the third agent transport) ─────────────────────────────
   // See review/slack-bot-plan.md + .claude/rules/rabbithole-slack-bot.md.
@@ -8067,7 +8338,9 @@ export default defineSchema({
 
   // Outbound notification queue for group-linked channels (Phase 3).
   // Digest-mode events accumulate here until the hourly flush posts one
-  // activity update in the day's check-in thread; immediate-mode events skip it.
+  // activity update in the thread of that day's end-of-day post (the builds
+  // post, or Friday's screen-time roundup). A day with neither drops its lines
+  // once it is over. Immediate-mode events skip the queue.
   slackNotificationQueue: defineTable({
     groupId: v.id("scholarGroups"),
     channelId: v.string(),
@@ -8075,20 +8348,33 @@ export default defineSchema({
     // Stable producer identity. Revisions with the same key replace the pending
     // line; once sent, the next revision starts a new digest-window row.
     dedupeKey: v.optional(v.string()),
+    // The scholar the line names, so a pending line can be dropped when that
+    // scholar stops counting in staff roundups before it posts (withdrawn, or
+    // marked a visitor). Absent on lines queued before this field existed.
+    scholarId: v.optional(v.id("users")),
     sent: v.boolean(),
   })
     .index("by_sent", ["sent"])
     .index("by_group_dedupe_sent", ["groupId", "dedupeKey", "sent"]),
 
-  // One row per posted end-of-day check-in — the per-channel/per-day dedupe
-  // and the pointer from a date to its thread. Claimed BEFORE the Slack post
+  // One row per channel per day with end-of-day posts (convex/eodCheckin.ts):
+  // "Today's builds" when someone built something, and Friday's "Screen time
+  // this week". A day with neither gets no row. The row is the per-channel,
+  // per-day dedupe and the pointer from a date to the thread hourly activity
+  // updates reply in. Claimed BEFORE the Slack post
   // (reserve-before-external-call) so a crash mid-post can't double-post.
+  // Lifecycle since the summary was retired (2026-12-03): `parent_pending` =
+  // claimed, `reply_pending` = the day's builds and roundup are prepared,
+  // `completed` / `failed`. `parent_staged` and the `parentText` /
+  // `replyText` / `initialQueueIds` fields belong to the retired summary;
+  // older rows still carry them, and an unfinished one is cancelled.
   eodCheckins: defineTable({
     channelId: v.string(),
     dateKey: v.string(), // Institution-local calendar day, "YYYY-MM-DD"
-    // `threadTs` is staged immediately after the parent succeeds. Rows written
-    // before `lifecycle` existed used this field only when fully finalized, so
-    // an absent lifecycle + threadTs remains a completed legacy check-in.
+    // The builds post's ts, staged as soon as it lands; on a Friday with no
+    // builds, the roundup's ts. Rows written before `lifecycle` existed used
+    // this field only when fully finalized, so an absent lifecycle + threadTs
+    // remains a completed legacy check-in.
     threadTs: v.optional(v.string()),
     lifecycle: v.optional(
       v.union(
@@ -8099,19 +8385,19 @@ export default defineSchema({
         v.literal("failed"),
       ),
     ),
-    // The retry worker always uses the original check-in day and persisted reply
-    // payload, never the next cron run's date key or a newly-generated summary.
+    // The retry worker always uses the original day and the prepared payload,
+    // never the next cron run's date key.
     dayStartMs: v.optional(v.number()),
     dateLabel: v.optional(v.string()),
     institutionId: v.optional(v.id("institutions")),
-    // Durable generated parent hook. Persisted before Slack delivery so a retry
-    // reconciles or reposts the same headline rather than regenerating it.
+    // LEGACY (retired 2026-12-03, decision board card "reader-1"): the
+    // generated summary hook and wrap-up. Nothing writes them now.
     parentText: v.optional(v.string()),
     replyText: v.optional(v.string()),
-    // Screenshots of apps scholars built that day, posted into the thread just
-    // above the wrap-up. Persisted with the reply so a retry posts the same
-    // images (after re-checking the roster and the session by these ids); the
-    // blobs belong to the sessions' render checks, not to this row.
+    // Screenshots of apps scholars built that day, the "Today's builds" post.
+    // Persisted when the day is prepared so a retry posts the same images
+    // (after re-checking the roster and the session by these ids); the blobs
+    // belong to the sessions' render checks, not to this row.
     buildSnapshots: v.optional(
       v.array(
         v.object({
@@ -8124,11 +8410,10 @@ export default defineSchema({
       ),
     ),
     // Fridays: the weekly screen-time roundup, posted to the channel as its
-    // own message after the check-in. Persisted with the reply so a retry
-    // reconciles or posts the same text.
+    // own message after the builds post. Persisted when the day is prepared so
+    // a retry reconciles or posts the same text.
     weekScreenTimeText: v.optional(v.string()),
-    // Exact rows rendered into the initial wrap-up. Rows arriving after this
-    // snapshot remain pending for the next hourly activity update.
+    // LEGACY (retired 2026-12-03): queue rows the old wrap-up rendered.
     initialQueueIds: v.optional(v.array(v.id("slackNotificationQueue"))),
     // One durable hourly batch per thread. Persisting the payload lets a later
     // cron reconcile an ambiguous Slack response without duplicating the reply.
@@ -8935,15 +9220,16 @@ export default defineSchema({
     scholarId: v.optional(v.id("users")),
     sessionId: v.optional(v.id("sessions")),
     deepLink: v.optional(v.string()),
-    // Practice breaker alerts use the alert row as their Slack thread receipt:
-    // the threshold-crossing attempt identifies the episode, while the Slack
-    // coordinates let one later outcome reply land under the original alert.
+    // LEGACY (2026-12-10): every practice* field on this table was written only
+    // by the three-miss practice note (`practice_stuck` /
+    // `practice_not_yet_taught`, convex/practiceStuckAlert.ts), which is
+    // retired. Nothing writes or reads them now; they stay so old rows
+    // validate. slackChannelId and slackMessageTs are live for every kind.
     practiceTriggerAttemptId: v.optional(v.id("practiceAttempts")),
     practiceDiagnosis: v.optional(v.string()),
     practiceDiagnosisReadyAt: v.optional(v.number()),
     slackChannelId: v.optional(v.string()),
     slackMessageTs: v.optional(v.string()),
-    // Freeze the skill reading at the first outcome claim, not each Slack retry.
     practiceOutcomeSkillState: v.optional(
       v.object({
         label: v.string(),
@@ -8980,7 +9266,6 @@ export default defineSchema({
     .index("by_dedup", ["dedupKey"])
     .index("by_scholar", ["scholarId"])
     .index("by_scholar_created", ["scholarId", "createdAt"])
-    .index("by_practice_trigger", ["practiceTriggerAttemptId"])
     // A reply in an alert's Slack thread finds its alert (and so its scholar
     // and session) from the thread's root ts, with no Slack call.
     .index("by_slack_message", ["slackChannelId", "slackMessageTs"]),
@@ -10052,6 +10337,22 @@ export default defineSchema({
     // this item has never had heading extraction.
     documentHeading: v.optional(v.string()),
     label: v.optional(v.string()),
+    // The school subject this work belongs to: one of the school's class
+    // names (`schoolSubjectOptions`, lib/classLink.ts), so it groups under the
+    // same family-portfolio tile as assignment work. Picked by the intake read
+    // of the page, or set by staff in the upload queue. Used only when the
+    // work's assignment names no subject (filed as "No assignment", or a unit
+    // with none): the assignment's class and unit always win. "" means the
+    // page was read and fits none of the school's subjects, or staff chose no
+    // subject; undefined means nobody has looked (the backfill's selector).
+    subject: v.optional(v.string()),
+    // The day the work was done, when that isn't the day it arrived: the date
+    // written on the page (copied by the intake read) or one staff set in the
+    // upload queue. Stored as noon, school time, on that day (a page carries
+    // no time of day). Undefined is "Now": the work is dated by its arrival.
+    // Read it through `portfolioWorkTime` (lib/scanWorkDate.ts), never
+    // `_creationTime`, wherever scanned work is placed in time.
+    workDate: v.optional(v.number()),
     // Matching.
     detectedName: v.optional(v.string()), // raw name read off the page
     matchConfidence: v.optional(v.number()), // 0–1 from the matcher
@@ -10095,11 +10396,20 @@ export default defineSchema({
     // cohort as a body-of-work item but produces no deliverable.
     activityId: v.optional(v.id("activities")),
     // Undefined legacy rows retain their pre-migration guardian visibility. New
-    // writers are explicit: ordinary school ingest stays family-visible, while
-    // capture-station evidence starts staff-only until it is curated.
+    // writers are explicit: a scan waits staff-only until a teacher files it,
+    // and filing it to an assignment or to "No assignment" shares it with its
+    // scholars' families unless a teacher chose staff only
+    // (`staffOnlyWasChosen` in lib/portfolioStatus.ts). A scan the AI files on
+    // arrival shares only when it matched an assignment the scholar is on.
+    // Capture-station builds and decibel-meter talks start staff-only until
+    // a teacher curates them.
     familyVisibility: v.optional(
       v.union(v.literal("staff_only"), v.literal("attributed_families")),
     ),
+    // When a teacher last set `familyVisibility` by hand (the share button).
+    // Marks staff-only as a choice that refiling keeps. Unset on rows from
+    // before 2026-12-02, where an assignment is the only evidence of one.
+    familyVisibilitySetAt: v.optional(v.number()),
     uploadedBy: v.optional(v.id("users")), // null for Drive-sourced
     // Legacy redraw fields; no writer since 2026-09. Kept until stored blobs
     // are cleaned up.
@@ -10140,10 +10450,6 @@ export default defineSchema({
     .index("by_matchStatus", ["matchStatus"])
     .index("by_processingStatus", ["processingStatus"])
     .index("by_processing_match", ["processingStatus", "matchStatus"])
-    .index("by_processing_assignment", [
-      "processingStatus",
-      "assignmentStatus",
-    ])
     .index("by_institution_processing_status", [
       "institutionId",
       "processingStatus",
@@ -10152,11 +10458,6 @@ export default defineSchema({
       "institutionId",
       "processingStatus",
       "matchStatus",
-    ])
-    .index("by_institution_processing_assignment", [
-      "institutionId",
-      "processingStatus",
-      "assignmentStatus",
     ])
     .index("by_assignment", ["assignmentId"])
     .index("by_activity", ["activityId"])
@@ -10365,7 +10666,16 @@ export default defineSchema({
     failedAt: v.optional(v.number()),
     retryAt: v.optional(v.number()),
     failureReason: v.optional(v.string()),
-  }).index("by_institution_drive_file", ["institutionId", "driveFileId"]),
+    // The Drive file name at claim time. A dead-lettered file (status
+    // "failed", no retryAt) has no portfolio item, so this row is the only
+    // place the scanner inbox can name it. Optional: rows claimed before
+    // 2026-11-24 never recorded it.
+    fileName: v.optional(v.string()),
+  })
+    .index("by_institution_drive_file", ["institutionId", "driveFileId"])
+    // The scanner inbox's "Couldn't read" section lists failed rows: per
+    // school, or across every school for a platform admin's "all" lens.
+    .index("by_status_institution", ["status", "institutionId"]),
 
   // ─── Deleted Drive-scan tombstones ────────────────────────────────
   //
@@ -10928,6 +11238,14 @@ export default defineSchema({
     // rehearsal test whether an activity surfaces and repairs the errors real
     // scholars actually make. Absent for ordinary personas.
     misconception: v.optional(misconceptionValidator),
+    // The kid's school grade ("Kindergarten" … "Grade 5"). Sets how the sim
+    // kid TYPES (typing follows age, not readingLevel). Absent on older rows,
+    // which fall back to readingLevel.
+    grade: v.optional(v.string()),
+    // Kid-only backstory: the rich behavioral detail only the SIMULATED KID
+    // sees. Never fed to the tutor prompt, which keeps the short `dossier`
+    // (giving the tutor the rich profile made it chase tangents, 2026-11-26).
+    backstory: v.optional(v.string()),
   }).index("by_owner", ["ownerId"]),
 
   // A tunable snapshot of an activity's prompt + rubric. The live
@@ -11423,6 +11741,20 @@ export default defineSchema({
       }),
     ),
     courseRating: v.optional(v.number()), // 1–7 overall
+    // The teacher's SEL rubric ratings, on the SEL row only (shared/selRubric.ts).
+    // One entry per area the teacher has touched: a 1–10 score or "not_seen",
+    // and an optional moment that shows it. Staff-only like the ratings above:
+    // parents read the prose (parents.ts serves the text only), and the drafter
+    // gets the rubric's words for the level, never the number.
+    selRatings: v.optional(
+      v.array(
+        v.object({
+          area: v.string(),
+          rating: v.optional(v.union(v.number(), v.literal("not_seen"))),
+          moment: v.optional(v.string()),
+        }),
+      ),
+    ),
     // DEPRECATED (2026-07-02): the AI rating suggestion / anti-anchoring reveal
     // was removed — assessment is teacher-authored; AI help now lives in the
     // curriculum bot (read/write-report tools), not baked-in draft/check.
@@ -11447,7 +11779,7 @@ export default defineSchema({
     signoffs: v.optional(
       v.array(v.object({ userId: v.id("users"), at: v.number() })),
     ),
-    // Per-domain Working Level vector (§10), snapshotted at composer time.
+    // Per-domain Working Level vector (§10). No longer written (Dec 2026).
     workingLevel: v.optional(
       v.object({
         headline: v.optional(v.string()),

@@ -47,11 +47,16 @@ import {
   type ReadLevel,
   type WriteMode,
 } from "./readingLevels";
-import { withBase, scholarPath } from "./channels";
+import { withBase, scholarPath, siteUrl } from "./channels";
+import { MCP_UPLOAD_PUBLIC_PATH, mimeTypeForFileName } from "./mcpUploadLinks";
 import { legacySectionNotes, reportBody, REPORT_SECTION_KEY, reportTitle } from "./parentReport";
+import { selRatingLines } from "../../shared/selRubric";
 
 /** Where the conversation lives — gates the sensitive/destructive tools. */
 export type WriteSurface = "private" | "channel";
+
+/** How a file reaches the upload tools (see makeScholarWriteTools opts). */
+export type FileIntake = "attached" | "uploadLink";
 
 /** A file the teacher attached to this chat turn, already in Convex storage. */
 export type AttachedFile = {
@@ -97,6 +102,10 @@ export async function makeScholarWriteTools(
     allowedScholarIds?: Set<Id<"users">>;
     /** The turn's institution lens (in-app `?inst=`); new accounts land there. */
     institutionScope?: string;
+    /** How a file reaches the upload tools. "attached" (default): the turn's
+     *  attachments or a Slack DM storageRef. "uploadLink": the MCP connector,
+     *  whose client holds the file and gets a one-time upload link instead. */
+    fileIntake?: FileIntake;
   },
 ) {
   const {
@@ -108,6 +117,7 @@ export async function makeScholarWriteTools(
     hasSchoolOperationsAccess = false,
     allowedScholarIds,
     institutionScope,
+    fileIntake = "attached",
   } = opts;
   const { betaTool } = await import(
     "@anthropic-ai/sdk/helpers/beta/json-schema"
@@ -417,7 +427,14 @@ export async function makeScholarWriteTools(
             const notes = legacySectionNotes(r.sections)
               .map((s) => `  • ${s.title}: ${s.body}`)
               .join("\n");
-            return `### ${reportTitle(r.subject)} (${r.status})\n${body || "(no report text yet)"}${notes ? `\n\nEarlier teacher notes:\n${notes}` : ""}`;
+            // The rubric's words, as the drafter reads them: never the number
+            // or the level's name, since this tool's caller can write the report.
+            const { rated, notSeen } = selRatingLines(r.selRatings ?? []);
+            const ratings = [
+              ...rated.map((l) => `  • ${l}`),
+              ...(notSeen.length ? [`  • Not seen enough yet (leave out of the report): ${notSeen.join(", ")}`] : []),
+            ].join("\n");
+            return `### ${reportTitle(r.subject)} (${r.status})\n${body || "(no report text yet)"}${ratings ? `\n\nThe teacher's SEL ratings, in the rubric's words, strongest first (build the SEL report on these):\n${ratings}` : ""}${notes ? `\n\nEarlier teacher notes:\n${notes}` : ""}`;
           });
           return parts.join("\n\n");
         },
@@ -428,7 +445,7 @@ export async function makeScholarWriteTools(
       betaTool({
         name: "write_report",
         description:
-          "Write (replace) a scholar's parent report for one class, or for SEL. It is ONE prose report for parents, about 180 to 240 words in two paragraphs: growth this term with specific skills and examples, then next steps; connect it to any goals the family shared. Only write what the TEACHER asked for or approved, in their voice, grounded in the evidence tools. Never invent a detail: where the evidence is missing, write a bracketed placeholder such as [a moment from class] for the teacher to fill. The teacher edits and publishes it in Reports.",
+          "Write (replace) a scholar's parent report for one class, or for SEL. It is ONE prose report for parents, about 180 to 240 words in two paragraphs: growth this term with specific skills and examples, then next steps; connect it to any goals the family shared. An SEL report rests on the teacher's SEL ratings (get_scholar_report), staff notes and what people saw; never base it on the scholar's sessions with the tutor or on anything read from them (signals, mastery, transcripts). Only write what the TEACHER asked for or approved, in their voice, grounded in the evidence tools. Never invent a detail: where the evidence is missing, write a bracketed placeholder such as [a moment from class] for the teacher to fill. The teacher edits and publishes it in Reports.",
         inputSchema: {
           type: "object" as const,
           properties: {
@@ -852,12 +869,14 @@ export async function makeScholarWriteTools(
   // ── create_scholar_account — scholar-admin, PRIVATE only ──────────────
   // The directory's Add scholar button, for an agent: a new child's account
   // (a discovery visit, a new enrolment). Same core (users.createScholarAs).
+  // Unlike the button, it can start a discovery-visit account as a Visitor,
+  // so the child never counts as enrolled, even before anyone edits them.
   if (isScholarAdmin && isPrivate) {
     tools.push(
       betaTool({
         name: "create_scholar_account",
         description:
-          "Create a new SCHOLAR account at your school — the same as Add scholar in the school directory. Use it when a child who isn't in Rabbithole yet needs an account (a discovery visit, a new enrolment). The account starts in no group, on no assignment and with no iPad: follow up with update_group_membership, add_assignment_scholars and reassign_managed_device as asked. Before calling, tell the person the exact name and username you will use and get a yes. It refuses when a scholar with that name already exists unless createAnyway is true. The scholar signs in on a managed iPad through the iPad's claim, so no password is needed; reset_scholar_password issues a PIN link if one is.",
+          "Create a new SCHOLAR account at your school — the same as Add scholar in the school directory. Use it when a child who isn't in Rabbithole yet needs an account (a discovery visit, a new enrolment). For a child's discovery visit, set visitor: true: the account is marked Visitor, so the child can sign in and join a class for the day but isn't counted as one of the school's enrolled scholars (staff roundups, write-ups, form dashboards, family sharing). Leave it off for a child who is enrolling, and ask if you can't tell which it is. A Rabbithole admin can later change a visitor to Enrolled from Participation on the scholar's profile. The account starts in no group, on no assignment and with no iPad: follow up with update_group_membership, add_assignment_scholars and reassign_managed_device as asked. Before calling, tell the person the exact name and username you will use, and whether it is a visitor account, and get a yes. It refuses when a scholar with that name already exists unless createAnyway is true. The scholar signs in on a managed iPad through the iPad's claim, so no password is needed; reset_scholar_password issues a PIN link if one is.",
         inputSchema: {
           type: "object" as const,
           properties: {
@@ -869,6 +888,11 @@ export async function makeScholarWriteTools(
               type: "string" as const,
               description:
                 "Optional sign-in username (letters, numbers, dot, dash, underscore). Omit to create the account without one.",
+            },
+            visitor: {
+              type: "boolean" as const,
+              description:
+                "True when the account is for a child's discovery visit (visiting, not enrolled). Omit for a child who is enrolling.",
             },
             createAnyway: {
               type: "boolean" as const,
@@ -903,7 +927,12 @@ export async function makeScholarWriteTools(
               return `A scholar named "${existing[0].name}" already exists. Nothing was created. If this is a different child, confirm with the person and call again with createAnyway: true.`;
             }
           }
-          let created: { scholarId: string; name: string; username: string | null };
+          let created: {
+            scholarId: string;
+            name: string;
+            username: string | null;
+            visitor: boolean;
+          };
           try {
             created = await ctx.runMutation(
               internal.teacherAide.createScholarAsCaller,
@@ -912,6 +941,7 @@ export async function makeScholarWriteTools(
                 name,
                 username: input.username,
                 scope: institutionScope,
+                ...(input.visitor ? { visitor: true } : {}),
               },
             );
           } catch (e) {
@@ -924,11 +954,15 @@ export async function makeScholarWriteTools(
           emit({
             toolComplete: {
               name: "create_scholar_account",
-              result: `Created ${created.name}`,
+              result: `Created ${created.name}${created.visitor ? " (visitor)" : ""}`,
             },
           });
           return `Created scholar account "${created.name}"${
             created.username ? ` (username "${created.username}")` : " (no username)"
+          }${
+            created.visitor
+              ? ", marked Visitor: not counted as an enrolled scholar"
+              : ""
           }. ${scholarLink(created.scholarId)}\nNot yet in any group, on any assignment, or on an iPad.`;
         },
       }),
@@ -1093,7 +1127,8 @@ export async function makeScholarWriteTools(
   // Sensitive intake (cognitive assessments, IEPs, parent emails). Consumes
   // a file attached to this turn (in-app + button) OR a storageRef from a
   // Slack DM transcript. Kicks the extract→redact→summarize pipeline.
-  if (isTeacher && isPrivate) {
+  // The MCP connector has neither, so it gets the upload-link form below.
+  if (isTeacher && isPrivate && fileIntake === "attached") {
     tools.push(
       betaTool({
         name: "upload_scholar_document",
@@ -1204,6 +1239,93 @@ export async function makeScholarWriteTools(
             },
           });
           return `Work-sample "${title}" added to ${scholar.name}'s portfolio. A caption is being generated. ${scholarLink(scholar.id)}`;
+        },
+      }),
+    );
+  }
+
+  // ── upload_scholar_document over MCP — teacher/admin, PRIVATE only ─────
+  // A connector client holds the file on its own disk, and a file can't
+  // travel inside a tool call, so this mints a one-time upload link
+  // (convex/mcpUploads.ts) and hands back the command to send the file.
+  // Only a person's own connector is "private": a service account (one
+  // identity for a whole Claude Tag channel) never gets this. No storageRef
+  // here: that handle only means something inside a Slack DM transcript, and
+  // a connector client has no legitimate way to hold one. add_portfolio_item
+  // is left out over MCP for the same reason; it can take this link flow
+  // when someone needs to file work samples from a connector.
+  if (isTeacher && isPrivate && fileIntake === "uploadLink") {
+    tools.push(
+      betaTool({
+        name: "upload_scholar_document",
+        description:
+          "File a document from your own machine onto a scholar's sensitive document record: cognitive or neuropsych assessments, test score reports, IEP/504 plans, parent emails, written observations. A file can't travel inside this tool call, so calling it returns a one-time upload command (it works once, for 10 minutes). Run that command from your shell with the path to the file; the document is filed only when the upload finishes, and the command's reply says whether it worked. If you can't run shell commands, tell the person to attach the file in Rabbithole's Chat tab instead. PDF, JPEG, PNG, WebP and GIF only, up to 20 MB. THE WRITE THAT MATTERS MOST TO CONFIRM: echo the scholar's full name, the file name and the document kind and get an explicit yes BEFORE calling. Processing (extraction, redaction, a teacher-facing summary) starts automatically; the dossier is NOT touched, and findings reach it only through the in-app review.",
+        inputSchema: {
+          type: "object" as const,
+          properties: {
+            scholarName: scholarNameProp,
+            kind: {
+              type: "string" as const,
+              enum: ["assessment", "iep", "parent_email", "observation", "other"] as const,
+              description:
+                "Document kind (a cognitive assessment or a test score report → \"assessment\")",
+            },
+            fileName: {
+              type: "string" as const,
+              description:
+                "The file's name, with its extension (e.g. \"score-report.pdf\"). Sets the upload's content type and the default title.",
+            },
+            title: {
+              type: "string" as const,
+              description: "Human title for the document (default: the file name).",
+            },
+          },
+          required: ["scholarName", "kind", "fileName"] as const,
+        },
+        run: async (input) => {
+          // MCP passes arguments through unvalidated; a client on an old
+          // cached schema may omit fileName.
+          if (typeof input.fileName !== "string" || !input.fileName.trim()) {
+            return "Pass fileName: the file's name with its extension, such as \"score-report.pdf\". Nothing was filed.";
+          }
+          // A client may pass a path; the title is just the file's name.
+          const fileName = input.fileName.split(/[\\/]/).pop()?.trim() || input.fileName;
+          const mimeType = mimeTypeForFileName(fileName);
+          if (!mimeType) {
+            return `Rabbithole can file PDF, JPEG, PNG, WebP or GIF files, and "${fileName}" isn't one of those. Nothing was filed.`;
+          }
+          // Strict: a partial name that fits several scholars is refused, so
+          // a sensitive document can't land on the wrong child.
+          const scholar = await resolveStrict(input.scholarName);
+          if (typeof scholar === "string") return scholar;
+          const title = (input.title ?? fileName).trim() || "Untitled document";
+          const ticket = await ctx.runMutation(
+            internal.mcpUploads.mintDocumentUploadTicket,
+            {
+              callerUserId,
+              scholarId: scholar.id as Id<"users">,
+              kind: input.kind,
+              title,
+            },
+          );
+          if (!ticket.ok) return ticket.message;
+          const uploadUrl = withBase(
+            linkBase || siteUrl(),
+            `${MCP_UPLOAD_PUBLIC_PATH}${ticket.token}`,
+          );
+          emit({
+            toolComplete: {
+              name: "upload_scholar_document",
+              result: `Upload link ready for ${scholar.name}`,
+            },
+          });
+          return [
+            `Upload link ready for ${scholar.name}: ${input.kind}, "${title}". It works once, for the next 10 minutes. Run this from your shell, with the file's path in place of FILE_PATH:`,
+            "",
+            `curl -sS -X POST --data-binary @"FILE_PATH" -H "Content-Type: ${mimeType}" ${uploadUrl}`,
+            "",
+            "Nothing is filed until that upload finishes. Its reply says whether it worked and links the scholar's Documents tab.",
+          ].join("\n");
         },
       }),
     );

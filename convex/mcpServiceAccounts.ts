@@ -19,6 +19,14 @@
 // accumulate session rows and `revokeToken` deletes that one row — which the
 // per-request probe in convex/mcp.ts (whoami) turns into an immediate 401.
 //
+// The FINANCE service account (kind `finance`) is the narrow third: role
+// `staff` holding only `finance:read`, so it has no scholar, roster or
+// curriculum tool at all. It exists so ONE channel's connector can read the
+// school's books as totals without that reaching every channel the Staff
+// account is connected in. First-party: only the live primary school has one,
+// only a platform admin can issue its token (the same person who grants
+// finance access to people), and its token is always read-only.
+//
 // READ-ONLY tokens (`mcpServiceTokens.readOnly`, the default for new tokens):
 // each institution+kind has TWO service users, a full one and a read-only one
 // (`users.readOnly`, the flag the `claude-readonly` prod account uses). A
@@ -35,15 +43,30 @@ import { internalMutation } from "./_generated/server";
 import type { MutationCtx, QueryCtx } from "./_generated/server";
 import { schoolAdminMutation, schoolAdminQuery } from "./lib/customFunctions";
 import { resolveInstitutionLens } from "./lib/institutionLens";
-import { ROLES } from "./lib/roles";
+import { livePrimaryInstitution } from "./lib/primaryInstitution";
+import { ROLES, isPlatformAdminRole } from "./lib/roles";
 import { sha256Hex, randomToken } from "./lib/oauthCrypto";
 import { ensureActiveStaffCapabilityGrant } from "./lib/staffCapabilities";
 import { revokeAuthSession } from "./lib/authSessions";
 import type { Doc, Id } from "./_generated/dataModel";
 
-type ServiceKind = "teacher" | "staff";
-const kindValidator = v.union(v.literal("teacher"), v.literal("staff"));
-const SERVICE_KINDS: ServiceKind[] = ["teacher", "staff"];
+type ServiceKind = "teacher" | "staff" | "finance";
+const kindValidator = v.union(v.literal("teacher"), v.literal("staff"), v.literal("finance"));
+const SERVICE_KINDS: ServiceKind[] = ["teacher", "staff", "finance"];
+
+/**
+ * Who may see or issue the Finance service account's tokens: a platform admin,
+ * for the live primary school. A school admin runs the other two accounts but
+ * does not hand out access to the books.
+ */
+async function mayManageFinanceAccount(
+  ctx: QueryCtx,
+  user: Pick<Doc<"users">, "role">,
+  institution: Doc<"institutions">,
+): Promise<boolean> {
+  if (!isPlatformAdminRole(user.role)) return false;
+  return (await livePrimaryInstitution(ctx))?._id === institution._id;
+}
 
 // Mirrors @convex-dev/auth's default session lifetime (sessions.ts) so the
 // session we hand Convex Auth behaves like one it created itself.
@@ -179,6 +202,15 @@ async function findOrCreateServiceUser(
       grantedBy: adminId,
     });
   }
+  // The finance account holds finance access and nothing else.
+  if (kind === "finance") {
+    await ensureActiveStaffCapabilityGrant(ctx, {
+      granteeUserId: user._id,
+      institutionId: institution._id,
+      capability: "finance:read",
+      grantedBy: adminId,
+    });
+  }
 
   return user;
 }
@@ -208,8 +240,10 @@ export const list = schoolAdminQuery({
       return n;
     };
 
+    const showFinance = await mayManageFinanceAccount(ctx, ctx.user, institution);
     const accounts = [];
     for (const kind of SERVICE_KINDS) {
+      if (kind === "finance" && !showFinance) continue;
       const activeTokens = [];
       for (const t of tokens.filter((t) => t.kind === kind)) {
         activeTokens.push({
@@ -248,7 +282,11 @@ export const issueToken = schoolAdminMutation({
     const lens = await resolveInstitutionLens(ctx, ctx.user, args.scope);
     const institution = lens.institution ?? lens.homeInstitution;
     if (!institution) throw new Error("No institution to issue a token for");
-    const readOnly = args.readOnly ?? true;
+    if (args.kind === "finance" && !(await mayManageFinanceAccount(ctx, ctx.user, institution))) {
+      throw new Error("Only a platform admin can issue a finance token, and only for the primary school");
+    }
+    // A finance token only ever reads, whatever was asked for.
+    const readOnly = args.kind === "finance" ? true : (args.readOnly ?? true);
 
     const user = await findOrCreateServiceUser(
       ctx,

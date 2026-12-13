@@ -43,9 +43,11 @@ import { loadInstitutionClosures } from "./masterSchedule";
 import {
   activeScheduleBlocks,
   isWithinSchoolDay,
+  schoolDayEndLocal,
   schoolDayStartLocal,
 } from "./lib/schoolDay";
 import { schoolTimeLabel, siteUrl, withBase } from "./lib/channels";
+import { formatBedtimeClock } from "../shared/bedtime";
 import { writeAuditLog } from "./lib/auditLog";
 import {
   assertNotImpersonating,
@@ -765,6 +767,7 @@ export const listForAgent = internalQuery({
         ...(device.extendedEducation
           ? { extendedEducation: true as const }
           : {}),
+        ...(device.visitor ? { visitor: true as const } : {}),
       }));
     return { ok: true as const, devices };
   },
@@ -1045,12 +1048,13 @@ export const freezeFromAgent = internalMutation({
 
 // ─── Guardian freezes ───────────────────────────────────────────────────────
 //
-// A guardian can freeze their own child's BunnyPad for as long as they like,
-// so long as it thaws by the time the next school day starts: a family freeze
-// is a family's call about home time, and school time is the school's. Eight
-// hours is always allowed (the original family window, so a freeze at 6am
-// still covers a morning), and nothing outlasts the staff ceiling above.
-// Authorized on GUARDIANSHIP,
+// A guardian can freeze their own child's BunnyPad for as long as they like
+// outside the school day: a family freeze is a family's call about home
+// time, and school time is the school's. So a family freeze is never in
+// force during school hours. Asked for during the school day it is refused
+// (with when school ends); asked for before school it ends by the first
+// bell. Nothing outlasts the staff ceiling above. Planned freezes follow the
+// same rule (applyScheduledGuardianFreeze). Authorized on GUARDIANSHIP,
 // never role, so a staffer who is also a parent at the school can use it for
 // their own child. Guardianship is also the tenancy boundary: a guardian
 // reaches only the `pairedDevices` rows whose `scholarId` is their child.
@@ -1060,7 +1064,8 @@ export const freezeFromAgent = internalMutation({
 // through setFreezeMode / freezeFromAgent, which don't consult the owner.
 // Between two guardians of the same child, the latest request wins.
 
-/** A family freeze may always last this long, whatever the school day. */
+/** With no bell schedule, a family freeze may last this long: the window
+ *  families had before school days were known here. */
 const GUARDIAN_FREEZE_FLOOR_MINUTES = 480;
 /** How far ahead to look for the next school-day start; past this the staff
  *  ceiling (96 hours) binds first anyway. */
@@ -1069,10 +1074,9 @@ const GUARDIAN_FREEZE_LOOKAHEAD_DAYS = 5;
 /**
  * The latest moment a family freeze set at `now` may end: the start of the
  * next school day (the first bell of the institution's Master Schedule on the
- * next open weekday, today included if school hasn't started), but never less
- * than 8 hours from now and never more than the 96-hour staff ceiling. With
- * no bell schedule it stays at the 8-hour floor, the window families had
- * before school days were known here.
+ * next open weekday, today included if school hasn't started), never more
+ * than the 96-hour staff ceiling. With no bell schedule it is 8 hours from
+ * now, the window families had before school days were known here.
  */
 export async function guardianFreezeLatestEnd(
   ctx: QueryCtx,
@@ -1080,13 +1084,12 @@ export async function guardianFreezeLatestEnd(
   timeZone: string,
   now: number,
 ): Promise<number> {
-  const floor = now + GUARDIAN_FREEZE_FLOOR_MINUTES * 60_000;
   const ceiling = now + FREEZE_MAX_MINUTES * 60_000;
   const next = await nextSchoolDayStart(ctx, institutionId, timeZone, now);
-  if (next === "unknown") return floor;
+  if (next === "unknown") return now + GUARDIAN_FREEZE_FLOOR_MINUTES * 60_000;
   // No school day starts within the lookahead (a break): the ceiling binds.
   if (next === null) return ceiling;
-  return Math.min(ceiling, Math.max(floor, next));
+  return Math.min(ceiling, next);
 }
 
 /**
@@ -1121,16 +1124,21 @@ async function nextSchoolDayStart(
   return null;
 }
 
-/** Whether school is in session at `now`: an open day (not a closure or
- *  weekend) inside the Master Schedule's span for that weekday. */
-async function inSchoolDay(
+/**
+ * When today's school day ends (the last bell of the Master Schedule), if
+ * school is in session at `now`: an open day (not a closure or weekend)
+ * inside that weekday's span. Null when school isn't in session. The one
+ * definition of "school hours" for family freezes, planned or immediate, and
+ * for when a come-over page may post (comeOverAlert.ts).
+ */
+export async function schoolDayEndIfInSession(
   ctx: QueryCtx,
   institutionId: Id<"institutions">,
   timeZone: string,
   now: number,
-): Promise<boolean> {
+): Promise<number | null> {
   const blocks = await activeScheduleBlocks(ctx, institutionId);
-  if (!isWithinSchoolDay(blocks, timeZone, now)) return false;
+  if (!isWithinSchoolDay(blocks, timeZone, now)) return null;
   const todayKey = dayKeyForTimezone(now, timeZone);
   const [firstOpen] = schoolDayKeysAfter(
     shiftDayKey(todayKey, -1),
@@ -1138,7 +1146,12 @@ async function inSchoolDay(
     1,
     { maxCalendarDays: 1 },
   );
-  return firstOpen === todayKey;
+  if (firstOpen !== todayKey) return null;
+  const weekday = weekdayForDayKey(todayKey);
+  const end = schoolDayEndLocal(blocks, weekday === 0 ? 7 : weekday);
+  if (end === null) return null;
+  const [h, m] = end.split(":").map(Number);
+  return instantForLocalMinutes(todayKey, h * 60 + m, timeZone);
 }
 
 export const guardianSourceValidator = v.union(
@@ -1235,13 +1248,30 @@ export async function checkGuardianFreeze(
     .collect();
 
   let command: FreezeCommand;
-  if (args.frozen && args.untilClockMinutes !== undefined) {
+  let latestEnd = now + GUARDIAN_FREEZE_FLOOR_MINUTES * 60_000;
+  let timeZone = effectiveInstitutionTimeZone(undefined);
+  if (args.frozen) {
     const institutionId = rows[0]?.institutionId ?? scholar?.institutionId;
     const institution = institutionId ? await ctx.db.get(institutionId) : null;
-    const timeZone = effectiveInstitutionTimeZone(institution?.timeZone);
-    const latestEnd = institutionId
-      ? await guardianFreezeLatestEnd(ctx, institutionId, timeZone, now)
-      : now + GUARDIAN_FREEZE_FLOOR_MINUTES * 60_000;
+    timeZone = effectiveInstitutionTimeZone(institution?.timeZone);
+    if (institutionId) {
+      // School hours are the school's: no family freeze during them.
+      const schoolEnds = await schoolDayEndIfInSession(
+        ctx,
+        institutionId,
+        timeZone,
+        now,
+      );
+      if (schoolEnds !== null) {
+        return {
+          ok: false,
+          message: `School is in session until ${formatBedtimeClock(schoolEnds, timeZone)} today, and family freezes stay out of the school day. You can freeze ${childName}'s BunnyPad from then, or plan a freeze for later.`,
+        };
+      }
+      latestEnd = await guardianFreezeLatestEnd(ctx, institutionId, timeZone, now);
+    }
+  }
+  if (args.frozen && args.untilClockMinutes !== undefined) {
     const clock = args.untilClockMinutes;
     if (args.minutes !== undefined) {
       return { ok: false, message: "A freeze takes a length or an end time, not both." };
@@ -1259,18 +1289,12 @@ export async function checkGuardianFreeze(
     if (untilMs > latestEnd) {
       return {
         ok: false,
-        message: `A family freeze has to end before the next school day starts, so right now it can run until ${schoolTimeLabel(latestEnd, timeZone)} at the latest.`,
+        message: `A family freeze has to end by the time the next school day starts, so right now it can run until ${schoolTimeLabel(latestEnd, timeZone)} at the latest.`,
       };
     }
     command = { kind: "freeze", untilMs };
   } else if (args.frozen) {
     const minutes = args.minutes;
-    const institutionId = rows[0]?.institutionId ?? scholar?.institutionId;
-    const institution = institutionId ? await ctx.db.get(institutionId) : null;
-    const timeZone = effectiveInstitutionTimeZone(institution?.timeZone);
-    const latestEnd = institutionId
-      ? await guardianFreezeLatestEnd(ctx, institutionId, timeZone, now)
-      : now + GUARDIAN_FREEZE_FLOOR_MINUTES * 60_000;
     // Round up: the aide's clock is minute-truncated, so "until 8am" arrives
     // a few seconds long. The end is clamped to latestEnd below, so rounding
     // up never lets a freeze run past the first bell.
@@ -1415,10 +1439,10 @@ export const freezeFromGuardian = internalMutation({
 /**
  * A family's scheduled freeze starting (scheduledFreezes.fire): freeze the
  * child's BunnyPads until `untilMs` as the guardian who planned it. The same
- * rules as a freeze the parent asks for now, applied at the start instant,
- * but stricter about school time: a school freeze in force wins, an
- * occurrence that starts during the school day is skipped, and the end is
- * clamped to the next school day's first bell (no 8-hour floor). A family
+ * rules as a freeze the parent asks for now, applied at the start instant:
+ * a school freeze in force wins, an occurrence that starts during the
+ * school day is skipped, and the end is clamped to the next school day's
+ * first bell. A family
  * freeze already running past `untilMs` is left alone rather than cut short.
  */
 export async function applyScheduledGuardianFreeze(
@@ -1445,17 +1469,12 @@ export async function applyScheduledGuardianFreeze(
   const institutionId = rows[0].institutionId;
   const institution = await ctx.db.get(institutionId);
   const timeZone = effectiveInstitutionTimeZone(institution?.timeZone);
-  // A plan repeats with no one asking each time, so it gets the strict
-  // rule: never during the school day, and over by the next first bell. The
-  // 8-hour floor a parent's freeze-now gets doesn't apply here.
-  if (await inSchoolDay(ctx, institutionId, timeZone, now)) {
+  // The same school-hours rule as freeze-now: never during the school day,
+  // and over by the next first bell.
+  if ((await schoolDayEndIfInSession(ctx, institutionId, timeZone, now)) !== null) {
     return { applied: false, reason: "during the school day" };
   }
-  const nextStart = await nextSchoolDayStart(ctx, institutionId, timeZone, now);
-  const latestEnd =
-    typeof nextStart === "number"
-      ? nextStart
-      : await guardianFreezeLatestEnd(ctx, institutionId, timeZone, now);
+  const latestEnd = await guardianFreezeLatestEnd(ctx, institutionId, timeZone, now);
   const end = Math.min(untilMs, latestEnd);
   if (end < now + 60_000) return { applied: false, reason: "window already over" };
   const toFreeze = rows.filter(

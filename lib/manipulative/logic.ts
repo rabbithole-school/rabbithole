@@ -303,6 +303,27 @@ export function normalizeNumberLineValue(
       : value;
   return Math.round(clamp(normalized, spec.min, spec.max) * 1e12) / 1e12;
 }
+/**
+ * A number-line value as a scholar reads it: at most three decimal places,
+ * trailing zeros dropped, so eighths stay exact (0.625) and drag noise
+ * (0.581494661922) reads as 0.581.
+ */
+export function formatNumberLineValue(value: number): string {
+  return String(Number(value.toFixed(3)));
+}
+/**
+ * The caption under a horizontal number line, shared by web and iPad. The
+ * distance is taken between the values as shown, so the sentence adds up.
+ */
+export function numberLineMovementSummary(spec: NumberLineSpec, value: number): string {
+  const start = Number(spec.start.toFixed(3));
+  const now = Number(value.toFixed(3));
+  if (now === start) {
+    return `Start at ${formatNumberLineValue(start)}. Drag the dot left or right.`;
+  }
+  const direction = now < start ? "left" : "right";
+  return `Started at ${formatNumberLineValue(start)}. Moved ${formatNumberLineValue(Math.abs(now - start))} ${direction}. Now at ${formatNumberLineValue(now)}.`;
+}
 export function initialArray(spec: ArraySpec): ArrayState {
   return { rows: spec.rows, cols: spec.cols };
 }

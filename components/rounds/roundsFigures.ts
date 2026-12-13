@@ -18,23 +18,19 @@
  *     on fluency that predates the crossing stamps, so an early delta can read
  *     as a spike. It is marked, quietly, every time.
  *
- *  3. The reading/writing signals are THREE DIFFERENT INSTRUMENTS and are named
+ *  3. The reading/writing signals are TWO DIFFERENT INSTRUMENTS and are named
  *     separately, always:
  *       • confirmed — a teacher-ratified SETTING the tutor acts on. `setAt` is
  *         when a human ratified it, NOT when anything was measured.
- *       • estimate  — a WRITING-DERIVED grade estimate, computed from the
- *         child's own production (typed chat + OCR'd handwriting). No reception
- *         evidence exists anywhere in this system, so it is never called a
- *         reading level. It is stored only while it DISAGREES, so its presence
- *         is itself the signal.
  *       • writing complexity — Flesch–Kincaid over typed messages
  *         (`lib/readingTrend.ts`), mechanical and already charted on the
  *         profile as the growth chart's Write lane.
+ *     (A third, the observer's writing-derived grade estimate, was retired in
+ *     Dec 2026.)
  *
  * Deliberately absent, because each was judged unsound upstream: band-count
- * deltas ("3 → 5 fluent"), "top strand" by time spent (no time-on-task exists),
- * and week-over-week movement of the writing estimate (only the latest value is
- * stored). Do not approximate any of them here.
+ * deltas ("3 → 5 fluent") and "top strand" by time spent (no time-on-task
+ * exists). Do not approximate either of them here.
  */
 
 import {
@@ -42,9 +38,6 @@ import {
   WRITE_MODE_LABELS,
   talkLevelLabel,
 } from "@/convex/lib/readingLevels";
-
-/** The friction floor is applied server-side; this is only for the caption. */
-export const FRICTION_MISS_FLOOR = 3;
 
 export interface RoundsMathGrade {
   domain: string;
@@ -70,8 +63,6 @@ export interface RoundsPracticeSignals {
   turnedFluentLabels: string[];
   skillsAdvanced: number;
   frontierLabels: string[];
-  frictionSkillLabel: string | null;
-  frictionMisses: number;
   mathGrade: RoundsMathGrade | null;
 }
 
@@ -258,25 +249,6 @@ export function noFiguresLine(
     return `No figures yet — ${scholarName} has not been placed in a practice domain.`;
   }
   return `No figures this week — ${scholarName} did no practice, so there is nothing to count.`;
-}
-
-/**
- * The friction line. The ≥3-miss floor and the "excludes skills that turned
- * fluent this week" exclusion are applied SERVER-SIDE and are calibrated; this
- * only reports them, and must never add a threshold of its own.
- */
-export function frictionLine(
-  row: RoundsPracticeSignals,
-): { headline: string; caption: string } | null {
-  if (!row.frictionSkillLabel) return null;
-  return {
-    headline: `Friction · ${row.frictionSkillLabel} · ${plural(
-      row.frictionMisses,
-      "classified miss",
-      "classified misses",
-    )}`,
-    caption: `Shown from ${FRICTION_MISS_FLOOR} misses up; skills that turned fluent this week are excluded`,
-  };
 }
 
 /* ── The three level instruments ─────────────────────────────────────────── */

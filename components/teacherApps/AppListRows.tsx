@@ -5,23 +5,38 @@
  * scholars built, and both kinds archived (review/teacher-apps-scholar-rows-
  * options.html, Option 2).
  *
- * ONE GRID FOR EVERY ROW. Each row is a `RowShell`: the same four columns
- * (tile · name · reach · actions) from the same template, and the actions are
- * fixed-width slots (preview · primary · archive · chevron), so "Give"
- * and "Open" occupy the same box and Archive and the chevron line up down the
- * list whatever kind of row they sit on. A row that has nothing for a slot
- * leaves it empty rather than letting its neighbours shift.
+ * ONE GRID FOR EVERY ROW. Each row is a `RowShell`: the same five columns
+ * (tile · name · reach · time · actions) from the same template, and the
+ * actions are fixed-width slots (preview · primary · archive · chevron), so
+ * "Give" and "Open" occupy the same box and Archive and the chevron line up
+ * down the list whatever kind of row they sit on. A row that has nothing for
+ * a slot or a column (a catalog app has no time) leaves it empty rather than
+ * letting its neighbours shift. The tile column is wide enough for a scholar
+ * app's 4:3 snapshot, and a catalog app's square launcher tile sits centred
+ * in it.
  *
  * A catalog row is a pointer shortcut to the access drawer and a scholar row
- * one to "view as scholar"; neither is a control, because both hold real
- * buttons and a control nested in a control makes every child activation
- * ambiguous for the keyboard. The chevron is the focusable twin of the click.
+ * one to its details drawer (ScholarAppDrawer); neither is a control, because
+ * both hold real buttons and a control nested in a control makes every child
+ * activation ambiguous for the keyboard. The chevron is the focusable twin of
+ * the click.
  */
 
 import type { ReactNode } from "react";
 import NextLink from "next/link";
-import { Box, Button, Flex, HStack, Stack, Text, chakra } from "@chakra-ui/react";
-import { CaretRight, Plus, Timer, X } from "@phosphor-icons/react";
+import {
+  Box,
+  Button,
+  Flex,
+  HStack,
+  Image,
+  Portal,
+  Stack,
+  Text,
+  Tooltip,
+  chakra,
+} from "@chakra-ui/react";
+import { CaretRight, Eye, Plus, Timer, X } from "@phosphor-icons/react";
 import type { Id } from "@/convex/_generated/dataModel";
 import type { AppTimedWindow } from "@/convex/appAudiences";
 import type { ScholarBuiltApp } from "@/convex/scholarBuiltApps";
@@ -36,6 +51,11 @@ import {
 } from "@/components/ScholarFacepile";
 import { AppTileIcon } from "@/components/ui/AppTileIcon";
 import { TimedAccessChip } from "@/components/teacherApps/TimedAccessChip";
+import {
+  AppTimeBar,
+  useAppTimeWindow,
+} from "@/components/teacherApps/AppTimeBar";
+import { useScholarAppRow } from "@/components/teacherApps/useScholarAppDetail";
 import { formatTimeAgo } from "@/lib/relativeTime";
 import { TEACHER_ARCHIVE_COPY } from "@/shared/teacherArchive";
 
@@ -107,7 +127,15 @@ export function scholarAppHref(app: ScholarBuiltApp): string {
 
 // ── The shared grid ────────────────────────────────────────────────────────
 
+/** A launcher tile (catalog apps, and scholar apps with no snapshot yet). */
 const TILE = "42px";
+/** A scholar app's snapshot: the BunnyPad's 4:3, at the tile's height. */
+const SNAPSHOT_W = "56px";
+const SNAPSHOT_H = "42px";
+/** The tile column fits the wider of the two. */
+const TILE_COL = SNAPSHOT_W;
+/** The time column: a bar and its total. */
+const TIME_COL = "168px";
 const PREVIEW_SLOT = "28px";
 const PRIMARY_SLOT = "116px";
 const SECONDARY_SLOT = "96px";
@@ -117,6 +145,7 @@ function RowShell({
   tile,
   name,
   reach,
+  time = null,
   actions,
   onClick,
   muted = false,
@@ -124,6 +153,8 @@ function RowShell({
   tile: ReactNode;
   name: ReactNode;
   reach: ReactNode;
+  /** The time bar; empty on catalog and archived rows. */
+  time?: ReactNode;
   actions: ReactNode;
   onClick?: () => void;
   muted?: boolean;
@@ -132,8 +163,9 @@ function RowShell({
     <Box
       display="grid"
       gridTemplateColumns={{
-        base: `${TILE} minmax(0, 1fr)`,
-        md: `${TILE} minmax(0, 1fr) minmax(0, 1.15fr) auto`,
+        base: `${TILE_COL} minmax(0, 1fr)`,
+        md: `${TILE_COL} minmax(0, 1fr) minmax(0, 1.15fr) auto`,
+        lg: `${TILE_COL} minmax(0, 1fr) minmax(0, 1.15fr) ${TIME_COL} auto`,
       }}
       columnGap={3}
       rowGap={2}
@@ -149,6 +181,7 @@ function RowShell({
       onClick={onClick}
     >
       <Box
+        justifySelf="center"
         filter={muted ? "grayscale(0.85)" : undefined}
         opacity={muted ? 0.6 : 1}
       >
@@ -158,10 +191,26 @@ function RowShell({
       <Box minW={0} gridColumn={{ base: "2 / -1", md: "auto" }}>
         {reach}
       </Box>
+      {/* Its own column from lg. Narrower, it drops to a line under the name
+          (and, md, under the reach beside it), and only on a row that has
+          time, so a catalog row grows no empty line. */}
+      <Box
+        minW={0}
+        display={{ base: time ? "block" : "none", lg: "block" }}
+        gridColumn={{ base: "2 / -1", md: "2 / 4", lg: "auto" }}
+        gridRow={{ base: "auto", md: "2", lg: "auto" }}
+      >
+        {time}
+      </Box>
       {/* On a narrow screen the actions take the whole row width, so the
           fixed slots fit a phone; they stay the same slots, so they still
-          line up row to row. */}
-      <Box gridColumn={{ base: "1 / -1", md: "auto" }} justifySelf="start">
+          line up row to row. On md the time line sits under the row, so the
+          actions are pinned to the first line. */}
+      <Box
+        gridColumn={{ base: "1 / -1", md: "4", lg: "auto" }}
+        gridRow={{ base: "auto", md: "1", lg: "auto" }}
+        justifySelf="start"
+      >
         {actions}
       </Box>
     </Box>
@@ -579,11 +628,14 @@ export function PublishButton({
   busy,
   onPublish,
   w,
+  size = "xs",
 }: {
   app: ScholarBuiltApp;
   busy: boolean;
   onPublish: (action: PublishAction) => void;
   w?: string;
+  /** xs in a row's fixed slot; sm in the drawer's action row. */
+  size?: "xs" | "sm";
 }) {
   const action: PublishAction = !app.published
     ? "publish"
@@ -592,7 +644,7 @@ export function PublishButton({
       : "publishLatest";
   return (
     <Button
-      size="xs"
+      size={size}
       w={w}
       variant={action === "publishLatest" ? "solid" : "outline"}
       colorPalette={action === "manage" ? "gray" : "violet"}
@@ -619,37 +671,63 @@ export function PublishButton({
 
 export type PublishAction = "publish" | "publishLatest" | "manage";
 
+/** "Open as the scholar sees it": the row's quiet icon link, the twin of a
+ *  catalog row's Preview in the same slot. Same tab, like every remote view. */
+function ScholarAppOpenLink({ app }: { app: ScholarBuiltApp }) {
+  return (
+    <Tooltip.Root openDelay={300} closeDelay={0}>
+      <Tooltip.Trigger asChild>
+        <chakra.a
+          {...iconButtonStyle}
+          asChild
+          aria-label={`Open ${app.title} as ${app.builder.name} sees it`}
+          onClick={(e) => e.stopPropagation()}
+        >
+          <NextLink href={scholarAppHref(app)}>
+            <Eye size={16} weight="bold" />
+          </NextLink>
+        </chakra.a>
+      </Tooltip.Trigger>
+      <Portal>
+        <Tooltip.Positioner>
+          <Tooltip.Content maxW="220px" fontFamily="heading" fontSize="xs">
+            Open as the scholar sees it
+          </Tooltip.Content>
+        </Tooltip.Positioner>
+      </Portal>
+    </Tooltip.Root>
+  );
+}
+
 export function ScholarAppRow({
   app,
   busy,
-  onNavigate,
+  hourNow,
+  onOpen,
   onArchive,
   onRestore,
   onPublish,
 }: {
   app: ScholarBuiltApp;
   busy: boolean;
-  onNavigate: (href: string) => void;
+  /** The page clock floored to the hour, for the app's snapshot and time. */
+  hourNow: number;
+  /** Open the app's details drawer. */
+  onOpen: () => void;
   onArchive: () => void;
   onRestore: () => void;
   onPublish: (action: PublishAction) => void;
 }) {
   const archived = app.archivedAt !== null;
-  const href = scholarAppHref(app);
+  // The row's light read: the snapshot and the chosen window's time. The
+  // drawer's full read (appDetail) runs only for the one app it shows.
+  const timeWindow = useAppTimeWindow();
+  const rowTime = useScholarAppRow(app.sessionId, hourNow, timeWindow);
   return (
     <RowShell
       muted={archived}
-      onClick={archived ? undefined : () => onNavigate(href)}
-      tile={
-        <AppTileIcon
-          name={app.title}
-          boxSize={TILE}
-          radius="12px"
-          markFontSize="18px"
-          imagePadding="6px"
-          decorative
-        />
-      }
+      onClick={archived ? undefined : onOpen}
+      tile={<ScholarAppTile title={app.title} read={rowTime} />}
       name={
         <RowName
           title={app.title}
@@ -671,6 +749,7 @@ export function ScholarAppRow({
             fontFamily="heading"
             fontWeight="600"
             lineClamp={1}
+            minW={0}
           >
             Built by {app.builder.name} ·{" "}
             {archived
@@ -681,6 +760,11 @@ export function ScholarAppRow({
               : `edited ${formatTimeAgo(app.lastEditedAt)}`}
           </Text>
         </HStack>
+      }
+      time={
+        !archived && rowTime ? (
+          <AppTimeBar rowKey={app.sessionId} split={rowTime.time} />
+        ) : null
       }
       actions={
         archived ? (
@@ -693,8 +777,9 @@ export function ScholarAppRow({
           />
         ) : (
           <RowActions
-            // The row and the chevron open the app; the button slot is the
-            // one action only this row can take.
+            preview={<ScholarAppOpenLink app={app} />}
+            // The row and the chevron open the details; the button slot is
+            // the one action only this row can take.
             primary={
               <PublishButton
                 app={app}
@@ -713,20 +798,67 @@ export function ScholarAppRow({
               </SlotButton>
             }
             chevron={
-              <chakra.a
+              <chakra.button
                 {...iconButtonStyle}
-                asChild
-                aria-label={`Open ${app.title} as ${app.builder.name} sees it`}
-                onClick={(e) => e.stopPropagation()}
+                type="button"
+                aria-label={`Details for ${app.title}`}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onOpen();
+                }}
               >
-                <NextLink href={href}>
-                  <CaretRight size={18} weight="bold" />
-                </NextLink>
-              </chakra.a>
+                <CaretRight size={18} weight="bold" />
+              </chakra.button>
             }
           />
         )
       }
+    />
+  );
+}
+
+/** A scholar app's tile: its newest snapshot, else the letter tile it has
+ *  always had. A blank box of the snapshot's size while the row's read loads. */
+function ScholarAppTile({
+  title,
+  read,
+}: {
+  title: string;
+  /** The row's read: undefined while loading, null when out of reach. */
+  read: { snapshotUrl: string | null } | null | undefined;
+}) {
+  if (read === undefined) {
+    return (
+      <Box w={SNAPSHOT_W} h={SNAPSHOT_H} borderRadius="8px" bg="gray.100" />
+    );
+  }
+  if (read?.snapshotUrl) {
+    return (
+      <Image
+        src={read.snapshotUrl}
+        // The row names the app beside it.
+        alt=""
+        display="block"
+        w={SNAPSHOT_W}
+        h={SNAPSHOT_H}
+        objectFit="cover"
+        borderRadius="8px"
+        borderWidth="1px"
+        borderColor="gray.200"
+        bg="gray.50"
+        loading="lazy"
+        draggable={false}
+      />
+    );
+  }
+  return (
+    <AppTileIcon
+      name={title}
+      boxSize={TILE}
+      radius="12px"
+      markFontSize="18px"
+      imagePadding="6px"
+      decorative
     />
   );
 }

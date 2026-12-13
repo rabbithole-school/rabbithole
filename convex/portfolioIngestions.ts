@@ -44,6 +44,9 @@ export const claimDriveFile = internalMutation({
   args: {
     institutionId: v.optional(v.id("institutions")),
     driveFileId: v.string(),
+    // Recorded so a file that never produces a portfolio item can still be
+    // named in the scanner inbox's "Couldn't read" section.
+    fileName: v.optional(v.string()),
   },
   handler: async (ctx, args) => {
     const now = Date.now();
@@ -94,6 +97,7 @@ export const claimDriveFile = internalMutation({
         failedAt: undefined,
         retryAt: undefined,
         failureReason: undefined,
+        ...(args.fileName ? { fileName: args.fileName } : {}),
       });
     } else {
       await ctx.db.insert("driveFileIngestions", {
@@ -103,6 +107,7 @@ export const claimDriveFile = internalMutation({
         claimToken,
         claimedAt: now,
         attempts,
+        fileName: args.fileName,
       });
     }
     return { kind: "claimed" as const, claimToken };

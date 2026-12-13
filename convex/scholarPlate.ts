@@ -106,6 +106,7 @@ import {
   decidingEntry,
   endedWorkMode,
   isBuiltAppSession,
+  sessionSentApp,
   startedWorkMode,
   type AssignmentWithSchedule,
 } from "./lib/homeOrigin";
@@ -157,8 +158,8 @@ export const activeForMe = authedQuery({
 /**
  * Can a live, not-yet-started assigned activity appear as a plate row at all,
  * and as what? The ONE definition of that visibility — the plate below and the
- * end-of-day check-in's past-due homework question (convex/eodCheckin.ts) both
- * read it, so the teacher is never asked about a row the scholar can't see.
+ * parent's plan view (convex/parents.ts) both read it, so a parent never sees a
+ * row the scholar can't.
  */
 export async function unstartedAssignedRowSurface(
   ctx: QueryCtx,
@@ -352,7 +353,7 @@ export async function buildPlateForTarget(
             activityId: e.activityId,
             mode: e.mode,
             setAt: e.setAt,
-            openUntil: isOpenUntil(e, timeZone),
+            openUntil: isOpenUntil(e),
           });
         }
       }
@@ -488,6 +489,10 @@ export async function buildPlateForTarget(
       // unit has no remaining incomplete activity. It stays visibly resumable on
       // the plate but is NOT owed work — surfaces must not count it as "due".
       isReopenedComplete: boolean;
+      // An app the scholar built and sent to their teacher (sessionSentApp):
+      // its row stays under Apps, off every other tab (shared/scholarHomeNow
+      // filterRowsForTab), because sending changes no rules (2026-11-23).
+      appSent?: boolean;
     };
     const pre: PreRow[] = [];
     for (const p of sessions) {
@@ -542,6 +547,26 @@ export async function buildPlateForTarget(
           origin = await endedWorkMode(ctx, p.assignmentId, p.activityId);
         }
       }
+      // A sent app keeps its own row for the Apps tab. The rest of this block
+      // still runs: a next activity in the unit gets its continuation row,
+      // and the session itself leaves the homework list as before.
+      // Assigned work only (sessionSentApp): its push may have ended since,
+      // which leaves `origin` at "is", so it files the way ended work does.
+      const appSent = currentComplete && (await sessionSentApp(ctx, p));
+      if (appSent && p.assignmentId && p.activityId) {
+        pre.push({
+          session: p,
+          origin:
+            origin === "is"
+              ? await endedWorkMode(ctx, p.assignmentId, p.activityId)
+              : origin,
+          lastTouched: sessionTouchedAt(p),
+          currentComplete: false,
+          continuationActivityId: null,
+          isReopenedComplete: true,
+          appSent: true,
+        });
+      }
       if (currentComplete) {
         const unitId = p.unitId;
         const nextIncomplete = unitId
@@ -558,7 +583,8 @@ export async function buildPlateForTarget(
           // — through the day it was reopened or last worked on, then it goes
           // back to Finished (isReopenLive) — without touching completion
           // state or pretending there is a next incomplete activity.
-          if (!isReopenLive(p, now, timeZone)) continue;
+          // A sent app already has its Apps row above.
+          if (appSent || !isReopenLive(p, now, timeZone)) continue;
           pre.push({
             session: p,
             origin,
@@ -727,6 +753,8 @@ export async function buildPlateForTarget(
       // True only for a reopened-completed session (see PreRow). Lets a surface
       // keep the card resumable while excluding it from any "due"/owed count.
       isReopenedComplete: boolean;
+      // An app the scholar sent to their teacher: listed under Apps only.
+      appSent?: boolean;
       // Activity choice: when this row's activity lives in a "choice"
       // lesson, these describe the menu so the UI can group the option
       // rows sharing a `choiceLessonId` into ONE "choose N of these" card.
@@ -792,6 +820,7 @@ export async function buildPlateForTarget(
       lastTouched,
       currentComplete,
       isReopenedComplete,
+      appSent,
     } of kept) {
       let activity = p.activityId ? await ctx.db.get(p.activityId) : null;
       let lesson = activity?.lessonId
@@ -900,7 +929,7 @@ export async function buildPlateForTarget(
             : null,
         openUntil:
           origin === "classFocus" && scheduleEntry
-            ? openUntilClosesAt(scheduleEntry, timeZone)
+            ? openUntilClosesAt(scheduleEntry)
             : null,
         assignmentId: p.assignmentId,
         teacherName,
@@ -912,6 +941,7 @@ export async function buildPlateForTarget(
         lastMessagePreview: currentComplete ? null : (p.lastMessagePreview ?? null),
         isContinuation: currentComplete,
         isReopenedComplete,
+        ...(appSent ? { appSent: true } : {}),
         ...choiceFieldsFor(lesson?._id ?? null, unitProg),
       });
     }
@@ -1071,7 +1101,7 @@ export async function buildPlateForTarget(
             : null,
         openUntil:
           ent.mode === "classFocus" && scheduleEntry
-            ? openUntilClosesAt(scheduleEntry, timeZone)
+            ? openUntilClosesAt(scheduleEntry)
             : null,
         assignmentId: ent.assignmentId,
         teacherName: teacher?.name ?? undefined,
@@ -1137,6 +1167,7 @@ function emptyResult() {
       lastMessagePreview: string | null;
       isContinuation: boolean;
       isReopenedComplete: boolean;
+      appSent?: boolean;
       choiceLessonId: Id<"lessons"> | null;
       choicePickCount: number | null;
       choicePickedCount: number | null;

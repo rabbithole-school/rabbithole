@@ -1,9 +1,11 @@
 /**
  * The pop-up behind a header pill that hands something to the teacher: the
  * app builder's Send to teacher, and homework's "I'm done with this". A title,
- * one line saying what will happen, and two buttons. Either button may run an
- * async action; the sheet closes when it succeeds and shows `failedText` when
- * it throws, so a failure never reaches the scholar as a raw error.
+ * one line saying what will happen, and two buttons (one, for a receipt).
+ * Either button may run an async action; the sheet calls `onClose` when it
+ * succeeds and shows `failedText` when it throws, so a failure never reaches
+ * the scholar as a raw error. A caller may answer that `onClose` with new
+ * content instead of closing (Send to teacher's receipt).
  */
 import { useState } from "react";
 import {
@@ -38,8 +40,8 @@ export function TeacherHandoffSheet({
   onClose: () => void;
   title: string;
   body: string;
-  /** The outlined button on the left. */
-  secondary: HandoffSheetAction;
+  /** The outlined button on the left. Omit for a one-button receipt. */
+  secondary?: HandoffSheetAction;
   /** The filled button on the right. */
   primary: HandoffSheetAction;
   failedText: string;
@@ -59,7 +61,7 @@ export function TeacherHandoffSheet({
   const run = async (which: "primary" | "secondary") => {
     if (running) return;
     const action = which === "primary" ? primary : secondary;
-    if (!action.onPress) {
+    if (!action?.onPress) {
       close();
       return;
     }
@@ -103,23 +105,25 @@ export function TeacherHandoffSheet({
               </Text>
             ) : null}
             <View style={styles.buttons}>
-              <Pressable
-                onPress={() => void run("secondary")}
-                disabled={running !== null}
-                accessibilityRole="button"
-                style={[
-                  styles.button,
-                  {
-                    borderColor: colors.border,
-                    borderWidth: StyleSheet.hairlineWidth,
-                    opacity: running ? 0.5 : 1,
-                  },
-                ]}
-              >
-                <Text style={[styles.buttonText, { color: colors.violet, fontFamily: fonts.semibold }]}>
-                  {buttonLabel("secondary", secondary)}
-                </Text>
-              </Pressable>
+              {secondary ? (
+                <Pressable
+                  onPress={() => void run("secondary")}
+                  disabled={running !== null}
+                  accessibilityRole="button"
+                  style={[
+                    styles.button,
+                    {
+                      borderColor: colors.border,
+                      borderWidth: StyleSheet.hairlineWidth,
+                      opacity: running ? 0.5 : 1,
+                    },
+                  ]}
+                >
+                  <Text style={[styles.buttonText, { color: colors.violet, fontFamily: fonts.semibold }]}>
+                    {buttonLabel("secondary", secondary)}
+                  </Text>
+                </Pressable>
+              ) : null}
               <Pressable
                 onPress={() => void run("primary")}
                 disabled={running !== null}

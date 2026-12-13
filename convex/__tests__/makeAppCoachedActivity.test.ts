@@ -815,7 +815,6 @@ describe("make_app_a_coached_activity scholar edit policy", () => {
 
     for (const [scholarEdit, stored] of [
       ["play", "never"],
-      ["afterCompletion", "afterCompletion"],
       ["build", "always"],
     ] as const) {
       await runTool(tool, {

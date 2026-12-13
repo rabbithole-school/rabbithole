@@ -5,8 +5,10 @@ import { Users } from "@phosphor-icons/react";
 import NextLink from "next/link";
 import { type Scholar } from "./types";
 import { RosterBoard } from "./RosterBoard";
+import { useMemo } from "react";
+import { api } from "@/convex/_generated/api";
 import { useNow } from "@/hooks/useNow";
-import { useRosterPulse } from "@/hooks/useRosterPulse";
+import { useSmoothedQuery } from "@/hooks/useSmoothedQuery";
 
 // ── Group Overview ────────────────────────────────────────────────────────
 // The /teacher/scholars "Snapshot" tab content (no scholar selected): the
@@ -42,12 +44,27 @@ export function GroupOverview({
   scholars: Scholar[];
   totalScholars: number;
   onSelectScholar: (id: string) => void;
-  /** Institution lens scope, threaded to the roster's "Lately" pulse query. */
+  /** Institution lens scope, threaded to the practiced-today query. */
   institutionScope: string | undefined;
 }) {
-  // ONE clock + ONE rosterPulse for the whole group page.
+  // ONE clock + ONE practiced-today read for the whole group page. The clock
+  // is floored to the minute so the subscription re-arms at most once a minute
+  // and still flips the dots across institution-local midnight (T11). Smoothed
+  // so the minute re-arm doesn't blink the dots (TRA-424); keyed on the lens so
+  // a school switch loads fresh.
   const nowMs = useNow(30_000);
-  const { practicedToday } = useRosterPulse(institutionScope, nowMs);
+  const minuteNow = Math.floor(nowMs / 60_000) * 60_000;
+  const practicedTodayIds = useSmoothedQuery(
+    api.scholars.practicedToday,
+    institutionScope === undefined
+      ? "skip"
+      : { institutionScope, now: minuteNow },
+    { resetKey: institutionScope ?? null },
+  );
+  const practicedToday = useMemo(
+    () => new Set(practicedTodayIds ?? []),
+    [practicedTodayIds],
+  );
 
   // No scholars at all → the first-run empty state. Creation is NOT offered
   // here (Andy, 2026-08-24): registration lives on the School tab, so the empty
@@ -79,13 +96,8 @@ export function GroupOverview({
             "All scholars"/group-name header + "N scholars · M active now"
             subhead were removed, Andy's call). The card grid leads. */}
 
-        {/* The roster — Now / Lately / Tonight over one list of names. Now +
-            Lately answer "what's everyone doing now?" and "how's everyone doing
-            lately?" off the observer's existing analyses; Tonight is the prep
-            read (each scholar's assigned homework, chosen items + notes, and
-            last night's outcome) — folded IN here as a third segment rather than
-            a second scholar list stacked below. Real pods get Tonight; the
-            whole-class scopes don't (no groupId to read). */}
+        {/* The roster — one card per scholar: who's active now, who has
+            practised today, and what they're doing right now. */}
         {/* No top margin on the FIRST section — the wrapper's padding
             already sets the gap below the tab bar; an mt here double-stacked it
             into a dead vertical band (Andy, 2026-08-25). Later sections keep

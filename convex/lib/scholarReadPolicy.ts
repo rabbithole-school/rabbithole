@@ -25,9 +25,11 @@ export const SCHOLAR_READ_TOOLS = [
   "get_scholar_seeds",
   "get_scholar_observations",
   "get_scholar_sessions",
+  "get_scholar_recent_days",
   "get_session_transcript",
   "get_scholar_web_activity",
   "get_scholar_practice",
+  "get_scholar_reading_writing",
   "get_scholar_math_checkin",
   "get_scholar_documents",
   "get_scholar_work_samples",
@@ -102,15 +104,34 @@ const TOOLS_BY_ROLE: Record<
   [ROLES.SCHOOL_ADMIN]: "all",
   [ROLES.CURRICULUM_DESIGNER]: [],
   [ROLES.STAFF]: [],
-  [ROLES.PARENT]: TIER_1,
+  // A parent also reads the Reading & writing tab's evidence, shaped for the
+  // family (words and dates, never the child's sentence). Scholars don't: the
+  // tab is a parent surface, and the staff shape carries the sentences.
+  [ROLES.PARENT]: [...TIER_1, "get_scholar_reading_writing"],
   [ROLES.SCHOLAR]: TIER_1,
   [ROLES.LIFELONG_LEARNER]: TIER_1,
 };
+
+/**
+ * Parent reads offered only by the in-app parent aide (the portal dock, a
+ * text, /family-chat), never through the read-only connector.
+ *
+ * `get_scholar_recent_days` is the child's last few school days, built only
+ * from parent-safe summaries (convex/scholarRecentDays.ts). Staff get it
+ * through "all".
+ */
+const PARENT_AIDE_TOOLS: readonly ScholarReadToolName[] = ["get_scholar_recent_days"];
 
 /** The tool names a given role may use. Unknown role → empty. */
 export type ScholarReadPolicyOptions = {
   /** A database boundary has established at least one active school-operations grant. */
   hasSchoolOperationsAccess?: boolean;
+  /**
+   * The guardian-scoped in-app parent aide: a parent also gets
+   * PARENT_AIDE_TOOLS. Only lib/parentAideTurn.ts sets it. It adds tools; it
+   * never changes whose data they read.
+   */
+  guardianScopedParentAide?: boolean;
 };
 
 export function allowedScholarReadTools(
@@ -122,7 +143,13 @@ export function allowedScholarReadTools(
     return options.hasSchoolOperationsAccess ? ["list_scholars"] : [];
   }
   const entry = TOOLS_BY_ROLE[role];
-  return entry === "all" ? SCHOLAR_READ_TOOLS : entry;
+  if (entry === "all") return SCHOLAR_READ_TOOLS;
+  if (role === ROLES.PARENT && options.guardianScopedParentAide) {
+    return SCHOLAR_READ_TOOLS.filter(
+      (name) => entry.includes(name) || PARENT_AIDE_TOOLS.includes(name),
+    );
+  }
+  return entry;
 }
 
 const SCHOLAR_READ_TOOL_SET: ReadonlySet<string> = new Set(SCHOLAR_READ_TOOLS);

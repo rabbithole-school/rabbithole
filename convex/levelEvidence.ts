@@ -13,9 +13,10 @@
  *     dimensions) with who made it.
  *
  * Deliberately NOT here, because they already have a read model the card
- * reuses: the tutor's reply grade (`messages.getRecentTutorReadabilityByScholar`),
- * vocabulary wins and scanned writing samples (`messages.getScholarReadingTrend`),
- * and the writing estimate (`scholars.getProfile`).
+ * reuses: the tutor's reply grade (`messages.getRecentTutorReadabilityByScholar`)
+ * and vocabulary wins and scanned writing samples
+ * (`messages.getScholarReadingTrend`). (The observer's writing estimate was
+ * retired in Dec 2026.)
  *
  * Every weekly series buckets on ONE grid — Honolulu calendar weeks
  * (`honoluluWeekStart`) — so a week is the same school week in every lane.

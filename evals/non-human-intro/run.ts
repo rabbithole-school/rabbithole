@@ -1,7 +1,7 @@
 /**
  * Non-human-introduction eval (PR #38) — main runner.
  *
- *   ANTHROPIC_API_KEY=... npx tsx evals/non-human-intro/run.ts [--samples N] [--out DIR]
+ *   ANTHROPIC_API_KEY=... pnpm eval:tsx evals/non-human-intro/run.ts [--samples N] [--out DIR]
  *
  * Feeds the REAL assembled tutor system prompt (buildSystemPrompt) to the live
  * tutor model across the behaviors PR #38 promises, samples each N times (it's

@@ -15,6 +15,7 @@ describe("parent tabs", () => {
       "portfolio",
       "reports",
       "math",
+      "reading",
       "homework",
       "calendar",
       "messages",
@@ -39,6 +40,7 @@ describe("parent tabs", () => {
       "portfolio",
       "reports",
       "math",
+      "reading",
       "homework",
       "calendar",
       "messages",
@@ -89,6 +91,7 @@ describe("parent tabs", () => {
       "records",
       "portfolio",
       "math",
+      "reading",
       "homework",
       "calendar",
       "messages",
@@ -147,5 +150,20 @@ describe("parentSignInHref", () => {
     expect(parentSignInHref("/parent/admissionsx")).toBe(
       "/sign-in?next=%2Fparent%2Fadmissionsx",
     );
+  });
+
+  test("Reading & writing is an ordinary tab right after Math Skills for enrolled families", () => {
+    const tabs = parentVisibleTabs();
+    expect(tabs[tabs.indexOf("math") + 1]).toBe("reading");
+    expect(parentTabFromPath("/parent/reading")).toBe("reading");
+  });
+
+  test("Reading & writing is absent where Math Skills is absent", () => {
+    for (const mode of ["program_guest", "applicant"] as const) {
+      expect(parentVisibleTabs(mode)).not.toContain("math");
+      expect(parentVisibleTabs(mode)).not.toContain("reading");
+    }
+    expect(parentTabFromPath("/parent/reading", "program_guest")).toBe("records");
+    expect(parentTabFromPath("/parent/reading", "applicant")).toBe("admissions");
   });
 });

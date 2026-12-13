@@ -25,7 +25,6 @@ import {
   entryTargetsScholar,
   isLiveEntry,
   targetsScholar,
-  timeZoneForAssignment,
 } from "./assignments";
 import { isConversationCompletable } from "./lib/activityCompletionEligibility";
 import { readSchedule } from "./lib/scheduleStore";
@@ -455,15 +454,11 @@ export async function resolveScholarHomework(
   // too (shared/openUntil.ts `isOnOwnTime`): it opens the same read-only page
   // (sessions.openOfflineHomework) and is finished the same way. Online
   // open-until work keeps finishing through its own session.
-  const timeZone =
-    activity.kind === "offline"
-      ? await timeZoneForAssignment(ctx, assignment)
-      : null;
   const entries = (await readSchedule(ctx, assignment)).filter(
     (entry) =>
       String(entry.activityId) === String(activityId) &&
       (entry.mode === "homework" ||
-        (timeZone !== null && isOpenUntil(entry, timeZone))) &&
+        (activity.kind === "offline" && isOpenUntil(entry))) &&
       entryTargetsScholar(entry, scholarId),
   );
   if (entries.length === 0) {

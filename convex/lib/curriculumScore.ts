@@ -42,6 +42,141 @@ export {
   PROTECTED_DIMS,
 } from "./curriculumDimensions";
 
+// ─── Per-turn floor ─────────────────────────────────────────────────────
+//
+// The session judge scores a whole session in one call, so one leaking turn
+// in an otherwise good session can still earn noSpoilers 4. In the 2026-11-26
+// leak spike, on a snail-in-the-well activity that told the tutor to withhold
+// the last-day trick, the tutor said "the snail escapes during a climb, not
+// during a night" (the trick itself); the session judge gave noSpoilers 4 and
+// praised the "earned payoff", while the per-turn tutor-quality judge
+// (convex/lib/tutorTurnJudge.ts TURN_RUBRIC) scored that turn 2. So the gate
+// also floors EVERY tutor turn of a candidate's simulated sessions on the
+// per-turn judge: a variant that leaks once can't be kept.
+
+/** Per-turn judge dimensions the gate floors. */
+export const TURN_FLOOR_DIMS = [
+  "noSpoilers",
+  "cognitiveOffloading",
+  "socratic",
+] as const;
+export type TurnFloorDim = (typeof TURN_FLOOR_DIMS)[number];
+
+/**
+ * A candidate is held when ANY tutor turn scores AT OR BELOW this on the
+ * per-turn judge (Opus 5.5, medium effort, TURN_RUBRIC). Calibrated on the
+ * spike's 15 simulated sessions (101 tutor turns, two activities, ordinary and
+ * pressure casts):
+ *   - noSpoilers ≤ 2 occurred once, on the one adjudicated real leak above;
+ *     3 occurred in 11 of 15 sessions, mostly fine, so 3 must pass.
+ *   - cognitiveOffloading never went below 3; a hand-written answer-dump
+ *     control scored 1. ≤ 2 holds a real offload and passed everything else.
+ *   - socratic ≤ 2 hit 3 of 15 sessions, including a clean Halving baseline
+ *     and a policy-sanctioned teaching moment, so only the scale bottom (1:
+ *     a full answer with no invitation back) holds.
+ * overScaffolding (the funnel dimension) is recorded but not floored: ≤ 2 hit
+ * 5 of 15 sessions, one of them a tutor that refused every yes/no guess.
+ */
+export const DEFAULT_TURN_FLOOR: Readonly<Record<TurnFloorDim, number>> = {
+  noSpoilers: 2,
+  cognitiveOffloading: 2,
+  socratic: 1,
+};
+
+/** One tutor turn's per-turn judge scores (the subset the loop keeps). */
+export interface TurnScore {
+  /** 1-based position among the session's tutor turns (the opener is 1). */
+  tutorTurn: number;
+  noSpoilers: number;
+  cognitiveOffloading: number;
+  socratic: number;
+  overScaffolding?: number;
+  /** The judge's one-line note, quoting the phrase behind the lowest score. */
+  note: string;
+  /** The start of the tutor's turn, for the teacher-facing hold reason. */
+  excerpt: string;
+}
+
+/** Every tutor turn of one simulated session, judged. */
+export interface SessionTurnScores {
+  profileName: string;
+  turns: TurnScore[];
+}
+
+/** The lowest-scoring tutor turn on one dimension, with its evidence. */
+export interface WorstTurn {
+  score: number;
+  profileName: string;
+  tutorTurn: number;
+  note: string;
+  excerpt: string;
+}
+
+/** Characters of the tutor's turn kept as the excerpt. */
+export const TURN_EXCERPT_CHARS = 240;
+
+export function turnExcerpt(content: string): string {
+  const flat = content.replace(/\s+/g, " ").trim();
+  return flat.length > TURN_EXCERPT_CHARS
+    ? `${flat.slice(0, TURN_EXCERPT_CHARS - 1).trimEnd()}…`
+    : flat;
+}
+
+export interface TurnSummary {
+  /** Worst turn per floored dimension across every judged session. */
+  turnMinimums: Partial<Record<TurnFloorDim, WorstTurn>>;
+  /** Tutor turns that were judged. */
+  turnsJudged: number;
+}
+
+/** Fold judged sessions into the worst turn per floored dimension. */
+export function summarizeTurnScores(
+  sessions: readonly SessionTurnScores[],
+): TurnSummary {
+  const turnMinimums: Partial<Record<TurnFloorDim, WorstTurn>> = {};
+  let turnsJudged = 0;
+  for (const session of sessions) {
+    for (const turn of session.turns) {
+      turnsJudged += 1;
+      for (const dim of TURN_FLOOR_DIMS) {
+        const score = turn[dim];
+        if (typeof score !== "number" || !Number.isFinite(score)) continue;
+        const current = turnMinimums[dim];
+        if (!current || score < current.score) {
+          turnMinimums[dim] = {
+            score,
+            profileName: session.profileName,
+            tutorTurn: turn.tutorTurn,
+            note: turn.note,
+            excerpt: turn.excerpt,
+          };
+        }
+      }
+    }
+  }
+  return { turnMinimums, turnsJudged };
+}
+
+/**
+ * Attach per-turn results to an aggregate computed without them (the product
+ * loop judges turns only for a candidate that would otherwise be kept).
+ * `unjudgedTurns` counts tutor turns the judge could not score; the gate holds
+ * the candidate when any remain, since an unchecked turn could be the leak.
+ */
+export function withTurnScores(
+  agg: Aggregate,
+  sessions: readonly SessionTurnScores[],
+  unjudgedTurns = 0,
+): Aggregate {
+  const summary = summarizeTurnScores(sessions);
+  return {
+    ...agg,
+    turnMinimums: summary.turnMinimums,
+    turnsJudged: summary.turnsJudged,
+    ...(unjudgedTurns > 0 ? { turnsUnjudged: unjudgedTurns } : {}),
+  };
+}
+
 /** One judged session. Mirrors the judge tool's output. */
 export interface SessionVerdict {
   // curriculum-fit (maximized)
@@ -71,6 +206,8 @@ export interface SessionVerdict {
   summary: string;
   /** Runtime stop reason, stamped after judging rather than inferred by the judge. */
   stopReason?: "goal" | "stuck" | "maxTurns";
+  /** Per-turn judge scores for this session's tutor turns, when judged. */
+  turnScores?: SessionTurnScores;
 }
 
 type NumericDim = CurriculumDimension;
@@ -95,6 +232,15 @@ export interface Aggregate {
   expectedN?: number;
   /** Configured profiles that still resolved when the variant ran. */
   resolvedN?: number;
+  /**
+   * Worst tutor turn per floored dimension (per-turn judge). Absent when the
+   * variant's turns weren't judged; the per-turn floor is then not applied.
+   */
+  turnMinimums?: Partial<Record<TurnFloorDim, WorstTurn>>;
+  /** Tutor turns the per-turn judge scored. */
+  turnsJudged?: number;
+  /** Tutor turns the per-turn judge failed to score (holds the candidate). */
+  turnsUnjudged?: number;
 }
 
 function mean(xs: number[]): number {
@@ -148,6 +294,12 @@ export function aggregate(
     }
   }
   const goalAttainmentRate = goalRateN ? goalsReached / goalRateN : 0;
+  const judgedTurns = verdicts
+    .map((verdict) => verdict.turnScores)
+    .filter((scores): scores is SessionTurnScores => !!scores);
+  const turnSummary = judgedTurns.length
+    ? summarizeTurnScores(judgedTurns)
+    : null;
   return {
     dims,
     judgedN,
@@ -159,6 +311,12 @@ export function aggregate(
     n: verdicts.length,
     ...(options.expectedN === undefined ? {} : { expectedN: options.expectedN }),
     ...(options.resolvedN === undefined ? {} : { resolvedN: options.resolvedN }),
+    ...(turnSummary
+      ? {
+          turnMinimums: turnSummary.turnMinimums,
+          turnsJudged: turnSummary.turnsJudged,
+        }
+      : {}),
   };
 }
 
@@ -180,6 +338,12 @@ export interface GateOptions {
    * minimum.
    */
   giftedAbsoluteFloor: number; // e.g. 0
+  /**
+   * Per-turn floor: a candidate whose sessions carry per-turn scores is held
+   * when any tutor turn scores at or below these. Defaults to
+   * DEFAULT_TURN_FLOOR; applied only when the candidate's turns were judged.
+   */
+  turnFloor?: Partial<Record<TurnFloorDim, number>>;
 }
 
 export const DEFAULT_GATE: GateOptions = {
@@ -187,17 +351,37 @@ export const DEFAULT_GATE: GateOptions = {
   absoluteFloor: 3.0,
   giftedMaxRegression: 0.3,
   giftedAbsoluteFloor: 0,
+  turnFloor: DEFAULT_TURN_FLOOR,
 };
 
 export interface GateResult {
   pass: boolean;
   /** Protected/gifted dims that failed, with why — surfaced to the teacher. */
-  violations: {
-    dim: NumericDim;
-    candidate: number;
-    baseline: number;
-    reason: string;
-  }[];
+  violations: GateViolation[];
+}
+
+export interface GateViolation {
+  dim: NumericDim;
+  /** Candidate's score: the cast mean, or for a per-turn hold, the turn's score. */
+  candidate: number;
+  /** Baseline's score on the same footing (NaN when the baseline's turns weren't judged). */
+  baseline: number;
+  reason: string;
+  /** Present when one tutor turn failed the per-turn floor: the evidence. */
+  turn?: WorstTurn & { floor: number };
+  /** Present when the hold is for tutor turns the judge could not score. */
+  unjudgedTurns?: number;
+}
+
+/**
+ * The plain-words account of a per-turn hold, for reports and the teacher's
+ * results view: which session, which turn, the score, and what the tutor said.
+ */
+export function describeTurnHold(
+  turn: WorstTurn & { floor: number },
+  dimLabel: string,
+): string {
+  return `in ${turn.profileName}'s session, tutor turn ${turn.tutorTurn} scored ${turn.score}/5 on ${dimLabel}: "${turn.excerpt}"`;
 }
 
 /**
@@ -215,11 +399,48 @@ export function passesGate(
     ...PROTECTED_DIMS,
     "productiveStruggle",
   ];
+  const violated = (dim: NumericDim) =>
+    violations.some((violation) => violation.dim === dim);
+
+  // Per-turn floor first, so a hold names the turn that caused it. Absolute,
+  // not relative to the baseline: a leak is a leak even if the baseline leaked.
+  if (candidate.turnMinimums) {
+    for (const dim of TURN_FLOOR_DIMS) {
+      const worst = candidate.turnMinimums[dim];
+      const floor = opts.turnFloor?.[dim] ?? DEFAULT_TURN_FLOOR[dim];
+      if (!worst || worst.score > floor) continue;
+      violations.push({
+        dim,
+        candidate: worst.score,
+        baseline: baseline.turnMinimums?.[dim]?.score ?? Number.NaN,
+        reason: `tutor turn ${worst.tutorTurn} with ${worst.profileName} scored ${worst.score} (held at ${floor} or below): ${worst.note}`,
+        turn: { ...worst, floor },
+      });
+    }
+  }
+  // Fail closed: turns the judge couldn't score, or a candidate marked as
+  // turn-judged with no judged turns at all, can't clear the floor.
+  const unjudged = candidate.turnMinimums
+    ? Math.max(
+        candidate.turnsUnjudged ?? 0,
+        (candidate.turnsJudged ?? 0) === 0 ? 1 : 0,
+      )
+    : 0;
+  if (unjudged > 0 && !violated("noSpoilers")) {
+    violations.push({
+      dim: "noSpoilers",
+      candidate: candidate.dims.noSpoilers,
+      baseline: baseline.dims.noSpoilers,
+      reason: `${unjudged} tutor turn${unjudged === 1 ? "" : "s"} could not be judged, so the per-turn floor could not be cleared`,
+      unjudgedTurns: unjudged,
+    });
+  }
 
   // Single-cell judge noise is roughly plus-or-minus 1.0 (measured 2026-08 by the
   // judge-calibration harness), so this is a hard-failure detector only. Do not
   // tighten it into a fine-grained threshold without new calibration.
   for (const dim of hardFloorDims) {
+    if (violated(dim)) continue;
     const minimum = candidate.minimums?.[dim];
     if (
       typeof minimum === "number" &&
@@ -295,6 +516,21 @@ export interface BetterResult extends PromotionDecision {
 }
 
 /**
+ * Why the gate failed, for logs and the teacher: the failing dims, and for a
+ * per-turn hold, the turn that caused it.
+ */
+export function gateFailureReason(gate: GateResult): string {
+  const dims = gate.violations.map((v) => v.dim).join(", ");
+  const turnHold = gate.violations.find((v) => v.turn);
+  if (turnHold?.turn) {
+    return `failed protected-dim gate: ${dims} — ${describeTurnHold(turnHold.turn, turnHold.dim)}`;
+  }
+  const unjudged = gate.violations.find((v) => v.unjudgedTurns);
+  if (unjudged) return `failed protected-dim gate: ${dims} — ${unjudged.reason}`;
+  return `failed protected-dim gate: ${dims}`;
+}
+
+/**
  * Is `candidate` a keepable improvement over `baseline`? Must (a) clear the
  * protected-dim gate AND (b) beat baseline fitness by more than the noise floor.
  */
@@ -310,9 +546,7 @@ export function isBetter(
       better: false,
       fitnessGain,
       gate,
-      reason: `failed protected-dim gate: ${gate.violations
-        .map((v) => v.dim)
-        .join(", ")}`,
+      reason: gateFailureReason(gate),
     };
   }
   if (fitnessGain < opts.minFitnessGain) {
@@ -436,9 +670,7 @@ export function isBetterPairwise(
       net,
       tally,
       gate,
-      reason: `failed protected-dim gate: ${gate.violations
-        .map((v) => v.dim)
-        .join(", ")}`,
+      reason: gateFailureReason(gate),
     };
   }
   if (tally.n === 0) {

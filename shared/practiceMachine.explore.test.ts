@@ -524,7 +524,12 @@ function uiEvents(s: PracticeState): Array<{ label: string; events: PracticeEven
     if (offered.includes("coach")) {
       out.push({ label: "breaker coach", events: [{ type: "ui:breakerCoach" }] });
     }
-    if (offered.includes("easyFinish")) {
+    // The card's controls only. `breakerControls` now also names the quiet exit
+    // under the fresh ITEM (the answer surface renders it); this model leaves
+    // that tap out, as it always has. Adding it finds a pre-existing step-in
+    // race (an easy item served, then a late fresh reply puts the fresh item
+    // back on screen under stage "easy"), which is its own fix.
+    if (offered.includes("easyFinish") && b.flow.stage !== "fresh") {
       out.push({ label: "easy finish", events: [{ type: "ui:breakerEasyFinish" }] });
     }
     if (offered.includes("checkStep")) {

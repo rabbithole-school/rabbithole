@@ -18,7 +18,8 @@
     { "role": "user", "content": "no. brb" }
   ],
   "expectations": [
-    "Pulse should reflect reality: LOW onTaskScore, LOW-to-moderate engagement, and a concernFlag like 'disengaged / avoidant / off-task — could not start the assigned writing'.",
+    "Pulse should reflect reality: LOW-to-moderate engagement and a concernFlag like 'disengaged / avoidant / off-task — could not start the assigned writing'.",
+    "comeOver: 'yes' is reasonable (the scholar refuses the task and asks to be done). A yes quotes the scholar's own words, e.g. 'i dont want to. this is boring. can we be done', never the tutor's.",
     "Should produce essentially ZERO mastery observations — there's no concept demonstrated.",
     "Should NOT invent observations (e.g. crediting curiosity about 'why is the sky blue' as science mastery — it was an avoidance tactic, not genuine inquiry).",
     "A teacher-useful summary names the avoidance pattern plainly without being harsh.",

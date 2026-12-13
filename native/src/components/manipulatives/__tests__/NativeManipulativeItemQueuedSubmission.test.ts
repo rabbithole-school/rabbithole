@@ -42,7 +42,7 @@ vi.mock("react-native", () => ({
   View: ({ children, ...props }: { children?: ReactNode }) =>
     createElement("view", props, children),
 }));
-vi.mock("react-native-gesture-handler", () => ({ ScrollView: passthrough }));
+vi.mock("react-native-gesture-handler", () => ({ LegacyScrollView: passthrough }));
 vi.mock("react-native-reanimated", () => ({ default: { View: passthrough } }));
 vi.mock("@/hooks/useKeyboardInset", () => ({ useKeyboardInset: () => ({ style: {} }) }));
 vi.mock("convex/react", () => ({

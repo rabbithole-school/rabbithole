@@ -99,7 +99,12 @@ export function schoolDayWindowFromBlocks(
 
 export type DeviceActivityContextInput = {
   /** Roster standing of the scholar the device is signed in as. */
-  enrollmentStanding: "enrolled" | "program_guest" | null | undefined;
+  enrollmentStanding:
+    | "enrolled"
+    | "program_guest"
+    | "visitor"
+    | null
+    | undefined;
   /**
    * Whether the scholar's active session is working a homework-mode activity.
    * `null` = not known (no recently active session), which is NOT the same as

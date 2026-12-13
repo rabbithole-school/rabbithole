@@ -1,10 +1,11 @@
 /**
- * "Build it now" on the done screen (TRA-519 B2): carry on building an APP
- * activity's app once the activity is done. The App designer parks
- * off-contract ideas in `sessions.parkingLot` "for later"; after the activity
- * is finished `sessions.startFreePlay` reopens the same session for them, where
- * the scholar makes the rules. Free-play COPIES (`freePlay: true`,
- * `freePlayOf`, TRA-489) are no longer made; old ones keep working.
+ * "Build it now" (TRA-519 B2): build a saved idea in an APP activity's app.
+ * The App designer parks ideas in `sessions.parkingLot` "for later";
+ * `sessions.startFreePlay` puts the picked one first in the same session.
+ * A saved idea is always the scholar's to ask for: sending the app to the
+ * teacher is not a precondition (finishing changes no rules, 2026-11-23).
+ * Free-play COPIES (`freePlay: true`, `freePlayOf`, TRA-489) are no longer
+ * made; old ones keep working.
  *
  * Only an app activity can be the source: free play continues an app that
  * exists. Ideas parked in a writing, slides or map activity stay on its done
@@ -18,6 +19,7 @@ import type { Doc } from "../_generated/dataModel";
 import type { MutationCtx, QueryCtx } from "../_generated/server";
 import { scholarHasCompletedActivity } from "./workshopPolicy";
 import { isAppActivity } from "../../shared/appSurface";
+import { editAccessOf } from "../../shared/workshopMode";
 
 export type FreePlayIneligibleReason =
   | "notOwner"
@@ -26,8 +28,7 @@ export type FreePlayIneligibleReason =
   | "noActivity"
   | "notApp"
   | "emptyLot"
-  | "playOnly"
-  | "notComplete";
+  | "playOnly";
 
 export type FreePlayEligibility =
   | { eligible: true; activity: Doc<"activities"> }
@@ -41,9 +42,7 @@ export type FreePlayEligibility =
  *  - the session's activity is an APP activity (`isAppActivity`: legacy
  *    vibecode, or online with the app marker) — free play builds on its app;
  *  - the activity's editAccess is not `never` — the teacher said play only,
- *    and free play is building;
- *  - the scholar has completed the activity under the session's assignment
- *    (the same signal `editAccess: "afterCompletion"` unlocks on).
+ *    and free play is building.
  */
 export async function resolveFreePlayEligibility(
   ctx: Pick<QueryCtx | MutationCtx, "db">,
@@ -70,15 +69,9 @@ export async function resolveFreePlayEligibility(
     : null;
   if (!activity) return { eligible: false, reason: "noActivity" };
   if (!isAppActivity(activity)) return { eligible: false, reason: "notApp" };
-  if (activity.editAccess === "never") {
+  if (editAccessOf(activity.editAccess) === "never") {
     return { eligible: false, reason: "playOnly" };
   }
-  const complete = await scholarHasCompletedActivity(ctx, {
-    scholarId: session.userId,
-    activityId: activity._id,
-    assignmentId: session.assignmentId ?? null,
-  });
-  if (!complete) return { eligible: false, reason: "notComplete" };
   return { eligible: true, activity };
 }
 

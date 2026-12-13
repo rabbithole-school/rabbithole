@@ -328,7 +328,7 @@ describe("practiceAttempts", () => {
     expect(duplicate).toEqual(first);
     expect(await attempts(t, scholarId)).toHaveLength(1);
   });
-  test("a wrong graded attempt logs correct:false and preserves practiceErrorEvents", async () => {
+  test("a wrong graded attempt logs correct:false and writes no error event", async () => {
     const t = await freshSeeded();
     const scholarId = await seedUser(t);
     const asScholar = await withUser(t, scholarId);
@@ -357,14 +357,9 @@ describe("practiceAttempts", () => {
     expect(logged[0].stemSnapshot).toBe("52 - 38 = ?");
     expect(logged[0].expectedAnswer).toBe("14");
 
-    const errors = await errorEvents(t, scholarId);
-    expect(errors).toHaveLength(1);
-    expect(errors[0]).toMatchObject({
-      scholarId,
-      nodeKey: SUB_SKILL,
-      itemId,
-      pattern: "SMALLER_FROM_LARGER",
-    });
+    // The buggy-arithmetic classifier is gone; practiceErrorEvents keeps its
+    // old rows but takes no new ones.
+    expect(await errorEvents(t, scholarId)).toHaveLength(0);
   });
   test("a multiple-choice attempt stores the tapped label, not its wire index", async () => {
     const t = await freshSeeded();
@@ -639,7 +634,7 @@ describe("practiceAttempts", () => {
     expect(theirs.misses).toHaveLength(1);
     expect(theirs.misses[0].workImageUrl).toBeTruthy();
   });
-  test("recentMissesForNode returns the snapshot + the correlated error pattern", async () => {
+  test("recentMissesForNode returns the snapshot of the miss", async () => {
     const t = await freshSeeded();
     const scholarId = await seedUser(t);
     const asScholar = await withUser(t, scholarId);
@@ -651,7 +646,7 @@ describe("practiceAttempts", () => {
     await asScholar.mutation(api.practiceSkills.submitAnswer, {
       scholarId,
       itemId,
-      answer: "26", // SMALLER_FROM_LARGER — see the classified-pattern test above.
+      answer: "26",
     });
 
     const theirs = await asTeacher.query(api.practiceSkills.recentMissesForNode, {
@@ -664,7 +659,6 @@ describe("practiceAttempts", () => {
       stemSnapshot: "52 - 38 = ?",
       answerText: "26",
       expectedAnswer: "14",
-      errorPattern: "Subtracts the smaller digit from the larger in each column — regrouping not yet stable.",
     });
   });
   test("recentMissesForNode collapses repeated retries of the same stuck item, keeping only the newest", async () => {
@@ -749,14 +743,6 @@ describe("practiceAttempts", () => {
         lane: "frontier",
         createdAt: 200,
       });
-      await ctx.db.insert("practiceErrorEvents", {
-        scholarId,
-        nodeKey: SUB_SKILL,
-        domain: "whole-number-arithmetic",
-        pattern: "SMALLER_FROM_LARGER",
-        itemId: "newer-wrong",
-        createdAt: 200,
-      });
       await ctx.db.insert("practiceAttempts", {
         scholarId,
         nodeKey: SUB_SKILL,
@@ -805,8 +791,6 @@ describe("practiceAttempts", () => {
       stemSnapshot: "52 - 38 = ?",
       answerText: "26",
       expectedAnswer: "14",
-      errorPattern:
-        "Subtracts the smaller digit from the larger in each column — regrouping not yet stable.",
     });
 
     const second = await asTeacher.query(api.practiceSkills.recentAttemptsForDomain, {
@@ -823,14 +807,14 @@ describe("practiceAttempts", () => {
     });
     expect(second.page[0].expectedAnswer).toBeUndefined();
   });
-  test("recentAttemptsForDomain never pins an error pattern on a correct retry, keeps '0' answers, and skips legacy no-domain rows", async () => {
+  test("recentAttemptsForDomain keeps '0' answers and skips legacy no-domain rows", async () => {
     const t = sharedSeeded();
     const scholarId = await seedUser(t);
     const teacherId = await seedUser(t, "teacher", { username: "t-feed2" });
     const asTeacher = await withUser(t, teacherId);
 
     await t.run(async (ctx) => {
-      // Recorded miss + its classified error event…
+      // A recorded miss…
       await ctx.db.insert("practiceAttempts", {
         scholarId,
         nodeKey: SUB_SKILL,
@@ -842,17 +826,8 @@ describe("practiceAttempts", () => {
         domain: "whole-number-arithmetic",
         createdAt: 200,
       });
-      await ctx.db.insert("practiceErrorEvents", {
-        scholarId,
-        nodeKey: SUB_SKILL,
-        domain: "whole-number-arithmetic",
-        pattern: "SMALLER_FROM_LARGER",
-        itemId: "stuck-item",
-        createdAt: 200,
-      });
-      // …then the grade-only Socratic retry on the SAME item, moments later
-      // and WITHIN the 60s itemId+time join tolerance, this time correct.
-      // The join must not tag it with the miss's diagnosis.
+      // …then the grade-only Socratic retry on the SAME item, moments later,
+      // this time correct.
       await ctx.db.insert("practiceAttempts", {
         scholarId,
         nodeKey: SUB_SKILL,
@@ -881,8 +856,6 @@ describe("practiceAttempts", () => {
     expect(res.page.map((a) => a.at)).toEqual([220, 200]);
     const [retryRow, missRow] = res.page;
     expect(retryRow).toMatchObject({ correct: true, retry: true });
-    expect(retryRow.errorPattern).toBeUndefined();
-    expect(missRow.errorPattern).toContain("Subtracts the smaller digit");
     // "0" answers survive the optional-field spreads.
     expect(missRow).toMatchObject({
       answerText: "0",

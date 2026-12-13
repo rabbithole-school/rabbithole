@@ -20,7 +20,7 @@ import {
   type SkillTreeNode,
 } from "./practiceSkillTreeTools";
 import { isTeacherRole, type Role } from "./roles";
-import { matchScholarByName } from "./scholarReadTools";
+import { resolveScholarByNameStrict } from "./scholarReadTools";
 
 export const CODE_IT_TOOL_NAME = "offer_code_it_quest" as const;
 
@@ -46,7 +46,8 @@ type OfferState = "waiting" | "set_aside" | "started" | "unlocked_started" | "ot
 
 const OFFER_MEANING: Record<OfferState, string> = {
   waiting: "offered already; waiting in the scholar's Quests list",
-  set_aside: "offered already; the scholar set it aside",
+  set_aside:
+    "offered already; it is off the scholar's Quests list now (they set it aside, or a teacher retracted it)",
   started: "offered already; the scholar started it",
   unlocked_started:
     "no teacher offered it; it unlocked on its own when the scholar became fluent on the skill, and the scholar started it",
@@ -80,23 +81,8 @@ export async function makeCodeItTools(
     "@anthropic-ai/sdk/helpers/beta/json-schema"
   );
 
-  async function resolveScholarStrict(scholarName: string) {
-    const { scholars } = (await ctx.runQuery(
-      internal.curriculumAssistant.listScholarsInternal,
-      {
-        includeProgramGuests: true,
-        ...(allowedScholarIds
-          ? { allowedScholarIds: [...allowedScholarIds] }
-          : {}),
-      },
-    )) as { scholars: Array<{ id: string; name: string }> };
-    const visible = allowedScholarIds
-      ? scholars.filter((scholar) =>
-          allowedScholarIds.has(scholar.id as Id<"users">),
-        )
-      : scholars;
-    return matchScholarByName(scholarName, visible);
-  }
+  const resolveScholarStrict = (scholarName: string) =>
+    resolveScholarByNameStrict(ctx, scholarName, allowedScholarIds);
 
   /** The scholar's status and label on each mission skill. */
   async function missionSkills(scholarId: Id<"users">) {

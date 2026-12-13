@@ -25,6 +25,8 @@ import type { MutationCtx, QueryCtx } from "./_generated/server";
 import type { Id } from "./_generated/dataModel";
 import { ROLES } from "./lib/roles";
 import { isProgramGuest } from "./lib/enrollmentStanding";
+import { primaryInstitutionId } from "./lib/primaryInstitution";
+import { scholarInstitutionId } from "./lib/scholarEnrollment";
 import { writeSchedule } from "./lib/scheduleStore";
 import {
   ONBOARDING_UNIT,
@@ -261,6 +263,16 @@ export const enrollScholar = internalMutation({
     const scholar = await ctx.db.get(scholarId);
     if (!scholar || scholar.role !== ROLES.SCHOLAR) return null;
     if (isProgramGuest(scholar)) return null;
+    // First-party only, on purpose. The welcome unit is one unstamped unit,
+    // so it is the primary school's: session start refuses it to scholars
+    // anywhere else, and staff views of an activity's hand-ins assume they
+    // all come from one school. Enrolling another school's scholars gave them
+    // a card that would not open. Building Welcome for every school means
+    // keeping each school's Welcome work inside that school first. A scholar
+    // with no school yet is left as before.
+    const primaryId = await primaryInstitutionId(ctx);
+    const schoolId = await scholarInstitutionId(ctx, scholarId);
+    if (primaryId && schoolId && schoolId !== primaryId) return null;
 
     const unit = await getOnboardingUnit(ctx);
     const systemUser = await getSystemUser(ctx);

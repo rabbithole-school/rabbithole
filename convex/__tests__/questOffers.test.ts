@@ -187,11 +187,18 @@ describe("who may offer", () => {
   ];
 
   for (const who of refused) {
-    test(`${who.label} can't offer, by either path`, async () => {
+    test(`${who.label} can't offer, by any path`, async () => {
       const { t, world, scholar } = await setup();
       const userId = who.id(world);
       await expect(
         t.mutation(internal.questProposals.offerQuestForUser, {
+          ...offerArgs(scholar.id),
+          offererId: userId,
+        }),
+      ).rejects.toThrow(/Forbidden/);
+      // The staff aide's path (offer_scholar_quest) runs the same core.
+      await expect(
+        t.mutation(internal.questProposals.offerAideQuestForUser, {
           ...offerArgs(scholar.id),
           offererId: userId,
         }),
@@ -479,6 +486,86 @@ describe("attribution", () => {
     const quests = await t.run((ctx) => questsForScholar(ctx, scholar.id));
     expect(quests.find((q) => q.unitId === unitId)?.source).toBe("teacher");
     expect(quests.find((q) => q.unitId === proposal.unitId)?.source).toBe("scholar");
+  });
+});
+
+describe("the teacher's Quests board", () => {
+  // questsForScholar leaves an un-started offer out (old BunnyPad builds must
+  // never list it), so units.listScholarAuthored adds it for the board.
+  test("lists an offer the scholar hasn't started, with its kind and conversation", async () => {
+    const { world, scholar, asScholar, asTeacher } = await setup();
+    const { unitId, threadId } = await asTeacher.mutation(
+      api.questProposals.offerQuest,
+      offerArgs(scholar.id, { kind: "slides" }),
+    );
+
+    const board = await asTeacher.query(api.units.listScholarAuthored, {});
+    expect(board.filter((row) => row._id === unitId)).toEqual([
+      expect.objectContaining({
+        scholarId: scholar.id,
+        state: "offered",
+        source: "teacher",
+        questKind: "slides",
+        offerThreadId: threadId,
+        lessonCount: 0,
+        staleOffer: false,
+      }),
+    ]);
+
+    // Another school's teacher never sees it.
+    const asOtherTeacher = await world.as.staffOf(world.schools[1]);
+    const otherBoard = await asOtherTeacher.query(api.units.listScholarAuthored, {});
+    expect(otherBoard.some((row) => row._id === unitId)).toBe(false);
+
+    // Started, it is listed once, through the lifecycle, with no thread link.
+    await asScholar.mutation(api.questProposals.startOfferedQuest, { unitId });
+    const started = (await asTeacher.query(api.units.listScholarAuthored, {})).filter(
+      (row) => row._id === unitId,
+    );
+    expect(started).toHaveLength(1);
+    expect(started[0]).toMatchObject({ questKind: "slides", offerThreadId: null });
+  });
+
+  test("a started offer waits to launch until its first session, and is never a Draft", async () => {
+    const { scholar, asScholar, asTeacher } = await setup();
+    const { unitId } = await asTeacher.mutation(
+      api.questProposals.offerQuest,
+      offerArgs(scholar.id),
+    );
+    const rowFor = async () =>
+      (await asTeacher.query(api.units.listScholarAuthored, {})).filter(
+        (row) => row._id === unitId,
+      );
+
+    // Accepted, with its maker activity made but not opened yet.
+    const { activityId } = await asScholar.mutation(
+      api.questProposals.startOfferedQuest,
+      { unitId },
+    );
+    const waiting = await rowFor();
+    expect(waiting).toHaveLength(1);
+    expect(waiting[0]).toMatchObject({
+      state: "offered",
+      source: "teacher",
+      isDraft: false,
+      offerThreadId: null,
+    });
+    expect(waiting[0].offeredAt).not.toBeNull();
+
+    // Opened: in progress.
+    await asScholar.mutation(api.sessions.create, { activityId });
+    expect((await rowFor())[0]).toMatchObject({ state: "active", isDraft: false });
+  });
+
+  test("drops an offer the scholar set aside", async () => {
+    const { scholar, asScholar, asTeacher } = await setup();
+    const { unitId } = await asTeacher.mutation(
+      api.questProposals.offerQuest,
+      offerArgs(scholar.id),
+    );
+    await asScholar.mutation(api.questProposals.setOfferAside, { unitId });
+    const board = await asTeacher.query(api.units.listScholarAuthored, {});
+    expect(board.some((row) => row._id === unitId)).toBe(false);
   });
 });
 

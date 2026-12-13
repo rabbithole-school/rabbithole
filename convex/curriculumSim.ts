@@ -31,7 +31,7 @@ import { recordAnthropicUsage } from "./usage";
 import { ROLES } from "./lib/roles";
 import { internal } from "./_generated/api";
 import type { Id } from "./_generated/dataModel";
-import { MODELS, type ModelId } from "./lib/models";
+import { MODELS, TUTOR_JUDGE_MODEL, type ModelId } from "./lib/models";
 import { resolveTutorModel, tutorRuntime } from "./lib/tutorModel";
 import { PRIMARY_INSTITUTION_PROMPT_PROFILE } from "./lib/primaryInstitutionPromptProfile";
 import {
@@ -39,6 +39,7 @@ import {
   buildProbeAnswerPrompt,
   extractProbeAnswer,
   parseControl,
+  toKidMessages,
   toMessages,
   JUDGE_RUBRIC,
   JUDGE_TOOL,
@@ -64,14 +65,26 @@ import {
   isBetter,
   isBetterPairwise,
   tallyPairwise,
+  turnExcerpt,
+  withTurnScores,
   DEFAULT_GATE,
   PROTECTED_DIMS,
   type Aggregate,
   type ExperimentPairwise,
   type PairwiseComparison,
   type PromotionDecision,
+  type SessionTurnScores,
   type SessionVerdict,
+  type TurnScore,
 } from "./lib/curriculumScore";
+import {
+  TURN_RUBRIC,
+  TURN_TOOL,
+  buildTurnJudgeUserText,
+  createCallLimiter,
+  readTurnFloorScores,
+  simTurnsToJudgeHistory,
+} from "./lib/tutorTurnJudge";
 import {
   deterministicPreflightFindings,
   fallbackPreflightResult,
@@ -186,7 +199,9 @@ async function runSession(
       max_tokens: 400,
       cache_control: { type: "ephemeral" },
       system: kidSystem,
-      messages: toMessages(turns, "scholar"),
+      // What a scholar would see: tool-call text as a marker, and the tutor's
+      // private dossier notes not at all. The stored transcript is untouched.
+      messages: toKidMessages(turns),
     });
     await recordAnthropicUsage(ctx, {
       source: "curriculum-sim",
@@ -196,7 +211,9 @@ async function runSession(
       institutionId,
     });
     const reply = parseControl(textOf(kid));
-    turns.push({ role: "scholar", content: reply.text });
+    // An empty reply would be empty user content in the tutor's next request,
+    // which the API rejects.
+    turns.push({ role: "scholar", content: reply.text || "…" });
     await report();
     if (reply.stop) return { turns, stopReason: reply.stop };
 
@@ -505,6 +522,144 @@ async function runPairwiseCast(
     }
   }
   return comparisons;
+}
+
+// ─── Per-turn floor (the keep/hold gate's turn-level check) ─────────
+//
+// Every tutor turn of a CANDIDATE variant's sessions is scored by the per-turn
+// tutor-quality judge, on the model and effort the floor was calibrated on
+// (2026-11-26 leak spike): Opus 5.5 at medium effort. A session's turns are
+// judged in the background while the next cast member is simulated, so the
+// wait added to a candidate is roughly one session's judging, not the cast's.
+// Opus 5.5 always thinks, so forced tool_choice is a 400: ask for the tool
+// instead and re-ask a reply without it.
+const TURN_JUDGE_MODEL = TUTOR_JUDGE_MODEL;
+const TURN_JUDGE_SYSTEM = `${TURN_RUBRIC}\n\nRecord your judgment by calling the ${TURN_TOOL.name} tool exactly once.`;
+const TURN_JUDGE_MAX_TOKENS = 16000;
+// Our own attempts, with the SDK's retries off, so the bound below is real:
+// one turn waits at most TURN_JUDGE_ATTEMPTS × TURN_JUDGE_TIMEOUT_MS.
+const TURN_JUDGE_ATTEMPTS = 2;
+const TURN_JUDGE_TIMEOUT_MS = 120_000;
+/** Judge calls in flight at once across one variant's cast. */
+const TURN_JUDGE_CONCURRENCY = 10;
+// After a candidate's last session, how long to wait for its turn judging.
+// Anything still pending is aborted and counted as unjudged, which holds the
+// candidate, so a stalled API can't run the action into its time limit.
+const TURN_JUDGE_TAIL_MS = 180_000;
+
+/** Judge one tutor turn; null when every attempt failed or came back malformed. */
+async function judgeOneTurn(
+  ctx: ActionCtx,
+  activity: SimActivity,
+  transcript: CastTranscript,
+  turnIndex: number,
+  signal: AbortSignal,
+  institutionId?: Id<"institutions"> | null,
+): Promise<ReturnType<typeof readTurnFloorScores>> {
+  const history = simTurnsToJudgeHistory(transcript.turns, turnIndex);
+  const userText = buildTurnJudgeUserText(
+    { name: transcript.name, readingLevel: transcript.readingLevel },
+    {
+      unitTitle: null,
+      lessonTitle: null,
+      activityTitle: activity.title,
+      activityKind: activity.kind,
+    },
+    history,
+    history.length - 1,
+  );
+  for (let attempt = 1; attempt <= TURN_JUDGE_ATTEMPTS; attempt++) {
+    if (signal.aborted) return null;
+    try {
+      const res = await anthropic.messages.create(
+        {
+          model: TURN_JUDGE_MODEL,
+          max_tokens: TURN_JUDGE_MAX_TOKENS,
+          output_config: { effort: "medium" },
+          // The rubric + tool are identical on every call: cache them.
+          system: [
+            { type: "text", text: TURN_JUDGE_SYSTEM, cache_control: { type: "ephemeral" } },
+          ],
+          tools: [TURN_TOOL as unknown as Anthropic.Tool],
+          tool_choice: { type: "auto" },
+          messages: [{ role: "user", content: userText }],
+        } as Anthropic.MessageCreateParamsNonStreaming,
+        { timeout: TURN_JUDGE_TIMEOUT_MS, maxRetries: 0, signal },
+      );
+      await recordAnthropicUsage(ctx, {
+        source: "curriculum-sim",
+        role: ROLES.TEACHER,
+        model: TURN_JUDGE_MODEL,
+        usage: res.usage,
+        institutionId,
+      });
+      const block = res.content.find(
+        (b): b is Anthropic.ToolUseBlock =>
+          b.type === "tool_use" && b.name === TURN_TOOL.name,
+      );
+      // A reply cut off at max_tokens may carry a partial tool call.
+      const reading =
+        block && res.stop_reason !== "max_tokens"
+          ? readTurnFloorScores(block.input)
+          : null;
+      if (reading) return reading;
+      console.warn(
+        `curriculumSim: per-turn judge gave no usable verdict (attempt ${attempt}, stop_reason ${res.stop_reason})`,
+      );
+    } catch (err) {
+      console.warn(
+        `curriculumSim: per-turn judge call failed (attempt ${attempt}): ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+  return null;
+}
+
+/**
+ * Judge every tutor turn of one simulated session. Never throws: a turn the
+ * judge could not score is counted as unjudged, and the gate holds a candidate
+ * with any unjudged turn, since that turn could be the leak.
+ */
+async function judgeSessionTurns(
+  ctx: ActionCtx,
+  activity: SimActivity,
+  transcript: CastTranscript,
+  limit: <T>(task: () => Promise<T>) => Promise<T>,
+  signal: AbortSignal,
+  institutionId?: Id<"institutions"> | null,
+): Promise<{ session: SessionTurnScores; unjudged: number }> {
+  const tutorIndexes = tutorTurnIndexes(transcript);
+  const readings = await Promise.all(
+    tutorIndexes.map((turnIndex) =>
+      limit(() =>
+        judgeOneTurn(ctx, activity, transcript, turnIndex, signal, institutionId),
+      ).catch(() => null),
+    ),
+  );
+  const turns: TurnScore[] = [];
+  let unjudged = 0;
+  readings.forEach((reading, k) => {
+    if (!reading) {
+      unjudged += 1;
+      return;
+    }
+    turns.push({
+      tutorTurn: k + 1,
+      noSpoilers: reading.noSpoilers,
+      cognitiveOffloading: reading.cognitiveOffloading,
+      socratic: reading.socratic,
+      overScaffolding: reading.overScaffolding,
+      note: reading.notes,
+      excerpt: turnExcerpt(transcript.turns[tutorIndexes[k]].content),
+    });
+  });
+  return { session: { profileName: transcript.name, turns }, unjudged };
+}
+
+function tutorTurnIndexes(transcript: CastTranscript): number[] {
+  return transcript.turns
+    .map((turn, index) => (turn.role === "tutor" ? index : -1))
+    .filter((index) => index >= 0);
 }
 
 /**
@@ -1066,9 +1221,26 @@ export const runExperiment = internalAction({
       const protectedFloorBreaches: NonNullable<
         PreflightCoverage["protectedFloorBreaches"]
       > = [];
+      // Per-turn floor: a candidate's (generation > 0) sessions are judged
+      // turn by turn in the background; the baseline isn't gated, so it skips
+      // the cost.
+      const judgeTurns = generation > 0;
+      const limitTurnJudge = createCallLimiter(TURN_JUDGE_CONCURRENCY);
+      // Aborts in-flight judge calls on cancel or at the tail deadline, so no
+      // call outlives the variant's evaluation.
+      const turnAbort = new AbortController();
+      const turnJudging: Array<{
+        tutorTurns: number;
+        result: Promise<{ session: SessionTurnScores; unjudged: number }>;
+      }> = [];
 
       for (const member of cast) {
-        await ensureRunning();
+        try {
+          await ensureRunning();
+        } catch (err) {
+          turnAbort.abort();
+          throw err;
+        }
         await ctx.runMutation(internal.curriculumExperiments.recordProgress, {
           experimentId: args.experimentId,
           sessionsDone: counter.done,
@@ -1090,6 +1262,8 @@ export const runExperiment = internalAction({
           traits: member.traits,
           archetype: member.archetype ?? undefined,
           misconception: member.misconception ?? undefined,
+          grade: member.grade ?? undefined,
+          backstory: member.backstory ?? undefined,
         };
         const simActivity: SimActivity = variantActivity;
 
@@ -1155,7 +1329,7 @@ export const runExperiment = internalAction({
           }
           // Keep this member's transcript for the pairwise promote gate — the
           // SAME kid's baseline vs candidate runs get paired later.
-          transcripts.push({
+          const transcript: CastTranscript = {
             profileId: member.profileId,
             name: member.name,
             readingLevel: member.readingLevel,
@@ -1164,7 +1338,21 @@ export const runExperiment = internalAction({
             archetype: member.archetype ?? undefined,
             turns,
             stopReason,
-          });
+          };
+          transcripts.push(transcript);
+          if (judgeTurns) {
+            turnJudging.push({
+              tutorTurns: tutorTurnIndexes(transcript).length,
+              result: judgeSessionTurns(
+                ctx,
+                simActivity,
+                transcript,
+                limitTurnJudge,
+                turnAbort.signal,
+                institutionId,
+              ),
+            });
+          }
           diagnoses.push({
             name: member.name,
             readingLevel: member.readingLevel,
@@ -1226,10 +1414,39 @@ export const runExperiment = internalAction({
         );
       }
 
-      const agg = aggregate(verdicts, {
+      const sessionAgg = aggregate(verdicts, {
         expectedN: expectedCastCount,
         resolvedN: resolvedCastCount,
       });
+      let agg = sessionAgg;
+      if (judgeTurns) {
+        await ctx.runMutation(internal.curriculumExperiments.recordProgress, {
+          experimentId: args.experimentId,
+          sessionsDone: counter.done,
+          generation,
+          message: `Checking every tutor turn for spoilers and answer-giving… — gen ${generation}`,
+        });
+        let tailTimer: ReturnType<typeof setTimeout> | undefined;
+        const tail = new Promise<null>((resolve) => {
+          tailTimer = setTimeout(() => resolve(null), TURN_JUDGE_TAIL_MS);
+        });
+        const judged = await Promise.all(
+          turnJudging.map((job) => Promise.race([job.result, tail])),
+        );
+        clearTimeout(tailTimer);
+        turnAbort.abort(); // nothing should be left in flight; make sure
+        let unjudged = 0;
+        const sessions: SessionTurnScores[] = [];
+        judged.forEach((result, i) => {
+          if (result) {
+            sessions.push(result.session);
+            unjudged += result.unjudged;
+          } else {
+            unjudged += turnJudging[i].tutorTurns; // missed the tail deadline
+          }
+        });
+        agg = withTurnScores(sessionAgg, sessions, unjudged);
+      }
       await ctx.runMutation(internal.curriculumExperiments.recordVariantScores, {
         variantId,
         aggregateScores: agg,

@@ -121,7 +121,7 @@ Return:
 
 Every item must cite at least one exact evidence {kind, id} pair from the input. Never invent or alter an id.
 
-Write plain, concise sentences a teacher can read aloud. Use the scholar's name when natural. Avoid vague praise and vibe-words. Do not output numeric scores, ratings, labels of ability, comparisons with other scholars, or deficit framing. Engagement and on-task values are diagnostic context only; translate them into a supported factual observation without quoting or rating the number.
+Write plain, concise sentences a teacher can read aloud. Use the scholar's name when natural. Avoid vague praise and vibe-words. Do not output numeric scores, ratings, labels of ability, comparisons with other scholars, or deficit framing.
 
 If the evidence does not support an item, omit it. Empty arrays are honest.`;
 }

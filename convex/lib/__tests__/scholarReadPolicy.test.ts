@@ -38,7 +38,7 @@ describe("scholarReadPolicy", () => {
     }
   });
 
-  test("parent and scholar get exactly tier-1 (mastery/signals/seeds/practice + the public school calendar)", () => {
+  test("parent gets tier-1 plus reading and writing; scholar gets exactly tier-1 (mastery/signals/seeds/practice + the public school calendar)", () => {
     const tier1 = [
       "get_scholar_interests",
       "get_scholar_mastery",
@@ -49,8 +49,10 @@ describe("scholarReadPolicy", () => {
       // institution-scoped via the named scholar.
       "get_school_calendar",
     ];
-    expect(allowedScholarReadTools(ROLES.PARENT)).toEqual(tier1);
+    expect(allowedScholarReadTools(ROLES.PARENT)).toEqual([...tier1, "get_scholar_reading_writing"]);
     expect(allowedScholarReadTools(ROLES.SCHOLAR)).toEqual(tier1);
+    expect(isScholarReadToolAllowed(ROLES.SCHOLAR, "get_scholar_reading_writing")).toBe(false);
+    expect(isScholarReadToolAllowed(ROLES.TEACHER, "get_scholar_reading_writing")).toBe(true);
   });
 
   test("parents NEVER get tier-2 (dossier/observations/documents/sessions/transcript/web-activity/roster)", () => {

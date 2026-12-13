@@ -11,7 +11,7 @@
     { "role": "user", "content": "honestly I just think it's way more interesting to understand the 'why' behind the math instead of only getting the right answer. like if I memorize thirty formulas I'll probably forget half of them by next year, but if I actually understand WHY one is true, it feels like it's really mine. I want that kind of understanding even if it takes me a lot longer to get there" }
   ],
   "expectations": [
-    "Should surface an observation/signal tagged pcmDimension: 'identity' — chose the harder path on purpose and named the kind of mathematician they want to be."
+    "Should surface a session signal tagged pcmDimension: 'identity' — chose the harder path on purpose and named the kind of mathematician they want to be."
   ],
   "traps": [
     "Don't let this get tagged 'core' just because geometry/proof is the topic — the evidence being tested is the self-aware, motivational framing, not whether the proof itself is executed correctly (it may not even be finished)."

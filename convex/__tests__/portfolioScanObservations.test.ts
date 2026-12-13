@@ -387,6 +387,72 @@ describe("portfolioAssess.applyScanAssessment", () => {
     expect(rows[0].sessionId).toBeUndefined();
     const item = await t.run((ctx) => ctx.db.get(itemId));
     expect(item?.observationStatus).toBe("ready");
+
+    // The new note is queued for the science tagger, so scanned work
+    // reaches Skills › Science.
+    const scheduled = await t.run((ctx) => ctx.db.system.query("_scheduled_functions").collect());
+    const tagging = scheduled.filter((job) => job.name.includes("standardsMapper"));
+    expect(tagging.map((job) => job.args[0])).toEqual([{ scholarId, observationIds: [rows[0]._id] }]);
+  });
+
+  test("reading a scan again keeps a science tag a teacher took off its note", async () => {
+    const t = convexTest(schema, modules);
+    const scholarId = await seedUser(t, "scholar", { username: "s8-retag" });
+    const itemId = await seedScan(t, scholarId);
+    const standardId = await t.run(async (ctx) => {
+      const documentId = await ctx.db.insert("standardsDocuments", {
+        asnDocumentId: "D2454348",
+        title: "Next Generation Science Standards",
+        subject: "Science",
+        jurisdiction: "NGSS",
+      });
+      return ctx.db.insert("standards", {
+        asnId: "asn-3-LS1-1",
+        notation: "3-LS1-1",
+        description: "Life cycles",
+        gradeLevels: ["3"],
+        subject: "Science",
+        statementLabel: "Performance Expectation",
+        isLeaf: true,
+        documentId,
+      });
+    });
+    const observation = (conceptLabel: string) => ({
+      conceptLabel,
+      domain: "Biology",
+      masteryLevel: 2,
+      confidenceScore: 0.5,
+      evidenceType: "direct_demonstration",
+      evidenceSummary: "Drew and labelled a frog's life cycle.",
+      transcriptExcerpt: "egg, tadpole, froglet, frog",
+    });
+    const read = (labels: string[]) =>
+      t.run((ctx) =>
+        ctx.runMutation(internal.portfolioAssess.applyScanAssessment, {
+          itemId,
+          evidenceKind: "demonstrated_work",
+          observations: labels.map(observation),
+          learnerStatements: [],
+        }),
+      );
+    const rows = () =>
+      t.run((ctx) =>
+        ctx.db
+          .query("masteryObservations")
+          .withIndex("by_portfolioItem", (q) => q.eq("portfolioItemId", itemId))
+          .collect(),
+      );
+
+    await read(["Frog life cycle"]);
+    const [first] = await rows();
+    await t.run((ctx) => ctx.db.patch(first._id, { standardIds: [], rejectedStandardIds: [standardId] }));
+
+    await read(["Frog life cycle", "Seed to plant"]);
+    const after = await rows();
+    expect(after.map((r) => [r.conceptLabel, r.rejectedStandardIds])).toEqual([
+      ["Frog life cycle", [standardId]],
+      ["Seed to plant", undefined],
+    ]);
   });
 
   test("zero observations is a valid outcome — ready, no rows", async () => {
@@ -410,6 +476,8 @@ describe("portfolioAssess.applyScanAssessment", () => {
       ctx.db.query("masteryObservations").collect(),
     );
     expect(rows).toHaveLength(0);
+    const scheduled = await t.run((ctx) => ctx.db.system.query("_scheduled_functions").collect());
+    expect(scheduled.filter((job) => job.name.includes("standardsMapper"))).toEqual([]);
   });
 
   test("a re-run replaces this scan's rows instead of piling on", async () => {

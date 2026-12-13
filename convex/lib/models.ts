@@ -9,15 +9,19 @@
  * - SONNET_5_5: the admissions email-suggestion classifier at effort `low`
  *   (lib/admissionsSignals). Matched Opus 5.5 on the spike's eval at half the
  *   cost and latency. Kept apart from SONNET so that bump stays deliberate.
- * - HAIKU: lightweight classification / title generation / standards mapping.
- *   Currently Haiku 4.5.
+ * - HAIKU: lightweight classification / title generation. Currently Haiku
+ *   4.5. Standards tags (science only) run on OPUS_5_5 (lib/ngssTagging): on
+ *   Haiku, a fifth of them were right.
  * - OPUS: highest-quality reasoning, opt-in per call site for flows where output
  *   quality matters most and latency/cost are tolerable (curriculum design,
  *   deliverable/rubric generation). Currently Opus 4.8. Do NOT use in
  *   the live tutor stream (latency-sensitive) without a deliberate decision.
  * - OPUS_5_5: the staff-aide DEFAULT (see lib/aideModel.resolveAideModel),
  *   what the aide picker's "Opus" pin resolves to, and the scholar tutor's
- *   default at effort `low` (lib/tutorModel.TUTOR_DEFAULT_MODEL, TRA-409). Kept apart from OPUS on
+ *   default at effort `low` (lib/tutorModel.TUTOR_DEFAULT_MODEL, TRA-409), and
+ *   the practice come-over question (practiceComeOver.ts, structured output
+ *   at effort `high`), and practice word-problem generation
+ *   (practiceGen.generateVerifiedItems, effort `high`). Kept apart from OPUS on
  *   purpose: Opus 5.5 rejects forced `tool_choice` (`tool`/`any`) and can't
  *   disable thinking, and the curriculum-sim judge forces a tool call on
  *   MODELS.OPUS. Migrate those deliberately; don't bump OPUS to 5.5.
@@ -33,7 +37,8 @@
  *   (activities.tutorModel = "fable", resolved in lib/tutorModel) — built for
  *   vibecode/build-an-app work where the tutor must reason about code AND
  *   sequence conceptual discovery; the fleet tutor default is OPUS_5_5.
- * - SONNET_5_5: the session observer (OBSERVER_MODEL; an `auto` tool call)
+ * - SONNET_5_5: "Show me another" worked examples (practiceGen, effort
+ *   `medium`, an `auto` tool call), the session observer (OBSERVER_MODEL; an `auto` tool call)
  *   and the in-app character and judge (APP_AI_MODEL: fast enough for a
  *   child's turn, far better judgment than Haiku; replies through
  *   structured outputs since forced tool use is unavailable). Kept apart from
@@ -94,6 +99,22 @@ export const ADMISSIONS_SWEEP_MODEL = MODELS.OPUS_5_5;
 export const MR_RABBIT_MONTHLY_MODEL = MODELS.OPUS_5_5;
 
 /**
+ * Competency scoring (convex/competencyScoring.ts). The fit check sorts a
+ * scholar's pieces by which competencies each one can speak to — a reading
+ * task, so Sonnet 5.5. The placement reads the work whole and places it on the
+ * grade scale three independent times; the spike that settled the holistic
+ * method ran it on Opus 5.5. Both reject forced tool_choice, so the strict
+ * tools are offered with `auto`.
+ */
+export const COMPETENCY_SCORER_MODEL = MODELS.OPUS_5_5;
+export const COMPETENCY_FIT_MODEL = MODELS.SONNET_5_5;
+/**
+ * The oral communication suggestion: one read of a scholar's Decibel meter
+ * transcripts per pass, a starting point a teacher confirms, so Sonnet 5.5.
+ */
+export const COMPETENCY_ORAL_MODEL = MODELS.SONNET_5_5;
+
+/**
  * Thinking depth for OBSERVER_MODEL (`output_config.effort`). `high` is also
  * the API default, sent explicitly so a future default change can't move it.
  * It judged best of low/medium/high on the observer fixtures (4.50 vs
@@ -126,6 +147,8 @@ export const JUDGE_MODEL = "claude-opus-4-8" as const;
  * within one point on 96-100% of turns (evals/uptake-repro/FINDINGS.md), for
  * less money and time. A comparison involving a Fable tutor still needs
  * JUDGE_MODEL=claude-fable-5-1; assertJudgeNotWeaker refuses otherwise.
+ * Changing it: run evals/tutor-quality/mrbench-check.sh with the new model
+ * first, which scores the judge against human labels of answer reveals.
  */
 export const TUTOR_JUDGE_MODEL = MODELS.OPUS_5_5;
 
@@ -216,11 +239,23 @@ export type GeminiImageModel = (typeof GEMINI_IMAGE_MODELS)[number];
  *
  * "Flare" is the fast tier; "Sunburst" is the precision tier, meaningfully
  * slower (measured 18.6s vs 12.3s on the same species prompt) for no visible
- * gain on flat sprite art, so it is not wired up.
+ * gain on flat sprite art, so the charm layer stays on Flare.
  */
 export const OPENAI_IMAGE_MODEL = "gpt-image-2.5-flare" as const;
 
-export const OPENAI_IMAGE_MODELS = [OPENAI_IMAGE_MODEL] as const;
+/**
+ * GPT-Image-2.6 Sunburst — the art room's painter: the morning and afternoon
+ * art room cards, the booth's day-zero albatross frame, and the booth's group
+ * portrait (lib/openaiImage.ts → openaiPaintImage). Chosen over Gemini 3 Pro
+ * Image in a November 2026 bake-off. Gemini drew Albert as a duck and painted
+ * paper borders, and when it recomposed eight arrivals it once returned the
+ * anchor with every arrival dropped. Sunburst 2.6, given a likeness paragraph,
+ * kept all seven people distinct, with their hair, glasses and skin tones.
+ * Andy approved the switch 2026-11-23.
+ */
+export const OPENAI_ART_IMAGE_MODEL = "gpt-image-2.6-sunburst" as const;
+
+export const OPENAI_IMAGE_MODELS = [OPENAI_IMAGE_MODEL, OPENAI_ART_IMAGE_MODEL] as const;
 
 /**
  * GPT-6 Astra — writes the three.js code behind `charm_model`, the 3D twin of

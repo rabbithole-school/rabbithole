@@ -7,13 +7,14 @@
  * One line of evidence per level, each shown only when it means something:
  *   Talk  — the tutor's reply grade against the setting, new words they've used.
  *   Read  — the week's read-aloud tally (beginners only).
- *   Write — spoken share of the last 2 weeks, plus the typed-writing estimate.
+ *   Write — spoken share of the last 2 weeks.
  *
  * The chart is the single rendering of growth for all three: one lane each on
  * a real date axis of Honolulu school weeks, with ◆ where a level was changed.
- * The old "Scholar writing over time" chart lives on as the Write lane (typed
- * grade line + scan rings, with spoken share behind); the talk-only history
- * sparkline became the ◆s.
+ * The Write lane shows scanned writing as rings with spoken share behind; the
+ * typed-writing grade line left with the reading and writing competency table
+ * (components/competency/CompetencyTable.tsx), which reads the child's longer
+ * writing instead. The talk-only history sparkline became the ◆s.
  *
  * The Talk lane shows the observer's judgment of the scholar's language with NO
  * grade numbers, on a fixed K–8 scale (T6): it is not yet calibrated against
@@ -65,7 +66,6 @@ export interface VocabularyWin {
   word: string;
   firstSeenAt: number;
   snippet: string;
-  useCount: number;
 }
 
 export interface ScannedSample {
@@ -125,7 +125,6 @@ export function TalkEvidence({
                     </Text>
                     <Text fontSize="2xs" color="charcoal.300" fontFamily="body" flexShrink={0}>
                       {formatRelative(win.firstSeenAt)}
-                      {win.useCount > 1 ? ` · ${win.useCount} uses` : ""}
                     </Text>
                   </HStack>
                   {win.snippet && (
@@ -161,20 +160,12 @@ export function ReadEvidence({ evidence }: { evidence: LevelEvidenceData | undef
 
 // ── Write ────────────────────────────────────────────────────────────────
 
-export function WriteEvidence({
-  evidence,
-  writingEstimate,
-}: {
-  evidence: LevelEvidenceData | undefined;
-  writingEstimate: string;
-}) {
+export function WriteEvidence({ evidence }: { evidence: LevelEvidenceData | undefined }) {
   const share = evidence
     ? spokenShareText(evidence.write.spokenRecent, evidence.write.typedRecent)
     : null;
-  const estimate = share
-    ? writingEstimate.charAt(0).toLowerCase() + writingEstimate.slice(1)
-    : writingEstimate;
-  return <Text {...lineProps}>{share ? `${share} · ${estimate}` : estimate}</Text>;
+  if (!share) return null;
+  return <Text {...lineProps}>{share}</Text>;
 }
 
 // ── Growth over time ─────────────────────────────────────────────────────
@@ -183,9 +174,9 @@ export function WriteEvidence({
 // their size instead of scaling up with a wide card.
 const W = 560;
 const LANE_H = 40;
-/** The Write lane carries two series (typed grade + spoken share), so it is taller. */
+/** The Write lane carries two series (scan grades + spoken share), so it is taller. */
 const WRITE_H = 56;
-/** Spoken-share bars: pale, behind the typed line, a hue no other series uses. */
+/** Spoken-share bars: pale, behind the scan rings, a hue no other series uses. */
 const SPOKEN_BAR = "#B6E3DF";
 const PAD_X = 6;
 const PAD_Y = 6;
@@ -313,9 +304,6 @@ export function LevelsGrowthChart({
 
   const readWeeks = evidence.read.weeks.filter((w) => w.words > 0);
   const writeWeeks = evidence.write.weeks.filter((w) => w.spoken + w.typed > 0);
-  const typed = evidence.write.weeks.filter(
-    (w): w is typeof w & { typedGrade: number } => w.typedGrade !== null,
-  );
   const scansInWindow = scans.filter((s) => inWindow(s.createdAt));
 
   const markersFor = (dimension: "talk" | "read" | "write") =>
@@ -361,21 +349,15 @@ export function LevelsGrowthChart({
         ? `read-aloud accuracy: ${pct(readAcc[0])}`
         : `read-aloud accuracy: ${pct(readAcc[0])} → ${pct(readAcc[readAcc.length - 1])}`;
 
-  // Write lane: the typed-writing grade is the line (the old "Scholar writing
-  // over time" chart, T10), scans are amber rings on the same grade scale, and
-  // the weekly spoken share sits behind as pale bars on its own 0–100% scale.
+  // Write lane: scans are amber rings on a grade scale, and the weekly spoken
+  // share sits behind as pale bars on its own 0–100% scale.
   const shares = writeWeeks.map((w) => w.spoken / (w.spoken + w.typed));
-  const writeGrades = [...typed.map((w) => w.typedGrade), ...scansInWindow.map((s) => s.gradeLevel)];
+  const writeGrades = scansInWindow.map((s) => s.gradeLevel);
   const gMin = Math.min(...writeGrades);
   const gMax = Math.max(...writeGrades);
   const writeY = (g: number) => yFrac(gMax === gMin ? 0.5 : (g - gMin) / (gMax - gMin), WRITE_H);
   const barW = ((W - PAD_X * 2) * WEEK_MS) / (now - windowStart) - 2;
   const writeCaption = [
-    typed.length === 0
-      ? "typed writing: none in this window"
-      : typed.length === 1
-        ? `typed writing: grade ${typed[0].typedGrade.toFixed(1)}`
-        : `typed writing: grade ${typed[0].typedGrade.toFixed(1)} → ${typed[typed.length - 1].typedGrade.toFixed(1)}`,
     writeWeeks.length === 0
       ? null
       : writeWeeks.length === 1
@@ -384,7 +366,7 @@ export function LevelsGrowthChart({
     scansInWindow.length > 0 ? "○ scanned writing" : null,
   ]
     .filter(Boolean)
-    .join(" · ");
+    .join(" · ") || "no spoken or scanned writing in this window";
 
   // Month ticks on the real date axis (Honolulu calendar).
   const ticks: { t: number; label: string }[] = [];
@@ -448,16 +430,7 @@ export function LevelsGrowthChart({
             </rect>
           );
         })}
-        {weekSegments(typed.map((w) => ({ start: w.start, x: weekX(w.start), y: writeY(w.typedGrade) }))).map((seg, i) => (
-          <polyline key={i} points={seg.map((p) => `${p.x},${p.y}`).join(" ")} fill="none" stroke={lineColor} strokeWidth="1.5" strokeLinejoin="round" />
-        ))}
-        {typed.map((w) => (
-          <circle key={w.start} cx={weekX(w.start)} cy={writeY(w.typedGrade)} r="2.5" fill={lineColor}>
-            <title>{`Week of ${shortDate(w.start)} · typed writing grade ${w.typedGrade.toFixed(1)}`}</title>
-          </circle>
-        ))}
-        {/* Scanned writing: a separate source on the same grade scale, drawn
-            as open amber rings and never joined into the typed line. */}
+        {/* Scanned writing: open amber rings on a grade scale, never joined. */}
         {scansInWindow.map((s) => (
           <circle key={s.id} cx={toX(s.createdAt)} cy={writeY(s.gradeLevel)} r="3" fill="white" stroke="#D97706" strokeWidth="1.5">
             <title>{`${s.caption || "Scanned writing"} · grade ${s.gradeLevel.toFixed(1)} · ${s.wordCount} words`}</title>

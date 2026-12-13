@@ -518,14 +518,6 @@ describe("dailyRecap.forScholar — redaction canary", () => {
       frontierAdvancedAt: now,
     });
     await t.run(async (ctx) => {
-      await ctx.db.insert("practiceErrorEvents", {
-        scholarId: scholar,
-        nodeKey: "subtract_across_zero",
-        domain: "whole-number-arithmetic",
-        pattern: "subtract_smaller_from_larger",
-        itemId: "teacher-only-error-item",
-        createdAt: now,
-      });
       await ctx.db.insert("practiceTuneups", {
         scholarId: scholar,
         domain: "whole-number-arithmetic",
@@ -548,7 +540,6 @@ describe("dailyRecap.forScholar — redaction canary", () => {
     expect(recap.yoursNow).toEqual(["Subtracting across zero"]);
     expect(recap.newOnMap).toEqual([]);
     expect(recap.revealed).toEqual([]);
-    expect(serialized).not.toContain("subtract_smaller_from_larger");
     expect(serialized).not.toContain("misconception");
     expect(serialized).not.toContain("tuneup");
     expect(serialized).not.toContain("pattern");

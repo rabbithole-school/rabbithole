@@ -633,9 +633,11 @@ describe("class focus expires by institution day", () => {
   async function focusWithTiming({
     setAt,
     endsAt,
+    openUntilKind,
   }: {
     setAt: number;
     endsAt?: number;
+    openUntilKind?: boolean;
   }) {
     const t = convexTest(schema, modules);
     const teacherId = await seedUser(t, "teacher");
@@ -657,6 +659,7 @@ describe("class focus expires by institution day", () => {
           ...entry,
           setAt,
           endsAt,
+          ...(openUntilKind !== undefined ? { openUntilKind } : {}),
         })));
     });
     return {
@@ -703,15 +706,16 @@ describe("class focus expires by institution day", () => {
     expect(agenda.state).toBe("done");
   });
 
-  test("an older focus with an explicit future endsAt remains live", async () => {
+  test("an older open-until focus with a future endsAt remains live", async () => {
     const { asScholar, asTeacher, assignmentId } = await focusWithTiming({
       setAt: Date.now() - 36 * 60 * 60_000,
       endsAt: Date.now() + 60 * 60_000,
+      openUntilKind: true,
     });
 
-    // A focus that ends on a later day than it started is "open until"
-    // (shared/openUntil.ts): live, but on the scholar's Your list rather than
-    // the class section, so the scholar's class-focus read leaves it out.
+    // Open-until work (shared/openUntil.ts) is live, but on the scholar's
+    // Your list rather than the class section, so the scholar's class-focus
+    // read leaves it out.
     expect(
       await asScholar.query(api.assignments.currentClassFocusForMe, {}),
     ).toHaveLength(0);
@@ -831,7 +835,7 @@ describe("teacher chip counts split class focus by finish (TRA-722)", () => {
               return { ...entry, setAt: now - 60_000, endsAt: now + 30 * 60_000 };
             }
             if (entry.activityId === openUntilId) {
-              return { ...entry, setAt: now - 60_000, endsAt: now + threeDays };
+              return { ...entry, setAt: now - 60_000, endsAt: now + threeDays, openUntilKind: true };
             }
             if (entry.activityId === plannedId) {
               // Planned: not live yet, so no chip counts it.
@@ -840,6 +844,7 @@ describe("teacher chip counts split class focus by finish (TRA-722)", () => {
                 setAt: undefined,
                 startsAt: now + 24 * 60 * 60_000,
                 endsAt: now + threeDays,
+                openUntilKind: true,
               };
             }
             return entry;
