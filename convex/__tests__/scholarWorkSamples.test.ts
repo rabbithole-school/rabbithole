@@ -223,14 +223,14 @@ describe("getScholarWorkSamples", () => {
     const leilani = await seedScholar(t, "Leilani");
     const bruno = await seedScholar(t, "Bruno");
 
-    const alindaItem = await seedItem(t, leilani, { title: "leilani.jpg" });
+    const leilaniItem = await seedItem(t, leilani, { title: "leilani.jpg" });
     const brunoItem = await seedItem(t, bruno, { title: "bruno.jpg" });
 
-    const forAlinda = await t.query(
+    const forLeilani = await t.query(
       internal.lib.scholarReads.getScholarWorkSamples,
       { scholarId: leilani },
     );
-    expect(forAlinda.items.map((s) => s.itemId)).toEqual([alindaItem]);
+    expect(forLeilani.items.map((s) => s.itemId)).toEqual([leilaniItem]);
 
     const forBruno = await t.query(
       internal.lib.scholarReads.getScholarWorkSamples,

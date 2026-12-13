@@ -56,6 +56,37 @@ export function nextTileSelection<Card extends PlaylistChoiceCard>(
 }
 
 /**
+ * What picking a domain in the domain switcher does. A domain the scholar
+ * hasn't started can have no playlist to switch to until its check-in begins:
+ * a grade-4 scholar who picked Algebra 2 (above his grade, never started) got
+ * an empty set, and on the BunnyPad an empty set hid the whole card, switcher
+ * included (2026-11-25). So when the tile row offers a tile for an unstarted
+ * domain, the pick selects that tile, which opens its check-in exactly as
+ * tapping the tile does.
+ *
+ * Everything else switches the playlist: a started domain, an unstarted one
+ * with no tile, and any pick while the tile row is hidden (before the first
+ * check-in), where a selected tile would be invisible and the switch already
+ * opens that domain's check-in. Keyed on "not started" rather than the card's
+ * `isNew` flag because which list a card lands in depends on per-platform
+ * query scoping.
+ */
+export function domainSwitcherPick<Card extends PlaylistChoiceCard>(
+  domain: string,
+  context: {
+    cards: readonly Card[];
+    startedDomains: readonly string[];
+    tileRowShown: boolean;
+  },
+): { kind: "switch" } | { kind: "tile"; card: Card } {
+  if (!context.tileRowShown || context.startedDomains.includes(domain)) {
+    return { kind: "switch" };
+  }
+  const tile = context.cards.find((card) => card.domain === domain);
+  return tile ? { kind: "tile", card: tile } : { kind: "switch" };
+}
+
+/**
  * The scholar's EFFECTIVE domain set today — a teacher's mixed pin (≥2
  * domains), a single pin, or (no pin at all) the auto-blend of every domain
  * the scholar has STARTED. Both platforms launch the plain "Today's blend"

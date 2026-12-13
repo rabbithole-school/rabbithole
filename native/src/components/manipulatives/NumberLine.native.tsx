@@ -11,9 +11,11 @@ import Animated, { useAnimatedStyle } from "react-native-reanimated";
 
 import {
   clamp,
+  formatNumberLineValue,
   initialNumberLine,
   multipleTrackLandings,
   normalizeNumberLineValue,
+  numberLineMovementSummary,
   numberLineSolved,
 } from "../../../vendor/manipulative/logic";
 import type { NumberLineState } from "../../../vendor/manipulative/logic";
@@ -122,11 +124,7 @@ function HorizontalNumberLine({
   const markerLabelY = plane.y(0.42);
   const revealedTracks = multipleTrackLandings(spec.multipleTracks, currentValue, spec.max);
   const hasMoved = Math.abs(currentValue - spec.start) > 1e-9;
-  const distance = Math.abs(currentValue - spec.start);
-  const direction = currentValue < spec.start ? "left" : "right";
-  const movementSummary = hasMoved
-    ? `Started at ${spec.start}. Moved ${distance} ${direction}. Now at ${currentValue}.`
-    : `Start at ${spec.start}. Drag the dot left or right.`;
+  const movementSummary = numberLineMovementSummary(spec, currentValue);
   const accessibilityStep = spec.snap ?? spec.tickStep;
   const adjustAccessibility = useCallback(
     (direction: "increment" | "decrement") => {
@@ -279,7 +277,7 @@ function HorizontalNumberLine({
               min: spec.min,
               max: spec.max,
               now: currentValue,
-              text: `${currentValue}; ${revealedTracks.common.length} shared landings revealed`,
+              text: `${formatNumberLineValue(currentValue)}; ${revealedTracks.common.length} shared landings revealed`,
             }}
             onAccessibilityAdjust={adjustAccessibility}
           />
@@ -505,7 +503,7 @@ function VerticalNumberLine({
               min: spec.min,
               max: spec.max,
               now: currentValue,
-              text: `${currentValue}`,
+              text: formatNumberLineValue(currentValue),
             }}
             onAccessibilityAdjust={adjustAccessibility}
           />

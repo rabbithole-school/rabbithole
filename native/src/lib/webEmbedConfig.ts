@@ -99,6 +99,18 @@ export function isGeomapEmbedUrl(url: string): boolean {
   }
 }
 
+// FOUNDATION-PRIVATE-START
+/**
+ * Build the fully-resolved `/embed/world` URL for the shared-world editor. It
+ * takes no query params: the page reads the caller's current world from
+ * `api.worlds.current` itself. The auth SESSION is handed over as a one-shot
+ * `#et=` fragment by the keep-alive host when opened with `authHandoff: true`.
+ */
+export function worldEmbedUrl(): string {
+  return rabbitholeWebUrl("/embed/world");
+}
+// FOUNDATION-PRIVATE-END
+
 export const allowHttpWebEmbeds =
   __DEV__ && process.env.EXPO_PUBLIC_ALLOW_HTTP_WEB_EMBEDS === "1";
 

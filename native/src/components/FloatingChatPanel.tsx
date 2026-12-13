@@ -25,6 +25,7 @@ import {
   useWindowDimensions,
   View,
 } from "react-native";
+import type { ScrollViewInstance } from "react-native";
 import Animated, { FadeInDown } from "react-native-reanimated";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { SymbolView } from "expo-symbols";
@@ -58,7 +59,7 @@ export function FloatingChatPanel({
   const insets = useSafeAreaInsets();
   const { width } = useWindowDimensions();
   const { style: keyboardInsetStyle } = useKeyboardInset();
-  const scrollRef = useRef<ScrollView>(null);
+  const scrollRef = useRef<ScrollViewInstance>(null);
 
   if (!open) return null;
 

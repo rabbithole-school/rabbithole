@@ -262,7 +262,6 @@ function AssignmentPageBody({
       const releaseArgs = plannedReleaseArgs(
         {
           mode: plannedEntry.mode,
-          startsAt: plannedEntry.startsAt ?? null,
           endsAt: plannedEntry.endsAt ?? null,
           dueAt: plannedEntry.dueAt ?? null,
           scholarIds: plannedEntry.scholarIds ?? null,
@@ -271,7 +270,6 @@ function AssignmentPageBody({
           openUntilKind: plannedEntry.openUntilKind ?? null,
         },
         Date.now(),
-        data.timeZone ?? DEFAULT_TIMEZONE,
       );
       await pushActivity({
         assignmentId,
@@ -737,11 +735,7 @@ function PlannedWorkLine({
       // Sequential on purpose: every push patches the SAME assignment doc, so
       // firing them together just buys write conflicts and retries.
       for (const entry of planned) {
-        const releaseArgs = plannedReleaseArgs(
-          entry.schedule,
-          now,
-          timeZone ?? DEFAULT_TIMEZONE,
-        );
+        const releaseArgs = plannedReleaseArgs(entry.schedule, now);
         await pushActivity({
           assignmentId,
           activityId: entry.activityId,
@@ -900,7 +894,7 @@ function classFocusLiveToast(
   // Open-until work kept its day on release: name the day, since a bare time
   // would read as today. The release says which it is (TRA-726), so one
   // released on its closing day still reads "open until today".
-  if (isOpenUntil({ mode: "classFocus", setAt: Date.now(), endsAt, openUntilKind }, zone)) {
+  if (isOpenUntil({ mode: "classFocus", endsAt, openUntilKind })) {
     return `Live now · ${openUntilPhrase(endsAt, zone, Date.now()).replace(/^Open/, "open")}`;
   }
   const time = formatRoomTurnTime(endsAt, zone);
@@ -930,7 +924,7 @@ function bulkStartToastDescription(
       planned
         .filter((entry) => entry.schedule.mode === "classFocus")
         .map((entry) => {
-          const release = plannedReleaseArgs(entry.schedule, now, timeZone ?? DEFAULT_TIMEZONE);
+          const release = plannedReleaseArgs(entry.schedule, now);
           return classFocusLiveToast(release.endsAt, timeZone, release.openUntilKind);
         }),
     ),
@@ -1314,7 +1308,7 @@ function ActivityRow({
   // focus": scholars see it on their list, not in class.
   const openUntilEnd =
     schedule && sent && windowClock && closedLine == null
-      ? openUntilClosesAt(schedule, windowClock)
+      ? openUntilClosesAt(schedule)
       : null;
   // The one badge, in the words of the finish the teacher picked (TRA-722).
   // A closed open-until window keeps its "Closed Sat · 4 of 6 finished" line
@@ -1369,11 +1363,7 @@ function ActivityRow({
     if (!schedule) return;
     setStarting(true);
     try {
-      const releaseArgs = plannedReleaseArgs(
-        schedule,
-        Date.now(),
-        windowClock ?? DEFAULT_TIMEZONE,
-      );
+      const releaseArgs = plannedReleaseArgs(schedule, Date.now());
       await pushActivity({
         assignmentId,
         activityId,

@@ -12,6 +12,8 @@
 // segment, so the single-document case (and any model failure) degrades to
 // "one item, unchanged" rather than dropping the scan.
 
+import { normalizeWrittenDate, type WrittenDate } from "./scanWorkDate";
+
 export interface RawSegment {
   startPage?: number;
   endPage?: number;
@@ -26,6 +28,11 @@ export interface RawSegment {
   rotationDegrees?: number | number[] | null;
   /** Unvalidated assignment id the model guessed (cross-checked downstream). */
   assignmentId?: string | null;
+  /** The school subject the model named (resolved against the school's
+   *  classes downstream, lib/scanSubject.ts). */
+  subject?: string | null;
+  /** The date written on the pages, unvalidated (lib/scanWorkDate.ts). */
+  writtenDate?: unknown;
 }
 export interface NormalizedSegment {
   startPage: number; // 1-indexed inclusive
@@ -39,6 +46,10 @@ export interface NormalizedSegment {
   rotationDegrees: 0 | 90 | 180 | 270;
   /** Raw assignment guess from the model — still needs validation + enrollment check. */
   assignmentGuess: string | null;
+  /** Raw subject from the model — still needs resolving against the school's classes. */
+  subjectGuess: string | null;
+  /** The date written on the pages; resolved against the arrival day downstream. */
+  writtenDate: WrittenDate | null;
 }
 
 /** Snap any number to the nearest valid clockwise rotation. */
@@ -111,6 +122,8 @@ export function normalizeSegments(
       rotationDegreesByPage: Array.from({ length: Math.max(1, pageCount) }, () => 0),
       rotationDegrees: 0,
       assignmentGuess: null,
+      subjectGuess: null,
+      writtenDate: null,
     },
   ];
 
@@ -151,6 +164,9 @@ export function normalizeSegments(
           typeof s.rotationDegrees === "number" ? s.rotationDegrees : null,
         ),
         assignmentGuess: s.assignmentId?.trim() || null,
+        subjectGuess:
+          typeof s.subject === "string" ? s.subject.trim() || null : null,
+        writtenDate: normalizeWrittenDate(s.writtenDate),
       };
     })
     .filter((s): s is NormalizedSegment => s !== null)

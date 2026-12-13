@@ -249,27 +249,6 @@ describe("Test Drive — listings hide test-drive projects", () => {
     expect(stamps.personal?.institutionId).toBe(communityId);
     expect(stamps.rehearsal?.institutionId).toBe(schoolId);
   });
-
-  test("projects.listActiveByUnit (teacher dashboard) omits test-drive rows", async () => {
-    const t = convexTest(schema, modules);
-    const teacherId = await seedUser(t, "teacher");
-    const scholarId = await seedUser(t, "scholar");
-    const { activityId } = await seedUnitWithActivity(t, teacherId);
-    const asTeacher = await withUser(t, teacherId);
-    const asScholar = await withUser(t, scholarId);
-
-    // A real scholar project + a teacher test-drive on the same unit
-    await asScholar.mutation(api.sessions.create, { activityId });
-    await asTeacher.mutation(api.sessions.create, {
-      activityId,
-      isTestDrive: true,
-    });
-
-    const data = await asTeacher.query(api.sessions.listActiveByUnit, {});
-    const allScholars = data.unitGroups.flatMap((g) => g.scholars);
-    expect(allScholars.length).toBe(1);
-    expect(String(allScholars[0].scholarId)).toBe(String(scholarId));
-  });
 });
 
 describe("Test Drive — observer skips analysis on test-drive projects", () => {

@@ -411,7 +411,8 @@ function ScholarHome() {
         : { now: minuteNow }
       : "skip",
   );
-  // Up to 3 bounded frontier "You pick" cards — feeds PlaylistCard's optional
+  // Bounded frontier "You pick" cards (every frontier strand once a domain is
+  // selected, else up to 3 across domains) — feeds PlaylistCard's optional
   // choice moment. `choiceSetForSelf` always reads the AUTHENTICATED scholar
   // (no scholarId arg), so it's skipped entirely in teacher remote-view mode —
   // there the query would resolve to the viewing teacher, not the scholar being
@@ -1314,7 +1315,14 @@ function ScholarSections({
   // row (for example an offline whole-class activity or a web assignment).
   const startedClassFocusKeys = new Set<string>(
     plateRows
-      .filter((r) => r.origin === "classFocus" && r.assignmentId && r.activityId)
+      .filter(
+        (r) =>
+          r.origin === "classFocus" &&
+          r.assignmentId &&
+          r.activityId &&
+          // A sent app lives under Apps, as no row did before (scholarPlate).
+          r.appSent !== true,
+      )
       .map((r) => `${r.assignmentId}::${r.activityId}`),
   );
   const pendingClassFocus =
@@ -1326,7 +1334,7 @@ function ScholarSections({
     }) ?? null;
   const plateRowByFocusKey = new Map<string, (typeof plateRows)[number]>(
     plateRows
-      .filter((row) => row.assignmentId && row.activityId)
+      .filter((row) => row.assignmentId && row.activityId && row.appSent !== true)
       .map((row) => [
         `${row.assignmentId}::${row.activityId}`,
         row,

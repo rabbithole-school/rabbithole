@@ -62,7 +62,9 @@ import {
   breakerEasyItemMatchesCommand,
   gradeResultFromSubmitResponse,
   isDurableCommand,
+  persistentOpenerStopTarget,
   practiceReduce,
+  type PersistentOpenerEpisode,
   type PracticeCommand,
   type PracticeEvent,
   type PracticeState,
@@ -81,6 +83,9 @@ export type LoadedPracticeRun = {
   tuneupId?: string | null;
   resume?: { idx: number; hasRecorded: boolean; itemId: string | null };
   discardResume?: boolean;
+  /** `practiceSession.opener.episode`: the run is the opener's trigger item
+   *  alone, and the opener owns the screen. */
+  opener?: PersistentOpenerEpisode;
 };
 
 export type PracticeHostBindings = {
@@ -88,6 +93,9 @@ export type PracticeHostBindings = {
   loadRun: (
     inputKey: string,
     forceFresh: boolean,
+    /** The openers the scholar left on this mount: the server offers none
+     *  of them again (`loadRun.declinedOpenerIds`). */
+    declinedOpenerIds?: readonly string[],
   ) => Promise<LoadedPracticeRun>;
   onLoadError: (error: unknown) => void;
   /** Install a server-issued breaker item (fresh or easy) as the whole run. */
@@ -101,9 +109,10 @@ export type PracticeHostBindings = {
   onSubmitError: (message: string | null) => void;
   /** Install the server/client grade payload used only for rendering. */
   onGrade: (result: unknown, entry: OutboxAnswer) => void;
-  /** Open the bounded Socratic coach on the trigger item. */
-  onCoach: () => void;
-  onHandoff: (entryMode: "ladder" | "spiral") => void;
+  /** Open the bounded Socratic coach on the trigger item (the persistent
+   *  opener's own framing when `entry` is "persistent"). */
+  onCoach: (entry?: "persistent") => void;
+  onHandoff: (entryMode: "ladder" | "spiral" | "persistent") => void;
   /** The snapshot payload for a resume write; null when there is nothing to save. */
   buildResumeSnapshot: (
     resumeIdx: number,
@@ -266,6 +275,22 @@ export function usePracticeMachine(
       const sid = host.scholarId;
       if (!sid) return;
       const submitOutboxEntry = createWebPracticeSubmitter(sid, submit);
+      const writeBreakerLifecycle = (
+        operation: BreakerLifecycleOperation,
+        triggerAttemptId: string,
+      ) =>
+        retryBreakerLifecycleWrite({
+          operation,
+          write: () =>
+            withPracticeSubmitTimeout(
+              recordLifecycle({
+                scholarId: sid,
+                triggerAttemptId:
+                  triggerAttemptId as Id<"practiceAttempts">,
+                event: breakerLifecycleEvent(operation),
+              }),
+            ),
+        });
       const persistBreakerLifecycle = async (
         operation: BreakerLifecycleOperation,
         id: string,
@@ -300,7 +325,23 @@ export function usePracticeMachine(
             const loaded = await host.loadRun(
               command.inputKey,
               command.forceFresh,
+              command.declinedOpenerIds ?? [],
             );
+            if (loaded.opener) {
+              // The opener owns the screen from its first frame: its trigger
+              // item is the whole run, and no resume snapshot applies to it.
+              dispatch({
+                type: "run:loaded",
+                id: command.id,
+                itemCount: loaded.itemCount,
+                itemId: loaded.itemId,
+                scopeKey: loaded.scopeKey,
+                dayKey: loaded.dayKey,
+                // Installed by the reducer only if this load is still current.
+                opener: loaded.opener,
+              });
+              return;
+            }
             dispatch({
               type: "run:loaded",
               id: command.id,
@@ -507,15 +548,18 @@ export function usePracticeMachine(
 
         case "serveBreakerFresh": {
           try {
-            const res = await convex.mutation(
-              api.practiceSkills.breakerRecoverySession,
-              {
-                scholarId: sid,
-                triggerAttemptId:
-                  command.triggerAttemptId as Id<"practiceAttempts">,
-                seed: Math.floor(Math.random() * 2_000_000_000),
-              },
-            );
+            const request = convex.mutation(api.practiceSkills.breakerRecoverySession, {
+              scholarId: sid,
+              triggerAttemptId:
+                command.triggerAttemptId as Id<"practiceAttempts">,
+              seed: Math.floor(Math.random() * 2_000_000_000),
+            });
+            // An opener's request is bounded like a submit: hanging offline it must
+            // surface as a failure its card can retry. The step-in is unchanged.
+            const res =
+              machineRef.current.breaker?.entry === "persistent"
+                ? await withPracticeSubmitTimeout(request)
+                : await request;
             const item = (res.items as { itemId: string }[])[0];
             if (!item) {
               dispatch({ type: "server:breakerFreshUnavailable", id: command.id });
@@ -533,7 +577,9 @@ export function usePracticeMachine(
             });
           } catch (error) {
             console.error("practice breaker fresh item failed:", error);
-            dispatch({ type: "server:breakerFreshUnavailable", id: command.id });
+            // A thrown request is not the server's "unavailable" reply: only an
+            // empty `items` reply above is.
+            dispatch({ type: "server:breakerFreshFailed", id: command.id });
           }
           return;
         }
@@ -578,6 +624,26 @@ export function usePracticeMachine(
         }
 
         case "launchCoach": {
+          if (command.entry === "persistent") {
+            // The opener's framing is honoured only once coach_escalated is
+            // recorded, so the write lands BEFORE the chat opens.
+            const outcome = await writeBreakerLifecycle(
+              "coachEscalated",
+              command.triggerAttemptId,
+            );
+            if (outcome.status !== "recorded") {
+              console.error(
+                "practice opener coach escalation remains pending:",
+                outcome.error,
+              );
+              dispatch({ type: "server:lifecycleFailed", id: command.id });
+              return;
+            }
+            host.onCoach("persistent");
+            dispatch({ type: "server:coachOpened", id: command.id });
+            dispatch({ type: "server:lifecycleRecorded", id: command.id });
+            return;
+          }
           host.onCoach();
           dispatch({ type: "server:coachOpened", id: command.id });
           await persistBreakerLifecycle(
@@ -685,6 +751,36 @@ export function usePracticeMachine(
       serveHintStep,
       submit,
     ],
+  );
+
+  // Leaving the screen during an opener that has started records `stopped`, so
+  // it does not reopen on every later load. The reducer cannot run after
+  // unmount, so this one write is sent directly; nothing is sent before the
+  // opener started (`persistentOpenerStopTarget`).
+  // Mount-scoped: the mutation is read through a ref so a changed function
+  // identity can never run this cleanup (and stop the opener) mid-session.
+  const recordLifecycleRef = useRef(recordLifecycle);
+  useEffect(() => {
+    recordLifecycleRef.current = recordLifecycle;
+  }, [recordLifecycle]);
+  useEffect(
+    () => () => {
+      const target = persistentOpenerStopTarget(machineRef.current);
+      const sid = boundRef.current.scholarId;
+      if (!target || !sid) return;
+      void recordLifecycleRef
+        .current({
+          scholarId: sid,
+          triggerAttemptId: target as Id<"practiceAttempts">,
+          event: "stopped",
+        })
+        .catch((error: unknown) => {
+          console.error("practice opener stop on leave failed:", error);
+        });
+    },
+    // `boundRef` is the host's stable ref object, so this cleanup runs only
+    // on unmount.
+    [boundRef],
   );
 
   const processingBatch = useRef<number | null>(null);

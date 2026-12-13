@@ -14,9 +14,9 @@ import { domainClimb } from "../lib/practice/summits";
 import { masteryOf } from "../../shared/treeMapLayout";
 import {
   breakerMissStreakAttempts,
+  isBreakerCountedAttempt,
   SPIRAL_GAP_MS,
   SPIRAL_MISS_THRESHOLD,
-  SPIRAL_SCAN_LIMIT,
 } from "../lib/practice/spiralBreaker";
 import { strandOrders, gradeRank } from "../lib/practice/placement";
 import { hasTemplate } from "../lib/practice/templates";
@@ -27,7 +27,6 @@ import {
   seedTestInstitution,
 } from "./institutionTestHelpers";
 import { PLACEMENT_GLOBAL_CAP } from "../../shared/practiceLoop";
-import { PRACTICE_ALERT_COMPOSE_DELAY_MS } from "../lib/practice/stuckAlertBody";
 
 const FLUENT_REPS_VALUE = FLUENT_REPS;
 const NOW = Date.UTC(2026, 6, 27, 20, 0, 0);
@@ -1572,227 +1571,41 @@ describe("practiceSkills — practice session loop", () => {
   });
 });
 
-describe("practiceStuckAlert — outcome skill snapshot", () => {
-  const NOW = Date.UTC(2026, 6, 27, 20, 0, 0);
-  const domain = "whole-number-arithmetic";
-  const skillKey = "count_to_10";
-
-  async function seedOutcome(repetitionBefore = 0, missingMastery = false) {
-    vi.useFakeTimers();
-    vi.setSystemTime(NOW);
-    const t = convexTest(schema, modules);
-    const scholarId = await seedScholar(t, "outcome_snapshot");
-    const ids = await t.run(async (ctx) => {
-      const nodeId = await ctx.db.insert("knowledgeNodes", {
-        nodeKey: skillKey,
-        label: "Count to 10",
-        domain,
-      });
-      const triggerAttemptId = await ctx.db.insert("practiceAttempts", {
-        scholarId,
-        nodeKey: skillKey,
-        correct: false,
-        domain,
-        lane: "frontier",
-        repetitionBefore,
-        halfLifeBefore: 0,
-        halfLifeAfter: 1,
-        createdAt: NOW,
-        breaker: { streak: 3, offer: "declined", recovery: "won" },
-        breakerLifecycle: {
-          version: 2,
-          triggerNodeKey: skillKey,
-          triggeredAt: NOW,
-          easyExitedAt: NOW,
-        },
-      });
-      const masteryId = missingMastery ? undefined : await ctx.db.insert("practiceMastery", {
-        scholarId,
-        skillKey,
-        domain,
-        repetition: repetitionBefore,
-        halfLifeDays: 1,
-        missStreak: 3,
-        frontier: true,
-        source: "practice",
-        updatedAt: NOW,
-      });
-      const alertId = await ctx.db.insert("alerts", {
-        kind: "practice_stuck",
-        severity: "warning",
-        title: "Practice paused",
-        body: "Missed three items.",
-        source: "practice",
-        scholarId,
-        practiceTriggerAttemptId: triggerAttemptId,
-        slackChannelId: "C_ALERTS",
-        slackMessageTs: "1234.5678",
-        status: "open",
-        createdAt: NOW,
-      });
-      return { triggerAttemptId, masteryId, nodeId, alertId };
-    });
-    return { t, ...ids };
-  }
-
-  test.each([
-    { name: "first correct answer", before: 0, after: 1, halfLife: 1, line: "first correct answer on this skill in this episode." },
-    { name: "another correct answer", before: 1, after: 2, halfLife: 1, line: "now practicing." },
-    { name: "retention growth only", before: 1, after: 1, halfLife: 2, line: "now practicing." },
-  ])("reads $name from the trigger skill mastery", async ({ before, after, halfLife, line }) => {
-    const { t, triggerAttemptId, masteryId } = await seedOutcome(before);
-    await t.run(async (ctx) => {
-      await ctx.db.patch(masteryId!, {
-        repetition: after,
-        halfLifeDays: halfLife,
-        missStreak: 0,
-        updatedAt: NOW + 1,
-      });
-      const attemptId = await ctx.db.insert("practiceAttempts", {
-        scholarId: (await ctx.db.get(masteryId!))!.scholarId,
-        nodeKey: skillKey,
-        itemId: "fresh-item",
-        correct: true,
-        createdAt: NOW + 1,
-      });
-      await ctx.db.patch(triggerAttemptId, {
-        breakerLifecycle: {
-          version: 2,
-          triggeredAt: NOW,
-          triggerNodeKey: skillKey,
-          repairCompletedAt: NOW,
-          freshResult: {
-            attemptId,
-            itemId: "fresh-item",
-            correct: true,
-            completedAt: NOW + 1,
-          },
-        },
-      });
-    });
-    const claim = await t.mutation(internal.practiceStuckAlert.claimOutcome, { triggerAttemptId });
-    expect(claim?.text).toContain(`Count to 10: ${line}`);
-    expect(claim?.text).not.toContain("the skill itself did not move");
-  });
-
-  test("omits an unknown miss count when the mastery row is missing", async () => {
-    const { t, triggerAttemptId } = await seedOutcome(0, true);
-    const claim = await t.mutation(internal.practiceStuckAlert.claimOutcome, { triggerAttemptId });
-    expect(claim?.text).toContain("Count to 10: currently not started — progress during this episode is unknown.");
-    expect(claim?.text).not.toContain("0 misses");
-  });
-
-  test("does not infer a lifetime first success from a zero repetition baseline", async () => {
-    const { t, triggerAttemptId, masteryId } = await seedOutcome();
-    await t.run((ctx) => ctx.db.patch(masteryId!, { repetition: 1 }));
-    const claim = await t.mutation(internal.practiceStuckAlert.claimOutcome, { triggerAttemptId });
-    expect(claim?.text).toContain("Count to 10: now practicing.");
-    expect(claim?.text).not.toContain("first correct answer");
-  });
-
-  test("does not count later unrelated practice as episode progress on a delayed first claim", async () => {
-    const { t, triggerAttemptId, masteryId } = await seedOutcome();
-    vi.setSystemTime(NOW + 60 * 60_000);
-    await t.run((ctx) => ctx.db.patch(masteryId!, {
-      repetition: 2,
-      halfLifeDays: 4,
-      missStreak: 0,
-      updatedAt: Date.now(),
-    }));
-    const claim = await t.mutation(internal.practiceStuckAlert.claimOutcome, { triggerAttemptId });
-    expect(claim?.text).toContain("Count to 10: currently practicing — progress during this episode is unknown.");
-    expect(claim?.text).not.toContain("first correct answer");
-    expect(claim?.text).not.toContain("the skill itself did not move");
-  });
-
-  test("duplicate mastery and node rows do not prevent an outcome claim", async () => {
-    const { t, triggerAttemptId, masteryId, nodeId } = await seedOutcome();
-    await t.run(async (ctx) => {
-      const mastery = await ctx.db.get(masteryId!);
-      const node = await ctx.db.get(nodeId);
-      expect(mastery).not.toBeNull();
-      expect(node).not.toBeNull();
-      await ctx.db.insert("practiceMastery", {
-        scholarId: mastery!.scholarId,
-        skillKey,
-        domain,
-        repetition: 5,
-        halfLifeDays: 10,
-        frontier: false,
-        source: "practice",
-        updatedAt: NOW + 1,
-      });
-      await ctx.db.insert("knowledgeNodes", { nodeKey: skillKey, domain, label: "Duplicate label" });
-    });
-    const claim = await t.mutation(internal.practiceStuckAlert.claimOutcome, { triggerAttemptId });
-    expect(claim?.text).toContain("Count to 10: still not started — 3 misses in a row");
-  });
-
-  test.each(["release", "lease expiry"])("preserves the first skill reading after claim %s", async (retryMode) => {
-    const { t, triggerAttemptId, masteryId, nodeId, alertId } = await seedOutcome();
-    const first = await t.mutation(internal.practiceStuckAlert.claimOutcome, { triggerAttemptId });
-    expect(first).not.toBeNull();
-    const snapshot = (await t.run((ctx) => ctx.db.get(alertId)))?.practiceOutcomeSkillState;
-    expect(snapshot).toMatchObject({ progressed: false, missStreak: 3 });
-    if (retryMode === "release") {
-      expect(await t.mutation(internal.practiceStuckAlert.releaseOutcomeClaim, {
-        alertId,
-        claimId: first!.claimId,
-      })).toBe(true);
-    }
-    await t.run(async (ctx) => {
-      await ctx.db.patch(masteryId!, { repetition: 2, halfLifeDays: 4, missStreak: 0 });
-      await ctx.db.patch(nodeId, { label: "Renamed skill" });
-    });
-    vi.setSystemTime(NOW + 16 * 60_000);
-    const retry = await t.mutation(internal.practiceStuckAlert.claimOutcome, { triggerAttemptId });
-    expect(retry?.claimId).not.toBe(first?.claimId);
-    expect(retry?.text).toBe(first?.text);
-    expect((await t.run((ctx) => ctx.db.get(alertId)))?.practiceOutcomeSkillState).toEqual(snapshot);
-  });
-});
-
 describe("practiceSkills — spiral circuit breaker", () => {
   const NOW = Date.UTC(2026, 6, 27, 20, 0, 0);
   const ITEM_ID = makeItemId("count_to_10", 8675309);
 
-  async function requireBreakerRecovery(
+  /**
+   * A step-in that opened before 2026-11-22, when three counted misses still
+   * started one. submitAnswer no longer writes this, so the tests that cover a
+   * step-in still running at deploy time write it themselves: exactly the
+   * lifecycle the removed trigger stamped on the threshold miss.
+   */
+  async function seedStepInOpenedBeforeRemoval(
     t: TestConvex<typeof schema>,
-    result: unknown,
+    result: { attemptId?: Id<"practiceAttempts"> },
   ) {
-    if (
-      typeof result !== "object" ||
-      result === null ||
-      !("breakerRecovery" in result) ||
-      typeof result.breakerRecovery !== "object" ||
-      result.breakerRecovery === null
-    ) {
-      throw new Error("Expected the miss to trigger breaker recovery");
-    }
-    const recovery = result.breakerRecovery;
-    if (
-      !("version" in recovery) ||
-      recovery.version !== 2 ||
-      !("triggerAttemptId" in recovery) ||
-      typeof recovery.triggerAttemptId !== "string" ||
-      !("triggerNodeKey" in recovery) ||
-      typeof recovery.triggerNodeKey !== "string" ||
-      !("domain" in recovery) ||
-      typeof recovery.domain !== "string"
-    ) {
-      throw new Error("Breaker recovery payload was malformed");
-    }
-    const rawTriggerAttemptId = recovery.triggerAttemptId;
-    const triggerAttemptId = await t.run(async (ctx) =>
-      ctx.db.normalizeId("practiceAttempts", rawTriggerAttemptId),
-    );
-    if (!triggerAttemptId) throw new Error("Breaker trigger attempt ID was invalid");
-    return {
-      version: recovery.version,
-      triggerAttemptId,
-      triggerNodeKey: recovery.triggerNodeKey,
-      domain: recovery.domain,
-    };
+    const triggerAttemptId = result.attemptId;
+    if (!triggerAttemptId) throw new Error("Expected a recorded threshold miss");
+    return await t.run(async (ctx) => {
+      const trigger = await ctx.db.get(triggerAttemptId);
+      if (!trigger) throw new Error("Threshold miss not found");
+      if (!trigger.breakerLifecycle) {
+        await ctx.db.patch(triggerAttemptId, {
+          breakerLifecycle: {
+            version: 2,
+            triggerNodeKey: trigger.nodeKey,
+            triggeredAt: Date.now(),
+          },
+        });
+      }
+      return {
+        version: 2 as const,
+        triggerAttemptId,
+        triggerNodeKey: trigger.nodeKey,
+        domain: trigger.domain ?? "whole-number-arithmetic",
+      };
+    });
   }
 
   async function seedPriorMisses(
@@ -1841,27 +1654,7 @@ describe("practiceSkills — spiral circuit breaker", () => {
     });
   }
 
-  async function practiceAlerts(
-    t: TestConvex<typeof schema>,
-    scholarId: Id<"users">,
-  ) {
-    return await t.run(async (ctx) =>
-      (
-        await ctx.db.query("alerts").collect()
-      ).filter((alert) => alert.scholarId === scholarId),
-    );
-  }
-
-  async function practiceStuckAlerts(
-    t: TestConvex<typeof schema>,
-    scholarId: Id<"users">,
-  ) {
-    return (await practiceAlerts(t, scholarId)).filter(
-      (alert) => alert.kind === "practice_stuck",
-    );
-  }
-
-  test("legacy rows without breaker eligibility retain their counted behavior", async () => {
+  test("three counted misses open no step-in and queue only the come-over question", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(NOW);
     const t = await freshSeeded();
@@ -1877,35 +1670,44 @@ describe("practiceSkills — spiral circuit breaker", () => {
     expect(legacyAttempts.every((attempt) => attempt.breakerEligible === undefined)).toBe(
       true,
     );
-    await t.run(async (ctx) => {
-      await ctx.db.insert("practiceMastery", {
-        scholarId: scholar,
-        domain: "whole-number-arithmetic",
-        frontier: false,
-        updatedAt: NOW,
-        skillKey: "place_value_to_1000",
-        repetition: 4,
-        halfLifeDays: 100,
-        lastPracticedAt: NOW,
-        source: "placement",
-      });
-    });
 
     const result = await submitMiss(t, scholar);
 
-    expect(result.backOff).toMatchObject({
-      missStreak: 3,
-      recoverySkillKey: "place_value_to_1000",
-      recoveryDomain: "whole-number-arithmetic",
+    expect(result.correct).toBe(false);
+    expect(result).not.toHaveProperty("backOff");
+    expect(result).not.toHaveProperty("breakerRecovery");
+    const rows = await t.run((ctx) =>
+      ctx.db
+        .query("practiceAttempts")
+        .withIndex("by_scholar", (q) => q.eq("scholarId", scholar))
+        .collect(),
+    );
+    expect(rows).toHaveLength(3);
+    expect(rows.every((row) => row.breakerLifecycle === undefined)).toBe(true);
+    expect(rows.find((row) => row._id === result.attemptId)?.breakerEligible).toBe(true);
+    const asScholar = await asUser(t, scholar);
+    await expect(
+      asScholar.query(api.practiceSkills.activeBreakerEpisode, { scholarId: scholar }),
+    ).resolves.toBeNull();
+
+    // Practice simply goes on: the next serve is an ordinary run.
+    const next = await asScholar.query(api.practiceSkills.practiceSession, {
+      scholarId: scholar,
+      size: 3,
+      seed: 4242,
     });
-    expect(result.backOff?.reattached).toBe(false);
-    const recovery = await requireBreakerRecovery(t, result);
-    expect(recovery.triggerAttemptId).toBe(result.attemptId);
-    const trigger = await t.run((ctx) => ctx.db.get(recovery.triggerAttemptId));
-    expect(trigger?.breakerEligible).toBe(true);
+    expect(next.items.length).toBeGreaterThan(0);
+    expect(next).not.toHaveProperty("opener");
+
+    // The crossing queues one job, the come-over question
+    // (practiceComeOver.ts). The staff note it used to compose is retired.
+    const jobs = await t.run((ctx) =>
+      ctx.db.system.query("_scheduled_functions").collect(),
+    );
+    expect(jobs.map((job) => job.name)).toEqual(["practiceComeOver:ask"]);
   });
 
-  test("suppresses the breaker lifecycle and alert for a contained practice mode", async () => {
+  test("suppresses the breaker lifecycle for a contained practice mode", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(NOW);
     const t = await freshSeeded();
@@ -1917,31 +1719,9 @@ describe("practiceSkills — spiral circuit breaker", () => {
     expect(result.breakerRecovery).toBeUndefined();
     const trigger = await t.run((ctx) => ctx.db.get(result.attemptId!));
     expect(trigger?.breakerLifecycle).toBeUndefined();
-    await t.finishInProgressScheduledFunctions();
-    expect(await practiceAlerts(t, scholar)).toHaveLength(0);
   });
 
-  test("returns repair-unavailable with the threshold-crossing submission when no rung exists", async () => {
-    vi.useFakeTimers();
-    vi.setSystemTime(NOW);
-    const t = await freshSeeded();
-    const scholar = await seedScholar(t, "spiral_prepared_repair");
-    await seedPriorMisses(t, scholar);
-
-    const result = await submitMiss(t, scholar, {
-      prepareBreakerRepair: true,
-    });
-
-    expect(result.breakerRecovery?.initialRepair).toBeDefined();
-    expect(result.breakerRecovery?.initialRepair?.rung).toBeNull();
-    const trigger = await t.run((ctx) =>
-      ctx.db.get(result.breakerRecovery!.triggerAttemptId),
-    );
-    expect(trigger?.breakerLifecycle?.repairRungKind).toBeUndefined();
-    expect(trigger?.breakerLifecycle?.repairUnavailableAt).toBe(NOW);
-  });
-
-  test("returns an actionable first repair rung with the triggering submission", async () => {
+  test("an installed client's prepareBreakerRepair is accepted and serves no repair", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(NOW);
     const t = await freshSeeded();
@@ -1976,20 +1756,21 @@ describe("practiceSkills — spiral circuit breaker", () => {
       prepareBreakerRepair: true,
     });
 
-    expect(result.breakerRecovery?.initialRepair?.rung).toMatchObject({
-      kind: "completion",
-      stepIndex: 0,
-      prompt: "5 + 1 = ?",
-      expected: "6",
-    });
-    const trigger = await t.run((ctx) =>
-      ctx.db.get(result.breakerRecovery!.triggerAttemptId),
+    expect(result.correct).toBe(false);
+    expect(result).not.toHaveProperty("backOff");
+    expect(result).not.toHaveProperty("breakerRecovery");
+    const trigger = await t.run((ctx) => ctx.db.get(result.attemptId!));
+    expect(trigger?.breakerLifecycle).toBeUndefined();
+    const reveals = await t.run((ctx) =>
+      ctx.db
+        .query("practiceHintReveals")
+        .filter((q) => q.eq(q.field("scholarId"), scholar))
+        .collect(),
     );
-    expect(trigger?.breakerLifecycle?.repairRungKind).toBe("completion");
-    expect(trigger?.breakerLifecycle?.repairUnavailableAt).toBeUndefined();
+    expect(reveals).toEqual([]);
   });
 
-  test("replay submissions preserve the answer record without opening a breaker or alert", async () => {
+  test("replay submissions preserve the answer record without opening a breaker", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(NOW);
     const t = await freshSeeded();
@@ -2051,8 +1832,6 @@ describe("practiceSkills — spiral circuit breaker", () => {
         .collect(),
     );
     expect(reveals).toHaveLength(0);
-    await t.finishInProgressScheduledFunctions();
-    expect(await practiceAlerts(t, scholar)).toEqual([]);
   });
 
   for (const mode of [
@@ -2067,7 +1846,7 @@ describe("practiceSkills — spiral circuit breaker", () => {
       args: { suppressBreaker: true },
     },
   ] as const) {
-    test(`three ${mode.label} misses followed by one live miss stay below the breaker threshold`, async () => {
+    test(`three ${mode.label} misses followed by one live miss leave only the live miss counted`, async () => {
       vi.useFakeTimers();
       vi.setSystemTime(NOW);
       const t = await freshSeeded();
@@ -2109,16 +1888,12 @@ describe("practiceSkills — spiral circuit breaker", () => {
           { scholarId: scholar },
         ),
       ).resolves.toBeNull();
-      await vi.advanceTimersByTimeAsync(PRACTICE_ALERT_COMPOSE_DELAY_MS);
-      await t.finishInProgressScheduledFunctions();
-      expect(await practiceAlerts(t, scholar)).toEqual([]);
     });
   }
 
-  test("mixed exclusions select the third eligible miss and reattach later misses to it", async () => {
+  test("mixed exclusions are stamped not counted and open no step-in", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(NOW);
-    vi.stubEnv("ANTHROPIC_API_KEY", "");
     const t = await freshSeeded();
     const scholar = await seedScholar(t, "spiral_mixed_eligibility");
 
@@ -2131,277 +1906,37 @@ describe("practiceSkills — spiral circuit breaker", () => {
     const replayed = await submitMiss(t, scholar, { replay: true });
     await vi.advanceTimersByTimeAsync(1);
     const third = await submitMiss(t, scholar);
-
-    expect(first.backOff).toBeUndefined();
-    expect(second.backOff).toBeUndefined();
-    expect(suppressed.backOff).toBeUndefined();
-    expect(replayed.backOff).toBeUndefined();
-    expect(third.backOff).toMatchObject({
-      missStreak: SPIRAL_MISS_THRESHOLD,
-      reattached: false,
-    });
-    const recovery = await requireBreakerRecovery(t, third);
-    expect(recovery.triggerAttemptId).toBe(third.attemptId);
-    const excludedBefore = await t.run(async (ctx) =>
-      Promise.all([
-        ctx.db.get(suppressed.attemptId!),
-        ctx.db.get(replayed.attemptId!),
-      ]),
-    );
-    expect(
-      excludedBefore.every(
-        (attempt) =>
-          attempt?.breakerEligible === false &&
-          attempt.breakerLifecycle === undefined &&
-          attempt.breaker === undefined,
-      ),
-    ).toBe(true);
-
-    await vi.advanceTimersByTimeAsync(1);
-    const excludedAfter = await submitMiss(t, scholar, {
-      suppressBreaker: true,
-    });
     await vi.advanceTimersByTimeAsync(1);
     const fourth = await submitMiss(t, scholar);
-    expect(fourth.backOff).toMatchObject({
-      missStreak: SPIRAL_MISS_THRESHOLD + 1,
-      reattached: true,
-    });
-    expect((await requireBreakerRecovery(t, fourth)).triggerAttemptId).toBe(
-      recovery.triggerAttemptId,
+
+    for (const result of [first, suppressed, second, replayed, third, fourth]) {
+      expect(result).not.toHaveProperty("backOff");
+      expect(result).not.toHaveProperty("breakerRecovery");
+    }
+    const rows = await t.run((ctx) =>
+      ctx.db
+        .query("practiceAttempts")
+        .withIndex("by_scholar", (q) => q.eq("scholarId", scholar))
+        .collect(),
     );
+    expect(rows.every((row) => row.breakerLifecycle === undefined)).toBe(true);
     expect(
-      (await t.run((ctx) => ctx.db.get(excludedAfter.attemptId!)))
-        ?.breakerLifecycle,
-    ).toBeUndefined();
+      rows
+        .filter((row) => row._id === suppressed.attemptId || row._id === replayed.attemptId)
+        .every((row) => row.breakerEligible === false),
+    ).toBe(true);
     await expect(
-      (await asUser(t, scholar)).query(
-        api.practiceSkills.activeBreakerEpisode,
-        { scholarId: scholar },
-      ),
-    ).resolves.toMatchObject({
-      triggerAttemptId: recovery.triggerAttemptId,
-      triggerNodeKey: third.skillKey,
-    });
-
-    await vi.advanceTimersByTimeAsync(PRACTICE_ALERT_COMPOSE_DELAY_MS);
-    await t.finishInProgressScheduledFunctions();
-    const alerts = await practiceStuckAlerts(t, scholar);
-    expect(alerts).toHaveLength(1);
-    expect(alerts[0].practiceTriggerAttemptId).toBe(recovery.triggerAttemptId);
-  });
-
-  test("a correct suppressed answer resets prior live misses", async () => {
-    vi.useFakeTimers();
-    vi.setSystemTime(NOW);
-    const t = await freshSeeded();
-    const scholar = await seedScholar(t, "spiral_suppressed_correct_reset");
-
-    await submitMiss(t, scholar);
-    await vi.advanceTimersByTimeAsync(1);
-    await submitMiss(t, scholar);
-    await vi.advanceTimersByTimeAsync(1);
-    const truth = gradeTemplateItem(ITEM_ID, "0")!.correctAnswer;
-    const asScholar = await asUser(t, scholar);
-    const suppressedCorrect = await asScholar.mutation(
-      api.practiceSkills.submitAnswer,
-      {
-        scholarId: scholar,
-        itemId: ITEM_ID,
-        answer: truth,
-        suppressBreaker: true,
-      },
-    );
-    expect(suppressedCorrect.correct).toBe(true);
-    const suppressedAttempt = await t.run((ctx) =>
-      ctx.db.get(suppressedCorrect.attemptId!),
-    );
-    expect(suppressedAttempt).toMatchObject({
-      correct: true,
-      breakerEligible: false,
-    });
-    expect(["review", "frontier", "confirmation"]).toContain(
-      suppressedAttempt?.lane,
-    );
-
-    await vi.advanceTimersByTimeAsync(1);
-    const laterMiss = await submitMiss(t, scholar);
-    expect(laterMiss.backOff).toBeUndefined();
-    expect(laterMiss.breakerRecovery).toBeUndefined();
-    await expect(
-      asScholar.query(api.practiceSkills.activeBreakerEpisode, {
+      (await asUser(t, scholar)).query(api.practiceSkills.activeBreakerEpisode, {
         scholarId: scholar,
       }),
     ).resolves.toBeNull();
-    await vi.advanceTimersByTimeAsync(PRACTICE_ALERT_COMPOSE_DELAY_MS);
-    await t.finishInProgressScheduledFunctions();
-    expect(await practiceAlerts(t, scholar)).toEqual([]);
-  });
-
-  test("three ordinary misses trigger exactly once on the third new attempt", async () => {
-    vi.useFakeTimers();
-    vi.setSystemTime(NOW);
-    vi.stubEnv("ANTHROPIC_API_KEY", "");
-    const t = await freshSeeded();
-    const scholar = await seedScholar(t, "spiral_ordinary_eligibility");
-
-    const first = await submitMiss(t, scholar);
-    await vi.advanceTimersByTimeAsync(1);
-    const second = await submitMiss(t, scholar);
-    await vi.advanceTimersByTimeAsync(1);
-    const third = await submitMiss(t, scholar);
-    expect(first.backOff).toBeUndefined();
-    expect(second.backOff).toBeUndefined();
-    expect(third.backOff).toMatchObject({
-      missStreak: SPIRAL_MISS_THRESHOLD,
-      reattached: false,
-    });
-    const recovery = await requireBreakerRecovery(t, third);
-    expect(recovery.triggerAttemptId).toBe(third.attemptId);
-    const attempts = await t.run(async (ctx) =>
-      ctx.db
-        .query("practiceAttempts")
-        .withIndex("by_scholar_createdAt", (q) => q.eq("scholarId", scholar))
-        .order("asc")
-        .collect(),
+    const counted = rows.filter((row) => isBreakerCountedAttempt(row));
+    expect(counted.map((row) => row._id).sort()).toEqual(
+      [first, second, third, fourth].map((result) => result.attemptId!).sort(),
     );
-    expect(attempts.map((attempt) => attempt.breakerEligible)).toEqual([
-      true,
-      true,
-      true,
-    ]);
-    expect(attempts[0].breakerLifecycle).toBeUndefined();
-    expect(attempts[1].breakerLifecycle).toBeUndefined();
-    expect(attempts[2].breakerLifecycle?.triggerNodeKey).toBe(third.skillKey);
-
-    await vi.advanceTimersByTimeAsync(PRACTICE_ALERT_COMPOSE_DELAY_MS);
-    await t.finishInProgressScheduledFunctions();
-    const alerts = await practiceStuckAlerts(t, scholar);
-    expect(alerts).toHaveLength(1);
-    expect(alerts[0].practiceTriggerAttemptId).toBe(recovery.triggerAttemptId);
   });
 
-  test("serves an explicitly requested cross-domain practice item", async () => {
-    vi.useFakeTimers();
-    vi.setSystemTime(NOW);
-    const t = await freshSeeded();
-    const scholar = await seedScholar(t, "spiral_cross_domain");
-    await seedPriorMisses(t, scholar);
-    await t.run(async (ctx) => {
-      await ctx.db.insert("practiceMastery", {
-        scholarId: scholar,
-        domain: "fraction-arithmetic",
-        frontier: false,
-        updatedAt: NOW,
-        skillKey: "add_subtract_like",
-        repetition: 4,
-        halfLifeDays: 100,
-        lastPracticedAt: NOW,
-        source: "placement",
-      });
-    });
-
-    const result = await submitMiss(t, scholar);
-    expect(result.backOff).toMatchObject({
-      missStreak: 3,
-      recoverySkillKey: "add_subtract_like",
-      recoveryDomain: "fraction-arithmetic",
-    });
-
-    const scholarCaller = await asUser(t, scholar);
-    // The threaded domain actually serves the recovery item…
-    const served = await scholarCaller.query(api.practiceSkills.practiceSession, {
-      scholarId: scholar,
-      size: 1,
-      seed: 12345,
-      skillKeys: ["add_subtract_like"],
-      domain: "fraction-arithmetic",
-    });
-    expect(served.items.length).toBe(1);
-    expect(served.items[0]?.skillKey).toBe("add_subtract_like");
-
-    // …whereas the pre-fix client call (no domain) scopes to the whole-number
-    // default, drops the fraction skill, and serves nothing — the bounce.
-    const unscoped = await scholarCaller.query(api.practiceSkills.practiceSession, {
-      scholarId: scholar,
-      size: 1,
-      seed: 12345,
-      skillKeys: ["add_subtract_like"],
-    });
-    expect(unscoped.items.length).toBe(0);
-  });
-
-  test("recovers a STORED-ONLY skill (templateless word problem) — servability, not just a template", async () => {
-    // The reviewer's second regression. Servability must mean "can produce an
-    // item", NOT "has a template". `add_subtract_word_problems_within_10` is a
-    // real whole-number node with NO template — it serves only from STORED items.
-    // Here it's the scholar's best access-proven credit, so it must be the
-    // recovery pick. A `hasTemplate` gate would wrongly exclude it and fall back
-    // to the just-missed `count_to_10` (rep 0, templated) — the "one more" would
-    // be the very skill they just spiraled on. `runnableSkillKeySet` (template OR
-    // a non-stretch stored item) keeps the stored-only skill in the pool.
-    vi.useFakeTimers();
-    vi.setSystemTime(NOW);
-    const t = await freshSeeded();
-    const scholar = await seedScholar(t, "spiral_stored_only");
-    await seedPriorMisses(t, scholar);
-    await t.run(async (ctx) => {
-      // A non-stretch stored item makes the templateless skill servable.
-      await ctx.db.insert("practiceItems", {
-        skillKey: "add_subtract_word_problems_within_10",
-        domain: "whole-number-arithmetic",
-        stem: "Ana had 5 apples and gave away 2. How many are left?",
-        answerType: "integer",
-        answerCanonical: "3",
-        source: "generated",
-        verifiedAt: NOW,
-      });
-      await ctx.db.insert("practiceMastery", {
-        scholarId: scholar,
-        domain: "whole-number-arithmetic",
-        frontier: false,
-        updatedAt: NOW,
-        skillKey: "add_subtract_word_problems_within_10",
-        repetition: 4,
-        halfLifeDays: 100,
-        lastPracticedAt: NOW,
-        source: "placement",
-      });
-    });
-
-    const result = await submitMiss(t, scholar);
-    expect(result.backOff).toMatchObject({
-      missStreak: 3,
-      recoverySkillKey: "add_subtract_word_problems_within_10",
-      recoveryDomain: "whole-number-arithmetic",
-    });
-
-    // And the stored-only recovery actually serves an item.
-    const scholarCaller = await asUser(t, scholar);
-    const served = await scholarCaller.query(api.practiceSkills.practiceSession, {
-      scholarId: scholar,
-      size: 1,
-      seed: 12345,
-      skillKeys: ["add_subtract_word_problems_within_10"],
-      domain: "whole-number-arithmetic",
-    });
-    expect(served.items.length).toBe(1);
-    expect(served.items[0]?.skillKey).toBe("add_subtract_word_problems_within_10");
-  });
-
-  test("grade-only retries never return backOff", async () => {
-    vi.useFakeTimers();
-    vi.setSystemTime(NOW);
-    const t = await freshSeeded();
-    const scholar = await seedScholar(t, "spiral_grade_only");
-    await seedPriorMisses(t, scholar, "review", 3);
-
-    const result = await submitMiss(t, scholar, { record: false });
-
-    expect(result).not.toHaveProperty("backOff");
-  });
-
-  test("teacher rehearsal never returns backOff", async () => {
+  test("teacher rehearsal is recorded but never counted", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(NOW);
     const t = await freshSeeded();
@@ -2414,16 +1949,18 @@ describe("practiceSkills — spiral circuit breaker", () => {
     await seedPriorMisses(t, scholar);
     const asTeacher = await asUser(t, teacher);
 
-    const result = await asTeacher.mutation(api.practiceSkills.submitAnswer, {
+    const rehearsed = await asTeacher.mutation(api.practiceSkills.submitAnswer, {
       scholarId: scholar,
       itemId: ITEM_ID,
       answer: "999999",
     });
-
-    expect(result).not.toHaveProperty("backOff");
+    expect(rehearsed).not.toHaveProperty("backOff");
+    const row = await t.run((ctx) => ctx.db.get(rehearsed.attemptId!));
+    expect(row?.breakerEligible).toBe(false);
+    expect(isBreakerCountedAttempt(row!)).toBe(false);
   });
 
-  test("excluded-lane attempts do not return backOff", async () => {
+  test("an excluded-lane attempt is recorded but never counted", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(NOW);
     const t = await freshSeeded();
@@ -2443,69 +1980,21 @@ describe("practiceSkills — spiral circuit breaker", () => {
     );
     const asScholar = await asUser(t, scholar);
 
-    const result = await asScholar.mutation(api.practiceSkills.submitAnswer, {
+    const stretch = await asScholar.mutation(api.practiceSkills.submitAnswer, {
       scholarId: scholar,
       itemId: `gen#${stretchId}`,
       answer: "5",
     });
-
-    expect(result).not.toHaveProperty("backOff");
-  });
-
-  test("recovery selection requires context-aware fluency and is deterministic", async () => {
-    vi.useFakeTimers();
-    vi.setSystemTime(NOW);
-    const t = await freshSeeded();
-    const scholar = await seedScholar(t, "spiral_recovery");
-    await seedPriorMisses(t, scholar);
-    await t.run(async (ctx) => {
-      const base = {
-        scholarId: scholar,
-        domain: "whole-number-arithmetic",
-        frontier: false,
-        updatedAt: NOW,
-      };
-      await ctx.db.insert("practiceMastery", {
-        ...base,
-        skillKey: "add_within_10",
-        repetition: 1,
-        halfLifeDays: 100,
-        lastPracticedAt: NOW,
-        source: "practice",
-      });
-      await ctx.db.insert("practiceMastery", {
-        ...base,
-        skillKey: "add_2digit_regroup",
-        repetition: 9,
-        halfLifeDays: 1,
-        lastPracticedAt: NOW - 30 * 86_400_000,
-        source: "practice",
-      });
-      await ctx.db.insert("practiceMastery", {
-        ...base,
-        skillKey: "compare_3digit",
-        repetition: 5,
-        halfLifeDays: 100,
-        lastPracticedAt: NOW,
-        source: "practice",
-      });
-      await ctx.db.insert("practiceMastery", {
-        ...base,
-        skillKey: "add_within_5",
-        repetition: 5,
-        halfLifeDays: 100,
-        lastPracticedAt: NOW,
-        source: "practice",
-      });
-    });
-
-    const result = await submitMiss(t, scholar);
-
-    expect(result.backOff).toMatchObject({
-      missStreak: 3,
-      recoverySkillKey: "add_within_5",
-      recoveryDomain: "whole-number-arithmetic",
-    });
+    expect(stretch).not.toHaveProperty("backOff");
+    const rows = await t.run((ctx) =>
+      ctx.db
+        .query("practiceAttempts")
+        .withIndex("by_scholar", (q) => q.eq("scholarId", scholar))
+        .collect(),
+    );
+    const row = rows.find((attempt) => attempt.itemId === `gen#${stretchId}`);
+    expect(row).toBeDefined();
+    expect(isBreakerCountedAttempt(row!)).toBe(false);
   });
 
   test("recordBreakerOutcome records choice immediately and fills recovery monotonically", async () => {
@@ -2520,7 +2009,19 @@ describe("practiceSkills — spiral circuit breaker", () => {
       itemId: ITEM_ID,
       answer: "999999",
     });
-    expect(result.backOff?.missStreak).toBe(3);
+    expect(result).not.toHaveProperty("backOff");
+    // A miss with no step-in takes no legacy telemetry: the digests would
+    // count it as a step-in.
+    await expect(
+      asScholar.mutation(api.practiceSkills.recordBreakerOutcome, {
+        scholarId: scholar,
+        itemId: ITEM_ID,
+        streak: 3,
+        offer: "accepted",
+      }),
+    ).resolves.toEqual({ recorded: false });
+    expect((await t.run((ctx) => ctx.db.get(result.attemptId!)))?.breaker).toBeUndefined();
+    await seedStepInOpenedBeforeRemoval(t, result);
 
     await asScholar.mutation(api.practiceSkills.recordBreakerOutcome, {
       scholarId: scholar,
@@ -2587,7 +2088,7 @@ describe("practiceSkills — spiral circuit breaker", () => {
       answer: "999999",
     });
 
-    const breakerRecovery = await requireBreakerRecovery(t, triggerResult);
+    const breakerRecovery = await seedStepInOpenedBeforeRemoval(t, triggerResult);
     const triggerAttemptId = breakerRecovery.triggerAttemptId;
     expect(breakerRecovery).toMatchObject({
       version: 2,
@@ -2751,7 +2252,7 @@ describe("practiceSkills — spiral circuit breaker", () => {
       itemId: ITEM_ID,
       answer: "999999",
     });
-    const triggerAttemptId = (await requireBreakerRecovery(t, trip)).triggerAttemptId;
+    const triggerAttemptId = (await seedStepInOpenedBeforeRemoval(t, trip)).triggerAttemptId;
     for (const event of ["repair_started", "repair_completed"] as const) {
       await asScholar.mutation(api.practiceSkills.recordBreakerRecoveryLifecycle, {
         scholarId: scholar,
@@ -2842,7 +2343,7 @@ describe("practiceSkills — spiral circuit breaker", () => {
       itemId: ITEM_ID,
       answer: "999999",
     });
-    const triggerAttemptId = (await requireBreakerRecovery(t, trip)).triggerAttemptId;
+    const triggerAttemptId = (await seedStepInOpenedBeforeRemoval(t, trip)).triggerAttemptId;
     for (const event of ["repair_started", "repair_completed"] as const) {
       await asScholar.mutation(api.practiceSkills.recordBreakerRecoveryLifecycle, {
         scholarId: scholar,
@@ -2896,7 +2397,7 @@ describe("practiceSkills — spiral circuit breaker", () => {
       itemId: ITEM_ID,
       answer: "999999",
     });
-    const triggerAttemptId = (await requireBreakerRecovery(t, trip)).triggerAttemptId;
+    const triggerAttemptId = (await seedStepInOpenedBeforeRemoval(t, trip)).triggerAttemptId;
     for (const event of ["repair_started", "coach_escalated", "easy_exit"] as const) {
       await asScholar.mutation(api.practiceSkills.recordBreakerRecoveryLifecycle, {
         scholarId: scholar,
@@ -2925,7 +2426,7 @@ describe("practiceSkills — spiral circuit breaker", () => {
       itemId: ITEM_ID,
       answer: "999999",
     });
-    const triggerAttemptId = (await requireBreakerRecovery(t, trip)).triggerAttemptId;
+    const triggerAttemptId = (await seedStepInOpenedBeforeRemoval(t, trip)).triggerAttemptId;
     for (const event of ["repair_started", "repair_completed"] as const) {
       await asScholar.mutation(api.practiceSkills.recordBreakerRecoveryLifecycle, {
         scholarId: scholar,
@@ -2997,7 +2498,7 @@ describe("practiceSkills — spiral circuit breaker", () => {
       itemId: ITEM_ID,
       answer: "999999",
     });
-    const triggerAttemptId = (await requireBreakerRecovery(t, trip)).triggerAttemptId;
+    const triggerAttemptId = (await seedStepInOpenedBeforeRemoval(t, trip)).triggerAttemptId;
 
     await expect(
       asScholar.mutation(api.practiceSkills.recordBreakerRecoveryLifecycle, {
@@ -3023,7 +2524,7 @@ describe("practiceSkills — spiral circuit breaker", () => {
       itemId: ITEM_ID,
       answer: "999999",
     });
-    const triggerAttemptId = (await requireBreakerRecovery(t, trip)).triggerAttemptId;
+    const triggerAttemptId = (await seedStepInOpenedBeforeRemoval(t, trip)).triggerAttemptId;
     await asScholar.mutation(api.practiceSkills.recordBreakerRecoveryLifecycle, {
       scholarId: scholar,
       triggerAttemptId,
@@ -3073,105 +2574,7 @@ describe("practiceSkills — spiral circuit breaker", () => {
     });
   });
 
-  test("spiral trip raises a single practice_stuck alert on the threshold crossing", async () => {
-    vi.useFakeTimers();
-    vi.setSystemTime(NOW);
-    vi.stubEnv("ANTHROPIC_API_KEY", "");
-    const t = await freshSeeded();
-    const scholar = await seedScholar(t, "spiral_alert");
-    await seedPriorMisses(t, scholar);
-    await t.run(async (ctx) => {
-      await ctx.db.insert("practiceAttempts", {
-        scholarId: scholar,
-        nodeKey: "not_in_streak",
-        itemId: "not_in_streak",
-        correct: false,
-        stemSnapshot: "This challenge-lane miss is not in the streak.",
-        answerText: "exclude me",
-        expectedAnswer: "excluded",
-        domain: "whole-number-arithmetic",
-        lane: "challenge",
-        createdAt: NOW - 0.5,
-      });
-
-    });
-
-    const first = await submitMiss(t, scholar);
-    expect(first.backOff?.missStreak).toBe(3);
-    const triggerAttemptId = (await requireBreakerRecovery(t, first)).triggerAttemptId;
-    const asScholar = await asUser(t, scholar);
-    await asScholar.mutation(api.practiceSkills.recordBreakerOutcome, {
-      scholarId: scholar,
-      itemId: ITEM_ID,
-      streak: 3,
-      offer: "accepted",
-    });
-    await vi.advanceTimersByTimeAsync(PRACTICE_ALERT_COMPOSE_DELAY_MS);
-    await t.finishInProgressScheduledFunctions();
-
-    const stuckAfterFirst = await t.run(async (ctx) =>
-      (
-        await ctx.db
-          .query("alerts")
-          .withIndex("by_scholar", (q) => q.eq("scholarId", scholar))
-          .collect()
-      ).filter((a) => a.kind === "practice_stuck"),
-    );
-    expect(stuckAfterFirst).toHaveLength(1);
-    expect(stuckAfterFirst[0].severity).toBe("warning");
-    expect(stuckAfterFirst[0].source).toBe("practice");
-    expect(stuckAfterFirst[0].body).toContain("This sitting: 0 of 3 correct");
-    expect(stuckAfterFirst[0].body.match(/^• /gm)).toHaveLength(3);
-    expect(stuckAfterFirst[0].body).toContain("`Prior question 2?`");
-    expect(stuckAfterFirst[0].body).toContain("answered `wrong-2`");
-    expect(stuckAfterFirst[0].body).toContain("`Prior question 1?`");
-    expect(stuckAfterFirst[0].body).toContain("answered `wrong-1`");
-    const submittedGrade = gradeTemplateItem(ITEM_ID, "999999");
-    expect(submittedGrade).not.toBeNull();
-    expect(stuckAfterFirst[0].body).toContain(`\`${submittedGrade!.stem}\``);
-    expect(stuckAfterFirst[0].body).toContain("answered `999999`");
-    expect(stuckAfterFirst[0].body).not.toContain("challenge-lane miss");
-    expect(stuckAfterFirst[0].body).not.toContain("_AI read:_");
-    expect(stuckAfterFirst[0].body).toContain(
-      "Rabbithole paused the run with one step-card repair ready",
-    );
-    expect(stuckAfterFirst[0].body).not.toContain("What happened next");
-
-    // A 4th miss reads as streak 4 (past the crossing), so it must NOT re-post:
-    // the alert fires once per episode, on the threshold crossing, not per miss.
-    const second = await submitMiss(t, scholar, { prepareBreakerRepair: true });
-    expect(second.backOff?.missStreak).toBe(4);
-    expect(second.backOff?.reattached).toBe(true);
-    expect((await requireBreakerRecovery(t, second)).triggerAttemptId).toBe(
-      triggerAttemptId,
-    );
-    const secondPassHints = await t.run((ctx) =>
-      ctx.db
-        .query("practiceHintReveals")
-        .filter((q) =>
-          q.and(
-            q.eq(q.field("scholarId"), scholar),
-            q.eq(q.field("itemId"), ITEM_ID),
-          ),
-        )
-        .collect(),
-    );
-    expect(secondPassHints).toEqual([]);
-    await expect(
-      asScholar.query(api.practiceSkills.activeBreakerEpisode, { scholarId: scholar }),
-    ).resolves.toMatchObject({ triggerAttemptId });
-    const stuckAfterSecond = await t.run(async (ctx) =>
-      (
-        await ctx.db
-          .query("alerts")
-          .withIndex("by_scholar", (q) => q.eq("scholarId", scholar))
-          .collect()
-      ).filter((a) => a.kind === "practice_stuck"),
-    );
-    expect(stuckAfterSecond).toHaveLength(1);
-  });
-
-  test("replays a lost threshold-miss response without a second breaker lifecycle", async () => {
+  test("replays a lost threshold-miss response without opening a step-in", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(NOW);
     const t = await freshSeeded();
@@ -3189,7 +2592,7 @@ describe("practiceSkills — spiral circuit breaker", () => {
     const first = await asScholar.mutation(api.practiceSkills.submitAnswer, args);
     const duplicate = await asScholar.mutation(api.practiceSkills.submitAnswer, args);
     expect(duplicate).toEqual(first);
-    expect(first.breakerRecovery?.triggerAttemptId).toBeDefined();
+    expect(first).not.toHaveProperty("breakerRecovery");
     const attemptRows = await t.run((ctx) =>
       ctx.db
         .query("practiceAttempts")
@@ -3199,396 +2602,26 @@ describe("practiceSkills — spiral circuit breaker", () => {
     expect(attemptRows).toHaveLength(3);
     expect(
       attemptRows.filter((attempt) => attempt.breakerLifecycle?.triggeredAt !== undefined),
-    ).toHaveLength(1);
+    ).toHaveLength(0);
   });
 
-  test("attaches a legacy above-threshold streak without a second root alert", async () => {
+  test("a miss past the threshold opens nothing", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(NOW);
-    vi.stubEnv("ANTHROPIC_API_KEY", "");
     const t = await freshSeeded();
     const scholar = await seedScholar(t, "spiral_legacy_reattach");
     await seedPriorMisses(t, scholar, "review", 3);
 
     const result = await submitMiss(t, scholar);
-    expect(result.backOff).toMatchObject({ missStreak: 4, reattached: true });
-    const triggerAttemptId = (await requireBreakerRecovery(t, result)).triggerAttemptId;
-    const trigger = await t.run((ctx) => ctx.db.get(triggerAttemptId));
-    expect(trigger?.createdAt).toBe(NOW - 1);
-    expect(trigger?.breakerLifecycle).toMatchObject({
-      version: 2,
-      triggerNodeKey: "prior_1",
-    });
-    await t.finishInProgressScheduledFunctions();
-    expect(await practiceStuckAlerts(t, scholar)).toHaveLength(0);
-  });
-
-  test("accepts a compose job queued by the previous deployment shape", async () => {
-    vi.useFakeTimers();
-    vi.setSystemTime(NOW);
-    vi.stubEnv("ANTHROPIC_API_KEY", "");
-    const t = await freshSeeded();
-    const scholar = await seedScholar(t, "spiral_legacy_compose");
-    await seedPriorMisses(t, scholar, "review", SPIRAL_MISS_THRESHOLD);
-    const attemptIds = await t.run(async (ctx) =>
-      (
-        await ctx.db
-          .query("practiceAttempts")
-          .withIndex("by_scholar_createdAt", (q) => q.eq("scholarId", scholar))
-          .order("desc")
-          .take(3)
-      )
-        .reverse()
-        .map((attempt) => attempt._id),
+    expect(result).not.toHaveProperty("backOff");
+    expect(result).not.toHaveProperty("breakerRecovery");
+    const rows = await t.run((ctx) =>
+      ctx.db
+        .query("practiceAttempts")
+        .withIndex("by_scholar", (q) => q.eq("scholarId", scholar))
+        .collect(),
     );
-
-    await t.action(internal.practiceStuckAlert.compose, {
-      scholarId: scholar,
-      missStreak: 3,
-      attemptIds,
-      fallbackSkillLabel: "Count to 10",
-      allDontKnow: false,
-    });
-
-    const [alert] = await practiceStuckAlerts(t, scholar);
-    expect(alert.practiceTriggerAttemptId).toBe(attemptIds.at(-1));
-  });
-
-  test("queued alert composition refuses a persisted excluded attempt", async () => {
-    vi.useFakeTimers();
-    vi.setSystemTime(NOW);
-    vi.stubEnv("ANTHROPIC_API_KEY", "");
-    const t = await freshSeeded();
-    const scholar = await seedScholar(t, "spiral_excluded_compose");
-    const attemptIds = await t.run(async (ctx) => {
-      const ids: Id<"practiceAttempts">[] = [];
-      for (let i = SPIRAL_MISS_THRESHOLD; i >= 1; i--) {
-        ids.push(
-          await ctx.db.insert("practiceAttempts", {
-            scholarId: scholar,
-            nodeKey: `excluded_${i}`,
-            itemId: `excluded_${i}`,
-            correct: false,
-            domain: "whole-number-arithmetic",
-            lane: "review",
-            breakerEligible: false,
-            createdAt: NOW - i,
-          }),
-        );
-      }
-      return ids;
-    });
-
-    await t.action(internal.practiceStuckAlert.compose, {
-      scholarId: scholar,
-      triggerAttemptId: attemptIds.at(-1),
-      missStreak: SPIRAL_MISS_THRESHOLD,
-      attemptIds,
-      fallbackSkillLabel: "Excluded practice",
-      allDontKnow: false,
-    });
-
-    expect(await practiceAlerts(t, scholar)).toEqual([]);
-  });
-
-  test("stores the Slack parent receipt and fences terminal outcome claims", async () => {
-    vi.useFakeTimers();
-    vi.setSystemTime(NOW);
-    vi.stubEnv("ANTHROPIC_API_KEY", "");
-    vi.stubEnv("SLACK_BOT_TOKEN", "");
-    const t = await freshSeeded();
-    const scholar = await seedScholar(t, "spiral_threaded_outcome");
-    await seedPriorMisses(t, scholar);
-    const asScholar = await asUser(t, scholar);
-
-    const result = await submitMiss(t, scholar);
-    await vi.advanceTimersByTimeAsync(PRACTICE_ALERT_COMPOSE_DELAY_MS);
-    await t.finishInProgressScheduledFunctions();
-    const [alert] = await practiceStuckAlerts(t, scholar);
-    expect(alert.practiceTriggerAttemptId).toBe(
-      result.breakerRecovery?.triggerAttemptId,
-    );
-
-    await t.mutation(internal.alerts.recordSlackDelivery, {
-      alertId: alert._id,
-      channelId: "C_ALERTS",
-      messageTs: "1234.5678",
-    });
-    await t.run((ctx) =>
-      ctx.db.patch(alert._id, { practiceDiagnosisReadyAt: undefined }),
-    );
-    await asScholar.mutation(
-      api.practiceSkills.recordBreakerRecoveryLifecycle,
-      {
-        scholarId: scholar,
-        triggerAttemptId: result.breakerRecovery!.triggerAttemptId,
-        event: "easy_exit",
-      },
-    );
-    await asScholar.mutation(api.practiceSkills.recordBreakerOutcome, {
-      scholarId: scholar,
-      attemptId: result.breakerRecovery!.triggerAttemptId,
-      itemId: ITEM_ID,
-      streak: 3,
-      offer: "declined",
-      recovery: "won",
-    });
-
-    const firstClaim = await t.mutation(
-      internal.practiceStuckAlert.claimOutcome,
-      { triggerAttemptId: result.breakerRecovery!.triggerAttemptId },
-    );
-    expect(firstClaim).toMatchObject({
-      alertId: alert._id,
-      channelId: "C_ALERTS",
-      threadTs: "1234.5678",
-    });
-    expect(firstClaim?.text).toContain(
-      "They chose the easier finish and got that item right.",
-    );
-    expect(firstClaim?.text).toContain(
-      "Count to 10 by ones: still not started — 1 miss in a row, no progress this episode. Recovered on an easier item; the skill itself did not move.",
-    );
-    expect(
-      await t.mutation(internal.practiceStuckAlert.claimOutcome, {
-        triggerAttemptId: result.breakerRecovery!.triggerAttemptId,
-      }),
-    ).toBeNull();
-
-    await vi.advanceTimersByTimeAsync(15 * 60 * 1000 + 1);
-    const replacementClaim = await t.mutation(
-      internal.practiceStuckAlert.claimOutcome,
-      { triggerAttemptId: result.breakerRecovery!.triggerAttemptId },
-    );
-    expect(replacementClaim?.claimId).not.toBe(firstClaim?.claimId);
-    expect(
-      await t.mutation(internal.practiceStuckAlert.releaseOutcomeClaim, {
-        alertId: alert._id,
-        claimId: firstClaim!.claimId,
-      }),
-    ).toBe(false);
-    expect(
-      await t.mutation(internal.practiceStuckAlert.finalizeOutcome, {
-        alertId: alert._id,
-        claimId: firstClaim!.claimId,
-      }),
-    ).toBe(false);
-    await t.mutation(internal.practiceStuckAlert.finalizeOutcome, {
-      alertId: alert._id,
-      claimId: replacementClaim!.claimId,
-    });
-    expect(
-      await t.mutation(internal.practiceStuckAlert.claimOutcome, {
-        triggerAttemptId: result.breakerRecovery!.triggerAttemptId,
-      }),
-    ).toBeNull();
-    const delivered = await t.run((ctx) => ctx.db.get(alert._id));
-    expect(delivered).toMatchObject({
-      slackChannelId: "C_ALERTS",
-      slackMessageTs: "1234.5678",
-      practiceOutcomePostedAt: Date.now(),
-    });
-  });
-
-  test("posts one idempotent Slack thread reply for a terminal outcome", async () => {
-    vi.useFakeTimers();
-    vi.setSystemTime(NOW);
-    vi.stubEnv("ANTHROPIC_API_KEY", "");
-    vi.stubEnv("SLACK_BOT_TOKEN", "");
-    const t = await freshSeeded();
-    const scholar = await seedScholar(t, "spiral_thread_delivery");
-    await seedPriorMisses(t, scholar);
-    const asScholar = await asUser(t, scholar);
-
-    const result = await submitMiss(t, scholar);
-    await vi.advanceTimersByTimeAsync(PRACTICE_ALERT_COMPOSE_DELAY_MS);
-    await t.finishInProgressScheduledFunctions();
-    const [alert] = await practiceStuckAlerts(t, scholar);
-    await t.mutation(internal.alerts.recordSlackDelivery, {
-      alertId: alert._id,
-      channelId: "C_ALERTS",
-      messageTs: "1234.5678",
-    });
-    await asScholar.mutation(
-      api.practiceSkills.recordBreakerRecoveryLifecycle,
-      {
-        scholarId: scholar,
-        triggerAttemptId: result.breakerRecovery!.triggerAttemptId,
-        event: "easy_exit",
-      },
-    );
-    await asScholar.mutation(api.practiceSkills.recordBreakerOutcome, {
-      scholarId: scholar,
-      attemptId: result.breakerRecovery!.triggerAttemptId,
-      itemId: ITEM_ID,
-      streak: 3,
-      offer: "declined",
-      recovery: "won",
-    });
-
-    const fetchMock = vi.fn(
-      async (input: string | URL | Request, init?: RequestInit) => {
-        const url = String(input);
-        if (url.endsWith("/conversations.replies")) {
-          return new Response(
-            JSON.stringify({
-              ok: true,
-              messages: [{ ts: "1234.5678", text: "root" }],
-              response_metadata: { next_cursor: "" },
-            }),
-            { status: 200 },
-          );
-        }
-        if (url.endsWith("/chat.postMessage")) {
-          const body = JSON.parse(String(init?.body)) as {
-            channel: string;
-            thread_ts: string;
-            markdown_text: string;
-            metadata: {
-              event_type: string;
-              event_payload: { delivery_id: string };
-            };
-          };
-          expect(body).toMatchObject({
-            channel: "C_ALERTS",
-            thread_ts: "1234.5678",
-            metadata: {
-              event_type: "rabbithole_practice_alert_outcome",
-              event_payload: {
-                delivery_id: `practice-outcome:${alert._id}`,
-              },
-            },
-          });
-          expect(body.markdown_text).toContain(
-            "They chose the easier finish and got that item right.",
-          );
-          expect(body.markdown_text).toContain(
-            "Count to 10 by ones: still not started — 1 miss in a row, no progress this episode.",
-          );
-          return new Response(
-            JSON.stringify({ ok: true, ts: "1234.9999" }),
-            { status: 200 },
-          );
-        }
-        throw new Error(`Unexpected Slack request: ${url}`);
-      },
-    );
-    vi.stubEnv("SLACK_BOT_TOKEN", "xoxb-test");
-    vi.stubGlobal("fetch", fetchMock);
-    try {
-      await t.action(internal.practiceStuckAlert.postOutcome, {
-        triggerAttemptId: result.breakerRecovery!.triggerAttemptId,
-      });
-      await t.action(internal.practiceStuckAlert.postOutcome, {
-        triggerAttemptId: result.breakerRecovery!.triggerAttemptId,
-      });
-    } finally {
-      vi.unstubAllGlobals();
-    }
-
-    expect(fetchMock).toHaveBeenCalledTimes(2);
-    const [delivered] = await practiceStuckAlerts(t, scholar);
-    expect(delivered).toMatchObject({
-      practiceOutcomePostedAt: NOW,
-    });
-    expect(delivered.practiceOutcomeClaim).toBeUndefined();
-  });
-
-  test("waits through a fresh miss until the scholar stops", async () => {
-    vi.useFakeTimers();
-    vi.setSystemTime(NOW);
-    vi.stubEnv("ANTHROPIC_API_KEY", "");
-    vi.stubEnv("SLACK_BOT_TOKEN", "");
-    const t = await freshSeeded();
-    const scholar = await seedScholar(t, "spiral_fresh_miss_stop");
-    await seedPriorMisses(t, scholar);
-    const asScholar = await asUser(t, scholar);
-    const result = await submitMiss(t, scholar);
-    await vi.advanceTimersByTimeAsync(PRACTICE_ALERT_COMPOSE_DELAY_MS);
-    await t.finishInProgressScheduledFunctions();
-    const [alert] = await practiceStuckAlerts(t, scholar);
-    await t.mutation(internal.alerts.recordSlackDelivery, {
-      alertId: alert._id,
-      channelId: "C_ALERTS",
-      messageTs: "1234.5678",
-    });
-    const triggerAttemptId = result.breakerRecovery!.triggerAttemptId;
-    for (const event of ["repair_started", "repair_completed"] as const) {
-      await asScholar.mutation(api.practiceSkills.recordBreakerRecoveryLifecycle, {
-        scholarId: scholar,
-        triggerAttemptId,
-        event,
-      });
-    }
-    const recovery = await asScholar.mutation(
-      api.practiceSkills.breakerRecoverySession,
-      { scholarId: scholar, triggerAttemptId, seed: 8675315 },
-    );
-    await asScholar.mutation(api.practiceSkills.submitAnswer, {
-      scholarId: scholar,
-      itemId: recovery.items[0].itemId,
-      answer: "999999",
-      breakerTriggerAttemptId: triggerAttemptId,
-    });
-
-    expect(
-      await t.mutation(internal.practiceStuckAlert.claimOutcome, {
-        triggerAttemptId,
-      }),
-    ).toBeNull();
-    await asScholar.mutation(api.practiceSkills.recordBreakerRecoveryLifecycle, {
-      scholarId: scholar,
-      triggerAttemptId,
-      event: "stopped",
-    });
-    const claim = await t.mutation(
-      internal.practiceStuckAlert.claimOutcome,
-      { triggerAttemptId },
-    );
-    expect(claim?.text).toContain(
-      "missed the fresh same-skill item, then stopped for now",
-    );
-  });
-
-  test("extends the sitting timeout from the latest recovery activity", async () => {
-    vi.useFakeTimers();
-    vi.setSystemTime(NOW);
-    vi.stubEnv("ANTHROPIC_API_KEY", "");
-    vi.stubEnv("SLACK_BOT_TOKEN", "");
-    const t = await freshSeeded();
-    const scholar = await seedScholar(t, "spiral_activity_timeout");
-    await seedPriorMisses(t, scholar);
-    const asScholar = await asUser(t, scholar);
-    const result = await submitMiss(t, scholar);
-    await vi.advanceTimersByTimeAsync(PRACTICE_ALERT_COMPOSE_DELAY_MS);
-    await t.finishInProgressScheduledFunctions();
-    const [alert] = await practiceStuckAlerts(t, scholar);
-    await t.mutation(internal.alerts.recordSlackDelivery, {
-      alertId: alert._id,
-      channelId: "C_ALERTS",
-      messageTs: "1234.5678",
-    });
-    const triggerAttemptId = result.breakerRecovery!.triggerAttemptId;
-
-    vi.setSystemTime(NOW + SPIRAL_GAP_MS - 60_000);
-    await asScholar.mutation(api.practiceSkills.recordBreakerRecoveryLifecycle, {
-      scholarId: scholar,
-      triggerAttemptId,
-      event: "repair_started",
-    });
-    vi.setSystemTime(NOW + SPIRAL_GAP_MS + 1);
-    expect(
-      await t.mutation(internal.practiceStuckAlert.claimOutcome, {
-        triggerAttemptId,
-      }),
-    ).toBeNull();
-
-    vi.setSystemTime(NOW + 2 * SPIRAL_GAP_MS - 60_000 + 1);
-    expect(
-      await t.mutation(internal.practiceStuckAlert.claimOutcome, {
-        triggerAttemptId,
-      }),
-    ).toMatchObject({ alertId: alert._id });
+    expect(rows.every((row) => row.breakerLifecycle === undefined)).toBe(true);
   });
 
   test("activeBreakerEpisode closes an idle episode on the caller's clock alone", async () => {
@@ -3602,7 +2635,7 @@ describe("practiceSkills — spiral circuit breaker", () => {
     const scholar = await seedScholar(t, "spiral_caller_clock");
     await seedPriorMisses(t, scholar);
     const asScholar = await asUser(t, scholar);
-    const { triggerAttemptId } = await requireBreakerRecovery(
+    const { triggerAttemptId } = await seedStepInOpenedBeforeRemoval(
       t,
       await submitMiss(t, scholar),
     );
@@ -3638,488 +2671,92 @@ describe("practiceSkills — spiral circuit breaker", () => {
     ).resolves.toBeNull();
   });
 
-  test("an all-dont-know streak keeps back-off and raises only a calm not-yet-taught alert", async () => {
+  test("a step-in still open at deploy time resumes, takes no new trigger, and closes cleanly", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(NOW);
+    vi.stubEnv("ANTHROPIC_API_KEY", "");
     const t = await freshSeeded();
-    const scholar = await seedScholar(t, "spiral_all_dont_know");
-    await t.run(async (ctx) => {
-      await ctx.db.insert("practiceAttempts", {
-        scholarId: scholar,
-        nodeKey: "placement_probe",
-        itemId: "placement_probe",
-        correct: true,
-        domain: "whole-number-arithmetic",
-        lane: "placement",
-        createdAt: NOW - 40_000,
-      });
-      for (const offset of [28_000, 14_000]) {
-        await ctx.db.insert("practiceAttempts", {
-          scholarId: scholar,
-          nodeKey: `dont_know_${offset}`,
-          itemId: `dont_know_${offset}`,
-          correct: false,
-          explanationReason: "dont_know",
-          stemSnapshot: `Unknown question ${offset}`,
-          expectedAnswer: `answer-${offset}`,
-          ...(offset === 14_000 ? { teachOutcome: "hint" as const } : {}),
-          domain: "whole-number-arithmetic",
-          lane: "frontier",
-          ...(offset === 14_000 ? { elapsedMs: 12_000 } : {}),
-          createdAt: NOW - offset,
-        });
-      }
-    });
-
-    const result = await submitMiss(t, scholar, {
-      answer: "",
-      dontKnow: true,
-      elapsedMs: 14_000,
-    });
-    expect(result.backOff?.missStreak).toBe(3);
-    expect(result.backOff).not.toHaveProperty("streakAttemptIds");
-    await vi.advanceTimersByTimeAsync(PRACTICE_ALERT_COMPOSE_DELAY_MS);
-    await t.finishInProgressScheduledFunctions();
-    const alerts = await practiceAlerts(t, scholar);
-    const notYet = alerts.filter(
-      (alert) => alert.kind === "practice_not_yet_taught",
-    );
-    expect(notYet).toHaveLength(1);
-    expect(notYet[0].severity).toBe("info");
-    expect(notYet[0].title).toContain("Hasn't met these yet");
-    expect(notYet[0].body).toContain("This sitting: 0 of 3 correct");
-    expect(notYet[0].body.match(/^• /gm)).toHaveLength(3);
-    expect(notYet[0].body).toContain("`Unknown question 28000`");
-    expect(notYet[0].body).toContain("(12s on this one)");
-    expect(notYet[0].body).toContain("(14s on this one)");
-    expect(notYet[0].body).toContain(
-      "Teaching follow-up: finished with a hint.",
-    );
-    expect(notYet[0].body).not.toContain("_AI read:_");
-    expect(alerts.filter((alert) => alert.kind === "practice_stuck")).toHaveLength(
-      0,
-    );
-  });
-
-  test("an all-manipulative streak keeps the scholar back-off but raises no alert", async () => {
-    vi.useFakeTimers();
-    vi.setSystemTime(NOW);
-    const t = await freshSeeded();
-    const scholar = await seedScholar(t, "spiral_all_manipulative");
-    const itemId = await t.run(async (ctx) => {
-      for (const offset of [2, 1]) {
-        await ctx.db.insert("practiceAttempts", {
-          scholarId: scholar,
-          nodeKey: "count_to_10",
-          itemId: `manip_prior_${offset}`,
-          correct: false,
-          stemSnapshot: "Build a set of ten.",
-          answerText: JSON.stringify({ perGroup: offset }),
-          domain: "whole-number-arithmetic",
-          lane: "frontier",
-          createdAt: NOW - offset,
-        });
-      }
-      return ctx.db.insert("practiceItems", {
-        skillKey: "count_to_10",
-        domain: "whole-number-arithmetic",
-        stem: "Build a set of ten.",
-        answerType: "manipulative",
-        answerCanonical: "",
-        verifierKind: "manipulative",
-        manipulativeSpec: JSON.stringify({
-          kind: "distributor",
-          id: "stuck-alert-manipulative",
-          concept: "Count to ten",
-          prompt: "Build a set of ten.",
-          total: 10,
-          groups: 2,
-          goal: { type: "shareEqually" },
-        }),
-        source: "generated",
-        verifiedAt: NOW,
-      });
-    });
+    const scholar = await seedScholar(t, "spiral_in_flight");
+    await seedPriorMisses(t, scholar);
     const asScholar = await asUser(t, scholar);
-    const result = await asScholar.mutation(api.practiceSkills.submitAnswer, {
+    const threshold = await submitMiss(t, scholar);
+    const { triggerAttemptId } = await seedStepInOpenedBeforeRemoval(t, threshold);
+
+    // A reload finds the open step-in, so the scholar lands back on its card.
+    await expect(
+      asScholar.query(api.practiceSkills.activeBreakerEpisode, { scholarId: scholar }),
+    ).resolves.toMatchObject({ triggerAttemptId, missStreak: 3 });
+
+    // Another ordinary miss neither reattaches nor starts a second step-in.
+    await vi.advanceTimersByTimeAsync(1);
+    const later = await submitMiss(t, scholar, { prepareBreakerRepair: true });
+    expect(later).not.toHaveProperty("backOff");
+    expect(later).not.toHaveProperty("breakerRecovery");
+    expect((await t.run((ctx) => ctx.db.get(later.attemptId!)))?.breakerLifecycle).toBeUndefined();
+
+    // The easy finish still serves, grades and ends the episode.
+    const easy = await asScholar.mutation(api.practiceSkills.breakerEasyFinishSession, {
       scholarId: scholar,
-      itemId: `gen#${itemId}`,
-      answer: JSON.stringify({ perGroup: 2 }),
+      triggerAttemptId,
+      seed: 8675399,
     });
-    expect(result.backOff?.missStreak).toBe(3);
-    const latestAttempt = await t.run(async (ctx) =>
+    expect(easy.available).toBe(true);
+    const easyItemId = easy.items[0]!.itemId;
+    await vi.advanceTimersByTimeAsync(1);
+    await asScholar.mutation(api.practiceSkills.submitAnswer, {
+      scholarId: scholar,
+      itemId: easyItemId,
+      answer: gradeTemplateItem(easyItemId, "0")!.correctAnswer,
+      breakerEasyTriggerAttemptId: triggerAttemptId,
+    });
+    const closed = await t.run((ctx) => ctx.db.get(triggerAttemptId));
+    expect(closed?.breakerLifecycle?.easyExitedAt).toBeDefined();
+    expect(closed?.breaker?.recovery).toBe("won");
+    await expect(
+      asScholar.query(api.practiceSkills.activeBreakerEpisode, { scholarId: scholar }),
+    ).resolves.toBeNull();
+
+    // Practice goes on with ordinary items, and nothing reopens.
+    const next = await asScholar.query(api.practiceSkills.practiceSession, {
+      scholarId: scholar,
+      size: 3,
+      seed: 4243,
+    });
+    expect(next.items.length).toBeGreaterThan(0);
+    const rows = await t.run((ctx) =>
       ctx.db
         .query("practiceAttempts")
-        .withIndex("by_scholar_item_createdAt", (q) =>
-          q.eq("scholarId", scholar).eq("itemId", `gen#${itemId}`),
-        )
-        .order("desc")
-        .first(),
+        .withIndex("by_scholar", (q) => q.eq("scholarId", scholar))
+        .collect(),
     );
-    expect(latestAttempt).not.toBeNull();
-    const evidence = await t.query(
-      internal.practiceStuckAlert.gatherEvidence,
-      {
-        scholarId: scholar,
-        attemptIds: [latestAttempt!._id],
-      },
-    );
-    expect(evidence).not.toBeNull();
-    expect(evidence!.misses[0].answerText).toContain(
-      "Each of the 2 plates holds 2 counters",
-    );
-    expect(evidence!.misses[0].answerText).not.toContain('{"perGroup":2}');
-    await vi.advanceTimersByTimeAsync(PRACTICE_ALERT_COMPOSE_DELAY_MS);
-    await t.finishInProgressScheduledFunctions();
-    expect(await practiceAlerts(t, scholar)).toHaveLength(0);
+    expect(rows.filter((row) => row.breakerLifecycle !== undefined).map((row) => row._id)).toEqual([
+      triggerAttemptId,
+    ]);
   });
 
-  test("one diagnosable wrong answer among two dont-knows raises an alert", async () => {
-    vi.useFakeTimers();
-    vi.setSystemTime(NOW);
-    vi.stubEnv("ANTHROPIC_API_KEY", "");
-    const t = await freshSeeded();
-    const scholar = await seedScholar(t, "spiral_mixed_diagnosable");
-    await t.run(async (ctx) => {
-      for (const offset of [2, 1]) {
-        await ctx.db.insert("practiceAttempts", {
-          scholarId: scholar,
-          nodeKey: `dont_know_${offset}`,
-          itemId: `dont_know_${offset}`,
-          correct: false,
-          explanationReason: "dont_know",
-          stemSnapshot: `Unknown question ${offset}`,
-          expectedAnswer: `answer-${offset}`,
-          domain: "whole-number-arithmetic",
-          lane: "frontier",
-          createdAt: NOW - offset,
-        });
-      }
-    });
-
-    const result = await submitMiss(t, scholar);
-    expect(result.backOff?.missStreak).toBe(3);
-    await vi.advanceTimersByTimeAsync(PRACTICE_ALERT_COMPOSE_DELAY_MS);
-    await t.finishInProgressScheduledFunctions();
-    const alerts = await practiceStuckAlerts(t, scholar);
-    expect(alerts).toHaveLength(1);
-    expect(alerts[0].body.match(/^• /gm)).toHaveLength(3);
-    expect(alerts[0].body).toContain("answered `999999`");
-    expect(
-      (await practiceAlerts(t, scholar)).filter(
-        (alert) => alert.kind === "practice_not_yet_taught",
-      ),
-    ).toHaveLength(0);
-  });
-
-  test("not-yet-taught alerts deduplicate within the same sitting", async () => {
+  test("a step-in left untouched at deploy time expires with its sitting", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(NOW);
     const t = await freshSeeded();
-    const scholar = await seedScholar(t, "spiral_not_yet_dedup");
-
-    const seedDontKnows = async (base: number) => {
-      await t.run(async (ctx) => {
-        for (const dt of [2_000, 1_000]) {
-          await ctx.db.insert("practiceAttempts", {
-            scholarId: scholar,
-            nodeKey: `dont_know_${base}_${dt}`,
-            itemId: `dont_know_${base}_${dt}`,
-            correct: false,
-            explanationReason: "dont_know",
-            stemSnapshot: `Unknown question ${base}-${dt}`,
-            expectedAnswer: "not shown",
-            domain: "whole-number-arithmetic",
-            lane: "frontier",
-            createdAt: base - dt,
-          });
-        }
-      });
-    };
-
-    await seedDontKnows(NOW);
-    const first = await submitMiss(t, scholar, { answer: "", dontKnow: true });
-    expect(first.backOff?.missStreak).toBe(3);
-    await vi.advanceTimersByTimeAsync(PRACTICE_ALERT_COMPOSE_DELAY_MS);
-    await t.finishInProgressScheduledFunctions();
-
-    const secondAt = NOW + 5_000;
-    vi.setSystemTime(secondAt);
-    await t.run(async (ctx) => {
-      await ctx.db.insert("practiceAttempts", {
-        scholarId: scholar,
-        nodeKey: "reset_not_yet",
-        itemId: "reset_not_yet",
-        correct: true,
-        domain: "whole-number-arithmetic",
-        lane: "review",
-        createdAt: NOW + 1_000,
-      });
-    });
-    await seedDontKnows(secondAt);
-    const second = await submitMiss(t, scholar, {
-      answer: "",
-      dontKnow: true,
-    });
-    expect(second.backOff?.missStreak).toBe(3);
-    await vi.advanceTimersByTimeAsync(PRACTICE_ALERT_COMPOSE_DELAY_MS);
-    await t.finishInProgressScheduledFunctions();
-
-    expect(
-      (await practiceAlerts(t, scholar)).filter(
-        (alert) => alert.kind === "practice_not_yet_taught",
-      ),
-    ).toHaveLength(1);
-  });
-
-  test("a correct recovery attempt before composition cannot replace the pinned three misses", async () => {
-    vi.useFakeTimers();
-    vi.setSystemTime(NOW);
-    vi.stubEnv("ANTHROPIC_API_KEY", "");
-    const t = await freshSeeded();
-    const scholar = await seedScholar(t, "spiral_pinned_before_recovery");
+    const scholar = await seedScholar(t, "spiral_in_flight_idle");
     await seedPriorMisses(t, scholar);
-    await t.run(async (ctx) => {
-      const attempts = await ctx.db
-        .query("practiceAttempts")
-        .withIndex("by_scholar_createdAt", (q) => q.eq("scholarId", scholar))
-        .collect();
-      for (const attempt of attempts) {
-        if (attempt.nodeKey === "prior_2") {
-          await ctx.db.patch(attempt._id, { elapsedMs: 7_000 });
-        } else if (attempt.nodeKey === "prior_1") {
-          await ctx.db.patch(attempt._id, { elapsedMs: 8_000 });
-        }
-      }
-    });
-
-    const crossing = await submitMiss(t, scholar, { elapsedMs: 17_000 });
-    expect(crossing.backOff?.missStreak).toBe(3);
-
-    vi.setSystemTime(NOW + 1_000);
-    await t.run(async (ctx) => {
-      await ctx.db.insert("practiceAttempts", {
-        scholarId: scholar,
-        nodeKey: "recovery",
-        itemId: "recovery",
-        correct: true,
-        stemSnapshot: "Recovery question",
-        answerText: "right",
-        expectedAnswer: "right",
-        domain: "whole-number-arithmetic",
-        lane: "review",
-        createdAt: NOW + 1_000,
-      });
-    });
-
-    await vi.advanceTimersByTimeAsync(PRACTICE_ALERT_COMPOSE_DELAY_MS);
-    await t.finishInProgressScheduledFunctions();
-
-    const stuck = await t.run(async (ctx) =>
-      (
-        await ctx.db
-          .query("alerts")
-          .withIndex("by_scholar", (q) => q.eq("scholarId", scholar))
-          .collect()
-      ).filter((alert) => alert.kind === "practice_stuck"),
-    );
-    expect(stuck).toHaveLength(1);
-    expect(stuck[0].body).toContain("This sitting: 1 of 4 correct");
-    expect(stuck[0].body.match(/^• /gm)).toHaveLength(3);
-    expect(stuck[0].body).toContain(
-      "• **prior_2** (7s on this one)\n",
-    );
-    expect(stuck[0].body).toContain(
-      "• **prior_1** (8s on this one)\n",
-    );
-    expect(stuck[0].body).toContain(
-      "• **Count to 10 by ones** (17s on this one)\n",
-    );
-    expect(stuck[0].body).toContain("answered `999999`");
-    expect(stuck[0].body).not.toContain("Recovery question");
-  });
-
-  test("missing pinned evidence degrades to a deterministic alert instead of silence", async () => {
-    vi.useFakeTimers();
-    vi.setSystemTime(NOW);
-    vi.stubEnv("ANTHROPIC_API_KEY", "");
-    const t = await freshSeeded();
-    const scholar = await seedScholar(t, "spiral_evidence_fallback");
-    await seedPriorMisses(t, scholar);
-
-    const crossing = await submitMiss(t, scholar);
-    expect(crossing.backOff?.missStreak).toBe(3);
-    await t.run(async (ctx) => {
-      const pinnedAttempt = await ctx.db
-        .query("practiceAttempts")
-        .withIndex("by_scholar_createdAt", (q) => q.eq("scholarId", scholar))
-        .order("desc")
-        .first();
-      expect(pinnedAttempt).not.toBeNull();
-      await ctx.db.delete(pinnedAttempt!._id);
-    });
-
-    await vi.advanceTimersByTimeAsync(PRACTICE_ALERT_COMPOSE_DELAY_MS);
-    await t.finishInProgressScheduledFunctions();
-
-    const stuck = await t.run(async (ctx) =>
-      (
-        await ctx.db
-          .query("alerts")
-          .withIndex("by_scholar", (q) => q.eq("scholarId", scholar))
-          .collect()
-      ).filter((alert) => alert.kind === "practice_stuck"),
-    );
-    expect(stuck).toHaveLength(1);
-    expect(stuck[0].body).toBe(
-      [
-        "Missed 3 practice items in a row. Rabbithole paused the run and offered to talk one through with the tutor, or to finish on an easier one.",
-        "Most recently on **Count to 10 by ones**.",
-        "Might be a good moment to check in.",
-      ].join("\n"),
-    );
-  });
-
-  test("deduplicates diagnosable episodes inside 30 minutes and re-alerts after the sitting window", async () => {
-    vi.useFakeTimers();
-    vi.setSystemTime(NOW);
-    const t = await freshSeeded();
-    const scholar = await seedScholar(t, "spiral_new_episode");
-    await seedPriorMisses(t, scholar);
-
-    // First episode: three misses cross the threshold → one alert.
-    const first = await submitMiss(t, scholar);
-    expect(first.backOff?.missStreak).toBe(3);
-    await vi.advanceTimersByTimeAsync(PRACTICE_ALERT_COMPOSE_DELAY_MS);
-    await t.finishInProgressScheduledFunctions();
-
-    // A correct attempt resets consecutiveMissStreak to 0, closing the episode.
-    // Insert it directly (a raw counted-lane row) so the reset is deterministic
-    // and independent of the item's canonical answer.
-    await t.run(async (ctx) => {
-      await ctx.db.insert("practiceAttempts", {
-        scholarId: scholar,
-        nodeKey: "reset",
-        itemId: "reset",
-        correct: true,
-        domain: "whole-number-arithmetic",
-        lane: "review",
-        createdAt: NOW + 1_000,
-      });
-    });
-
-    // A brand-new diagnosable spiral inside the same sitting still returns the
-    // child-facing breaker, but the staff alert is coalesced.
-    vi.setSystemTime(NOW + 5_000);
-    await t.run(async (ctx) => {
-      for (const dt of [3_000, 4_000]) {
-        await ctx.db.insert("practiceAttempts", {
-          scholarId: scholar,
-          nodeKey: `relapse_${dt}`,
-          itemId: `relapse_${dt}`,
-          correct: false,
-          domain: "whole-number-arithmetic",
-          lane: "review",
-          createdAt: NOW + dt,
-        });
-      }
-    });
-    const relapse = await submitMiss(t, scholar);
-    expect(relapse.backOff?.missStreak).toBe(3);
-    await vi.advanceTimersByTimeAsync(PRACTICE_ALERT_COMPOSE_DELAY_MS);
-    await t.finishInProgressScheduledFunctions();
-    expect(await practiceStuckAlerts(t, scholar)).toHaveLength(1);
-
-    // Once the existing same-sitting window has elapsed, another diagnosable
-    // episode earns a new staff alert.
-    const later = NOW + SPIRAL_GAP_MS + 5_000;
-    vi.setSystemTime(later);
-    await t.run(async (ctx) => {
-      await ctx.db.insert("practiceAttempts", {
-        scholarId: scholar,
-        nodeKey: "later_reset",
-        itemId: "later_reset",
-        correct: true,
-        domain: "whole-number-arithmetic",
-        lane: "review",
-        createdAt: later - 3_000,
-      });
-      for (const dt of [2_000, 1_000]) {
-        await ctx.db.insert("practiceAttempts", {
-          scholarId: scholar,
-          nodeKey: `later_${dt}`,
-          itemId: `later_${dt}`,
-          correct: false,
-          answerText: `wrong-${dt}`,
-          expectedAnswer: `right-${dt}`,
-          domain: "whole-number-arithmetic",
-          lane: "review",
-          createdAt: later - dt,
-        });
-      }
-    });
-    const laterResult = await submitMiss(t, scholar);
-    expect(laterResult.backOff?.missStreak).toBe(3);
-    await vi.advanceTimersByTimeAsync(PRACTICE_ALERT_COMPOSE_DELAY_MS);
-    await t.finishInProgressScheduledFunctions();
-    expect(await practiceStuckAlerts(t, scholar)).toHaveLength(2);
-  });
-
-  test("no backOff (below threshold) raises no practice_stuck alert", async () => {
-    vi.useFakeTimers();
-    vi.setSystemTime(NOW);
-    const t = await freshSeeded();
-    const scholar = await seedScholar(t, "spiral_below");
-    // Only one prior miss → this submit is the 2nd, under SPIRAL_MISS_THRESHOLD.
-    await seedPriorMisses(t, scholar, "review", 1);
-
-    const result = await submitMiss(t, scholar);
-    expect(result.backOff).toBeUndefined();
-    await vi.advanceTimersByTimeAsync(PRACTICE_ALERT_COMPOSE_DELAY_MS);
-    await t.finishInProgressScheduledFunctions();
-
-    const stuck = await t.run(async (ctx) =>
-      (
-        await ctx.db
-          .query("alerts")
-          .withIndex("by_scholar", (q) => q.eq("scholarId", scholar))
-          .collect()
-      ).filter((a) => a.kind === "practice_stuck"),
-    );
-    expect(stuck).toHaveLength(0);
-  });
-
-  test("replay submissions never open a breaker or raise a practice_stuck alert", async () => {
-    vi.useFakeTimers();
-    vi.setSystemTime(NOW);
-    const t = await freshSeeded();
-    const scholar = await seedScholar(t, "spiral_replay");
-    await seedPriorMisses(t, scholar);
-
-    // A replayed offline burst may arrive in a tight cluster, but it remains
-    // historical evidence: record its grade without opening a current episode.
-    const result = await submitMiss(t, scholar, { replay: true });
-    expect(result.backOff).toBeUndefined();
-    expect(result.breakerRecovery).toBeUndefined();
-    const attempt = await t.run((ctx) => ctx.db.get(result.attemptId!));
-    expect(attempt?.breakerLifecycle).toBeUndefined();
+    const asScholar = await asUser(t, scholar);
+    const threshold = await submitMiss(t, scholar);
+    const { triggerAttemptId } = await seedStepInOpenedBeforeRemoval(t, threshold);
     await expect(
-      (await asUser(t, scholar)).query(api.practiceSkills.activeBreakerEpisode, {
-        scholarId: scholar,
-      }),
-    ).resolves.toBeNull();
-    await vi.advanceTimersByTimeAsync(PRACTICE_ALERT_COMPOSE_DELAY_MS);
-    await t.finishInProgressScheduledFunctions();
+      asScholar.query(api.practiceSkills.activeBreakerEpisode, { scholarId: scholar }),
+    ).resolves.toMatchObject({ triggerAttemptId });
 
-    const stuck = await t.run(async (ctx) =>
-      (
-        await ctx.db
-          .query("alerts")
-          .withIndex("by_scholar", (q) => q.eq("scholarId", scholar))
-          .collect()
-      ).filter((a) => a.kind === "practice_stuck"),
-    );
-    expect(stuck).toHaveLength(0);
+    vi.setSystemTime(NOW + SPIRAL_GAP_MS + 60_000);
+    await expect(
+      asScholar.query(api.practiceSkills.activeBreakerEpisode, { scholarId: scholar }),
+    ).resolves.toBeNull();
+    const next = await asScholar.query(api.practiceSkills.practiceSession, {
+      scholarId: scholar,
+      size: 3,
+      seed: 4244,
+    });
+    expect(next.items.length).toBeGreaterThan(0);
   });
 
   test("recordBreakerOutcome ignores a missing attempt", async () => {
@@ -4138,52 +2775,6 @@ describe("practiceSkills — spiral circuit breaker", () => {
     expect(result).toEqual({ recorded: false });
   });
 
-  test("a flood of newer retry rows does not dilute the miss-streak scan window", async () => {
-    vi.useFakeTimers();
-    vi.setSystemTime(NOW);
-    const t = await freshSeeded();
-    const scholar = await seedScholar(t, "spiral_retry_flood");
-
-    // Two genuine counted misses, comfortably older than the retry flood below.
-    await t.run(async (ctx) => {
-      for (let i = 1; i <= SPIRAL_MISS_THRESHOLD - 1; i++) {
-        await ctx.db.insert("practiceAttempts", {
-          scholarId: scholar,
-          nodeKey: `prior_${i}`,
-          itemId: `prior_${i}`,
-          correct: false,
-          domain: "whole-number-arithmetic",
-          lane: "review",
-          createdAt: NOW - 1_000 - i,
-        });
-      }
-      // A flood of NEWER, lane-less diagnostic retry rows — the exact shape this
-      // PR introduces when a struggling scholar re-submits an item repeatedly.
-      // There are enough to more than fill the SPIRAL_SCAN_LIMIT fetch window on
-      // their own, so an UNFILTERED `.take(SPIRAL_SCAN_LIMIT)` would evict the two
-      // counted misses above and report a streak below threshold — silently
-      // disabling the back-off for precisely the scholar it targets.
-      for (let i = 1; i <= SPIRAL_SCAN_LIMIT + 5; i++) {
-        await ctx.db.insert("practiceAttempts", {
-          scholarId: scholar,
-          nodeKey: "retry_node",
-          itemId: "retry_item",
-          correct: false,
-          domain: "whole-number-arithmetic",
-          retry: true,
-          createdAt: NOW - i,
-        });
-      }
-    });
-
-    // The recorded miss (newest of all) is the third counted miss. With the
-    // query-level retry filter it still sees the two priors within the window,
-    // so the back-off fires at exactly the threshold. (Recovery-skill selection
-    // is covered separately; this test only asserts the streak survives the
-    // retry flood.)
-    const result = await submitMiss(t, scholar);
-    expect(result.backOff?.missStreak).toBe(SPIRAL_MISS_THRESHOLD);
-  });
 });
 
 describe("practiceSkills — review visibility + challenge items (P1e)", () => {
@@ -5856,15 +4447,6 @@ describe("practiceSkills — don't-know in drills", () => {
     expect(res.correctAnswer).toBeUndefined(); // drills keep withholding the answer
     expect(res.repetition).toBe(0); // a miss never advances reps
 
-    // No error-pattern classification for an honest don't-know.
-    const errors = await t.run(async (ctx) =>
-      ctx.db
-        .query("practiceErrorEvents")
-        .withIndex("by_scholar", (q) => q.eq("scholarId", scholar))
-        .collect(),
-    );
-    expect(errors).toHaveLength(0);
-
     // It DID record an attempt (the SR clock moved).
     const row = await t.run(async (ctx) =>
       ctx.db
@@ -6058,199 +4640,6 @@ describe("acceleration valve (B1) — end-to-end streak-jump", () => {
     const row = await count10Row(t, scholar);
     expect(row?.repetition).toBe(2);
     expect(row?.source).toBe("practice");
-  });
-});
-
-// ── C3: practice-derived error flags (§7) ───────────────────────────────────
-describe("practiceSkills — error-pattern flags (C3)", () => {
-  const SUB_SKILL = "subtract_2digit_regroup";
-
-  async function seedTeacher(t: TestConvex<typeof schema>) {
-    return seedStaffWithMembership(t, {
-      institutionId: await seedTestInstitution(t),
-      name: "Teach",
-      username: "teach_c3",
-    });
-  }
-
-  // A stored gen# item whose stem the classifier can read: "52 − 38 = ?" (14).
-  // The SMALLER_FROM_LARGER buggy answer is 26 (|5-3||2-8| = 2,6).
-  async function insertBorrowItem(t: TestConvex<typeof schema>) {
-    return t.run(async (ctx) =>
-      ctx.db.insert("practiceItems", {
-        skillKey: SUB_SKILL,
-        domain: "whole-number-arithmetic",
-        stem: "52 − 38 = ?",
-        answerType: "integer",
-        answerCanonical: "14",
-        source: "generated",
-        verifiedAt: Date.now(),
-      }),
-    );
-  }
-
-  async function events(t: TestConvex<typeof schema>, scholar: Id<"users">) {
-    return t.run(async (ctx) =>
-      (await ctx.db.query("practiceErrorEvents").collect()).filter(
-        (e) => e.scholarId === scholar,
-      ),
-    );
-  }
-
-  test("a recorded, classifiable miss logs one practiceErrorEvents row", async () => {
-    const t = await freshSeeded();
-    const scholar = await seedScholar(t);
-    const asScholar = await asUser(t, scholar);
-    const id = await insertBorrowItem(t);
-
-    const res = await asScholar.mutation(api.practiceSkills.submitAnswer, {
-      scholarId: scholar,
-      itemId: `gen#${id}`,
-      answer: "26", // SMALLER_FROM_LARGER
-    });
-    expect(res.correct).toBe(false);
-
-    const logged = await events(t, scholar);
-    expect(logged).toHaveLength(1);
-    expect(logged[0].pattern).toBe("SMALLER_FROM_LARGER");
-    expect(logged[0].nodeKey).toBe(SUB_SKILL);
-    expect(logged[0].domain).toBe("whole-number-arithmetic");
-  });
-
-  test("an unclassifiable miss logs nothing", async () => {
-    const t = await freshSeeded();
-    const scholar = await seedScholar(t);
-    const asScholar = await asUser(t, scholar);
-    const id = await insertBorrowItem(t);
-
-    await asScholar.mutation(api.practiceSkills.submitAnswer, {
-      scholarId: scholar,
-      itemId: `gen#${id}`,
-      answer: "999999", // matches no detector for 52−38
-    });
-    expect(await events(t, scholar)).toHaveLength(0);
-  });
-
-  test("a correct answer logs nothing", async () => {
-    const t = await freshSeeded();
-    const scholar = await seedScholar(t);
-    const asScholar = await asUser(t, scholar);
-    const id = await insertBorrowItem(t);
-
-    await asScholar.mutation(api.practiceSkills.submitAnswer, {
-      scholarId: scholar,
-      itemId: `gen#${id}`,
-      answer: "14",
-    });
-    expect(await events(t, scholar)).toHaveLength(0);
-  });
-
-  test("a record:false handoff retry logs nothing (no double-count)", async () => {
-    const t = await freshSeeded();
-    const scholar = await seedScholar(t);
-    const asScholar = await asUser(t, scholar);
-    const id = await insertBorrowItem(t);
-
-    await asScholar.mutation(api.practiceSkills.submitAnswer, {
-      scholarId: scholar,
-      itemId: `gen#${id}`,
-      answer: "26",
-      record: false,
-    });
-    expect(await events(t, scholar)).toHaveLength(0);
-  });
-
-  async function missThrice(t: TestConvex<typeof schema>, scholar: Id<"users">) {
-    const asScholar = await asUser(t, scholar);
-    const id = await insertBorrowItem(t);
-    for (let i = 0; i < 3; i++) {
-      await asScholar.mutation(api.practiceSkills.submitAnswer, {
-        scholarId: scholar,
-        itemId: `gen#${id}`,
-        answer: "26",
-      });
-    }
-  }
-
-  test("≥3 same-pattern misses open a teacher-visible flag on the node", async () => {
-    const t = await freshSeeded();
-    const scholar = await seedScholar(t);
-    const teacher = await seedTeacher(t);
-    await missThrice(t, scholar);
-
-    const asTeacher = await asUser(t, teacher);
-    const { patterns } = await asTeacher.query(
-      api.practiceSkills.practiceErrorFlagsForNode,
-      { scholarId: scholar, nodeKey: SUB_SKILL },
-    );
-    expect(patterns).toHaveLength(1);
-    expect(patterns[0].pattern).toBe("SMALLER_FROM_LARGER");
-    expect(patterns[0].count).toBe(3);
-    expect(patterns[0].phrasing).toMatch(/regrouping not yet stable/);
-  });
-
-  test("2 misses do not open the flag (below threshold)", async () => {
-    const t = await freshSeeded();
-    const scholar = await seedScholar(t);
-    const teacher = await seedTeacher(t);
-    const asScholar = await asUser(t, scholar);
-    const id = await insertBorrowItem(t);
-    for (let i = 0; i < 2; i++) {
-      await asScholar.mutation(api.practiceSkills.submitAnswer, {
-        scholarId: scholar,
-        itemId: `gen#${id}`,
-        answer: "26",
-      });
-    }
-
-    const asTeacher = await asUser(t, teacher);
-    const { patterns } = await asTeacher.query(
-      api.practiceSkills.practiceErrorFlagsForNode,
-      { scholarId: scholar, nodeKey: SUB_SKILL },
-    );
-    expect(patterns).toHaveLength(0);
-  });
-
-  test("REDACTION: a scholar viewing their own node gets no pattern detail", async () => {
-    const t = await freshSeeded();
-    const scholar = await seedScholar(t);
-    await missThrice(t, scholar);
-
-    const asScholar = await asUser(t, scholar);
-    const { patterns } = await asScholar.query(
-      api.practiceSkills.practiceErrorFlagsForNode,
-      { scholarId: scholar, nodeKey: SUB_SKILL },
-    );
-    expect(patterns).toEqual([]);
-  });
-
-  test("the flag lights nodeReadingsForScholar for a teacher, redacted for the scholar", async () => {
-    const t = await freshSeeded();
-    const scholar = await seedScholar(t);
-    const teacher = await seedTeacher(t);
-    await missThrice(t, scholar);
-
-    // Teacher: the practice-only node appears with hasOpenMisconception=true,
-    // even though it has NO conversational observation.
-    const asTeacher = await asUser(t, teacher);
-    const teacherRes = await asTeacher.query(api.nodeDepth.nodeReadingsForScholar, {
-      scholarId: scholar,
-    });
-    const teacherReading = teacherRes.readings.find((r) => r.nodeKey === SUB_SKILL);
-    expect(teacherReading).toBeDefined();
-    expect(teacherReading!.hasOpenMisconception).toBe(true);
-
-    // Scholar-self: the flag field is structurally absent (never true/false).
-    const asScholar = await asUser(t, scholar);
-    const scholarRes = await asScholar.query(api.nodeDepth.nodeReadingsForScholar, {
-      scholarId: scholar,
-    });
-    const scholarReading = scholarRes.readings.find((r) => r.nodeKey === SUB_SKILL);
-    // Either the node is absent from the scholar's readings, or present without
-    // the teacher-only flag — never present WITH it.
-    if (scholarReading) {
-      expect("hasOpenMisconception" in scholarReading).toBe(false);
-    }
   });
 });
 
@@ -6476,6 +4865,22 @@ describe("practiceSkills — strand re-probe (B1-M2)", () => {
         });
       }
     });
+    // The probed node itself is already earned but long overdue.
+    const STALE = Date.now() - 10 * 86_400_000;
+    await t.run(async (ctx) =>
+      ctx.db.insert("practiceMastery", {
+        scholarId: scholar,
+        skillKey: order[targetIdx],
+        domain: "whole-number-arithmetic",
+        strand: "counting",
+        repetition: FLUENT_REPS + 1,
+        halfLifeDays: 2,
+        lastPracticedAt: STALE,
+        frontier: false,
+        source: "practice",
+        updatedAt: STALE,
+      }),
+    );
     const itemId = makeItemId(order[targetIdx], 4242);
     const correct = gradeTemplateItem(itemId, "0")!.correctAnswer;
     await asScholar.mutation(api.practiceSkills.submitReprobe, {
@@ -6499,6 +4904,22 @@ describe("practiceSkills — strand re-probe (B1-M2)", () => {
         missStreak: 0,
       });
     }
+    // The probe she answered is on record as an unaided correct attempt, so a
+    // later "haven't learned this yet" cannot remove what she showed here.
+    const probeAttempts = await t.run(async (ctx) =>
+      ctx.db
+        .query("practiceAttempts")
+        .withIndex("by_scholar_node_createdAt", (q) =>
+          q.eq("scholarId", scholar).eq("nodeKey", order[targetIdx]),
+        )
+        .collect(),
+    );
+    expect(probeAttempts).toHaveLength(1);
+    expect(probeAttempts[0]).toMatchObject({ correct: true, lane: "reprobe", itemId });
+    // Answered correctly in this re-probe: reps and source kept, clock fresh.
+    const probed = byKey.get(order[targetIdx]);
+    expect(probed).toMatchObject({ source: "practice", repetition: FLUENT_REPS + 1, halfLifeDays: 2 });
+    expect(probed?.lastPracticedAt ?? 0).toBeGreaterThan(STALE);
   });
 
   // Reprobe is the ONE trust-upward path that PATCHES an existing mastery row
@@ -6771,166 +5192,6 @@ describe("practiceSkills — FIRe implicit repetition (§4A)", () => {
     expect(m.get("add_within_10")!.implicitCount).toBe(1); // the one that existed got credited
     expect(m.has("add_within_20_regroup")).toBe(false); // never created
     expect(m.has("add_within_5")).toBe(false);
-  });
-});
-
-// Auto-remediation on plateau (§5, "C"). When a scholar has an OPEN
-// error-pattern flag on a node, the engine auto-serves that node's weakest
-// already-attempted prerequisite in the reviews channel with reason
-// "remediation" — an already-due target is not duplicated, and the reason NEVER
-// reaches a scholar surface. Uses the ADD
-// chain from seedTwoStrandDomain (…→ add_within_10 → add_within_20_regroup →…),
-// so the flagged node's direct prereq is add_within_10.
-describe("practiceSkills — auto-remediation on plateau (§5, C)", () => {
-  const DAY = 86_400_000;
-  const FLAGGED = "add_within_20_regroup";
-  const PREREQ = "add_within_10"; // the direct buildsOn prereq of FLAGGED
-
-  /** Seed one mastery row at a chosen retention (fluent reps by default). */
-  async function seedMastery(
-    t: TestConvex<typeof schema>,
-    scholarId: Id<"users">,
-    skillKey: string,
-    opts: { repetition?: number; halfLifeDays?: number; agoDays?: number } = {},
-  ) {
-    const at = Date.now() - (opts.agoDays ?? 2) * DAY;
-    return t.run(async (ctx) =>
-      ctx.db.insert("practiceMastery", {
-        scholarId,
-        skillKey,
-        domain: PLACEMENT_TEST_DOMAIN,
-        repetition: opts.repetition ?? FLUENT_REPS_VALUE,
-        halfLifeDays: opts.halfLifeDays ?? 10, // ago 2 / hl 10 → retention ≈0.87: not due for this prereq, still a remediation candidate
-        lastPracticedAt: at,
-        frontier: false,
-        source: "practice",
-        updatedAt: at,
-      }),
-    );
-  }
-
-  /** Insert `count` same-pattern misses on `nodeKey`, all inside the 14-day window. */
-  async function seedOpenFlag(
-    t: TestConvex<typeof schema>,
-    scholarId: Id<"users">,
-    nodeKey: string,
-    pattern = "DROPPED_CARRY",
-    count = 3,
-  ) {
-    const now = Date.now();
-    await t.run(async (ctx) => {
-      for (let i = 0; i < count; i++) {
-        await ctx.db.insert("practiceErrorEvents", {
-          scholarId,
-          nodeKey,
-          domain: PLACEMENT_TEST_DOMAIN,
-          pattern,
-          itemId: `item#${nodeKey}#${i}`,
-          createdAt: now - (i + 1) * DAY,
-        });
-      }
-    });
-  }
-
-  test("an open flag auto-serves the weakest prereq with reason 'remediation'", async () => {
-    const t = convexTest(schema, modules);
-    await seedTwoStrandDomain(t);
-    const scholar = await seedScholar(t);
-    const asScholar = await asUser(t, scholar);
-    await seedMastery(t, scholar, PREREQ); // fluent but decayed → candidate, NOT due
-    await seedOpenFlag(t, scholar, FLAGGED);
-
-    const queue = await asScholar.query(api.practiceSkills.nextForScholar, {
-      scholarId: scholar,
-      domain: PLACEMENT_TEST_DOMAIN,
-      limit: 12,
-    });
-
-    const item = queue.find((q) => q.key === PREREQ);
-    expect(item).toBeDefined();
-    expect(item!.reason).toBe("remediation");
-  });
-
-  test("deprecated teacher-focus data does not suppress auto-remediation", async () => {
-    const t = convexTest(schema, modules);
-    await seedTwoStrandDomain(t);
-    const scholar = await seedScholar(t);
-    const asScholar = await asUser(t, scholar);
-    await seedMastery(t, scholar, PREREQ);
-    await t.run(async (ctx) => {
-      const row = await ctx.db
-        .query("practiceMastery")
-        .withIndex("by_scholar_skill", (q) =>
-          q.eq("scholarId", scholar).eq("skillKey", PREREQ),
-        )
-        .first();
-      if (row) await ctx.db.patch(row._id, { teacherFocusSkillKey: "add_within_5" });
-    });
-    await seedOpenFlag(t, scholar, FLAGGED);
-
-    const queue = await asScholar.query(api.practiceSkills.nextForScholar, {
-      scholarId: scholar,
-      domain: PLACEMENT_TEST_DOMAIN,
-      limit: 12,
-    });
-
-    expect(queue.some((q) => q.reason === "remediation")).toBe(true);
-  });
-
-  test("a target already due is a review, not a duplicate remediation item", async () => {
-    const t = convexTest(schema, modules);
-    await seedTwoStrandDomain(t);
-    const scholar = await seedScholar(t);
-    const asScholar = await asUser(t, scholar);
-    // Prereq heavily decayed → genuinely DUE (retention ≪ 0.6), so it's a real review.
-    await seedMastery(t, scholar, PREREQ, { halfLifeDays: 2, agoDays: 6 });
-    await seedOpenFlag(t, scholar, FLAGGED);
-
-    const queue = await asScholar.query(api.practiceSkills.nextForScholar, {
-      scholarId: scholar,
-      domain: PLACEMENT_TEST_DOMAIN,
-      limit: 12,
-    });
-
-    const hits = queue.filter((q) => q.key === PREREQ);
-    expect(hits.length).toBe(1); // served once, not duplicated
-    expect(hits[0].reason).toBe("review");
-    expect(queue.some((q) => q.reason === "remediation")).toBe(false);
-  });
-
-  test("playlist keeps unlocked remediation without leaking its reason", async () => {
-    const t = convexTest(schema, modules);
-    await seedTwoStrandDomain(t);
-    const scholar = await seedScholar(t);
-    const asScholar = await asUser(t, scholar);
-    await seedMastery(t, scholar, PREREQ);
-    await seedOpenFlag(t, scholar, FLAGGED);
-
-    const pl = await asScholar.query(api.practiceSkills.playlistForScholar, {
-      scholarId: scholar,
-      domain: PLACEMENT_TEST_DOMAIN,
-    });
-
-    expect(pl.set.every((s) => s.reason !== ("remediation" as string))).toBe(true);
-    expect(pl.nextUp?.reason).not.toBe("remediation");
-    // The remediation prereq is present, but rendered as ordinary practice.
-    const s = pl.set.find((x) => x.key === PREREQ);
-    expect(s).toBeDefined();
-    expect(s!.reason).toBe("new");
-  });
-
-  test("non-teacher practiceErrorFlagsForNode still returns empty (unchanged)", async () => {
-    const t = convexTest(schema, modules);
-    await seedTwoStrandDomain(t);
-    const scholar = await seedScholar(t);
-    const asScholar = await asUser(t, scholar);
-    await seedOpenFlag(t, scholar, FLAGGED);
-
-    const flags = await asScholar.query(api.practiceSkills.practiceErrorFlagsForNode, {
-      scholarId: scholar,
-      nodeKey: FLAGGED,
-    });
-    expect(flags.patterns).toEqual([]);
   });
 });
 
@@ -7508,8 +5769,7 @@ describe("practiceSkills — Stage 2 summit / exhaustion", () => {
 // integration tests prove the foreign-aware `stateOf` (buildFrontierStateOf)
 // actually LOCKS and UN-LOCKS the child across every frontier read surface, that
 // the inert domains (whole-number, fractions) behave EXACTLY as before, and that
-// FIRe implicit credit does NOT leak across the edge. (Remediation's domain-purity
-// is proven as a pure test in remediation.test.ts.)
+// FIRe implicit credit does NOT leak across the edge.
 describe("practiceSkills — D4 cross-domain frontier", () => {
   async function makeFluent(
     t: TestConvex<typeof schema>,
@@ -9593,109 +7853,3 @@ describe("practiceSkills — gradeBandsForKeys (kinder read-aloud gate)", () => 
   });
 });
 
-describe("practiceStuckAlert.gatherEvidence — same-node breaker re-trip", () => {
-  const DAY = 24 * 60 * 60 * 1000;
-
-  async function insertBreakerMiss(
-    t: TestConvex<typeof schema>,
-    scholarId: Id<"users">,
-    nodeKey: string,
-    at: number,
-    episode: boolean,
-  ) {
-    return t.run((ctx) =>
-      ctx.db.insert("practiceAttempts", {
-        scholarId,
-        nodeKey,
-        itemId: `item_${nodeKey}_${at}`,
-        correct: false,
-        lane: "review",
-        domain: "whole-number-arithmetic",
-        createdAt: at,
-        ...(episode
-          ? {
-              breakerLifecycle: {
-                version: 2 as const,
-                triggerNodeKey: nodeKey,
-                triggeredAt: at,
-              },
-            }
-          : {}),
-      }),
-    );
-  }
-
-  // A three-miss streak on `nodeKey` ending at `anchor`; the crossing (last)
-  // attempt carries the breakerLifecycle, mirroring practiceSkills.ts.
-  async function insertStreak(
-    t: TestConvex<typeof schema>,
-    scholarId: Id<"users">,
-    nodeKey: string,
-    anchor: number,
-  ): Promise<Id<"practiceAttempts">[]> {
-    const first = await insertBreakerMiss(t, scholarId, nodeKey, anchor - 2_000, false);
-    const second = await insertBreakerMiss(t, scholarId, nodeKey, anchor - 1_000, false);
-    const crossing = await insertBreakerMiss(t, scholarId, nodeKey, anchor, true);
-    return [first, second, crossing];
-  }
-
-  async function gather(
-    t: TestConvex<typeof schema>,
-    scholarId: Id<"users">,
-    attemptIds: Id<"practiceAttempts">[],
-  ) {
-    return t.query(internal.practiceStuckAlert.gatherEvidence, {
-      scholarId,
-      attemptIds,
-    });
-  }
-
-  test("reports prior same-node episodes inside the 7-day window", async () => {
-    const t = convexTest(schema, modules);
-    const scholar = await seedScholar(t, "retrip_window");
-    const node = "permutations_r_from_n";
-    await insertBreakerMiss(t, scholar, node, NOW - 2 * DAY, true);
-    await insertBreakerMiss(t, scholar, node, NOW - 1 * DAY, true);
-    const streak = await insertStreak(t, scholar, node, NOW);
-
-    const evidence = await gather(t, scholar, streak);
-    expect(evidence).not.toBeNull();
-    expect(evidence!.repeatBreaker).toBeDefined();
-    expect([...evidence!.repeatBreaker!.priorEpisodeAts].sort((a, b) => a - b)).toEqual([
-      NOW - 2 * DAY,
-      NOW - 1 * DAY,
-    ]);
-    expect(evidence!.repeatBreaker!.timeZone).toBeTruthy();
-  });
-
-  test("omits the repeat evidence on a first episode", async () => {
-    const t = convexTest(schema, modules);
-    const scholar = await seedScholar(t, "retrip_first");
-    const streak = await insertStreak(t, scholar, "permutations_r_from_n", NOW);
-
-    const evidence = await gather(t, scholar, streak);
-    expect(evidence).not.toBeNull();
-    expect(evidence!.repeatBreaker).toBeUndefined();
-  });
-
-  test("ignores a prior episode older than the window (8 days)", async () => {
-    const t = convexTest(schema, modules);
-    const scholar = await seedScholar(t, "retrip_stale");
-    const node = "permutations_r_from_n";
-    await insertBreakerMiss(t, scholar, node, NOW - 8 * DAY, true);
-    const streak = await insertStreak(t, scholar, node, NOW);
-
-    const evidence = await gather(t, scholar, streak);
-    expect(evidence!.repeatBreaker).toBeUndefined();
-  });
-
-  test("ignores a recent episode on a different node", async () => {
-    const t = convexTest(schema, modules);
-    const scholar = await seedScholar(t, "retrip_othernode");
-    await insertBreakerMiss(t, scholar, "nt_prime_gaps", NOW - 1 * DAY, true);
-    const streak = await insertStreak(t, scholar, "permutations_r_from_n", NOW);
-
-    const evidence = await gather(t, scholar, streak);
-    expect(evidence!.repeatBreaker).toBeUndefined();
-  });
-});

@@ -1,8 +1,9 @@
 "use client";
 
 /**
- * One app card for the teacher Apps galleries — the Custom tab and the "Built
- * by scholars" page (review/teacher-apps-v2-sketch.html §2–3). The image is
+ * One app card for the teacher Apps page's Custom tab gallery
+ * (review/teacher-apps-v2-sketch.html §2–3); apps scholars built are rows
+ * (AppListRows.tsx), not cards. The image is
  * the app's real screenshot when one was captured, otherwise a name-and-emoji
  * tile; archived cards go grey. The caller owns everything below the image.
  */

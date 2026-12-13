@@ -11,6 +11,15 @@
 //     items belong in the deliverable's criteria, so invariants must be empty.
 //   • Every other kind (offline, game, web, …): no mission — no tutor session
 //     to steer.
+//
+// Two shapes share the field. A non-empty `world` marks the WORLD shape
+// (2026-11-23, app activities only): the world the app is a model of, what
+// stays real (1–3 cause-and-effect truths, stored in `invariants`), the one
+// open question scholars see, and the teacher's own limits. A world row stores
+// `freedoms: []` and no `gate`: everything inside the world that is not a
+// truth or a limit is the scholar's. Anything without a world is the MISSION
+// shape above and keeps working exactly as before. Readers go through
+// `resolveBuildContract`, never the raw fields.
 import { v } from "convex/values";
 import { isAppActivity } from "../../shared/appSurface";
 
@@ -21,17 +30,45 @@ export const BUILD_CONTRACT_LIMITS = {
   maxChars: 240,
 } as const;
 
+/** The world shape's limits. The question is short enough to always show whole. */
+export const WORLD_CONTRACT_LIMITS = {
+  maxWorldChars: 80,
+  minTruths: 1,
+  maxTruths: 3,
+  maxQuestionChars: 90,
+  maxLimits: 5,
+} as const;
+
 export const buildContractValidator = v.object({
   invariants: v.array(v.string()),
   freedoms: v.array(v.string()),
   gate: v.optional(v.string()),
+  world: v.optional(v.string()),
+  question: v.optional(v.string()),
+  limits: v.optional(v.array(v.string())),
 });
 
 export type BuildContract = {
+  /** Mission shape: Must be true. World shape: what stays real. */
   invariants: string[];
+  /** Mission shape: Scholar owns. Always [] on a world row. */
   freedoms: string[];
+  /** Mission shape only: the Mission line. */
   gate?: string;
+  /** World shape: what the app is a model of. Non-empty marks the shape. */
+  world?: string;
+  /** World shape: the one open question scholars see. */
+  question?: string;
+  /** World shape: the teacher's own constraints, in their words. */
+  limits?: string[];
 };
+
+/** A contract is in the world shape when its world is not blank. */
+export function isWorldContract(
+  contract: { world?: string | null } | null | undefined,
+): boolean {
+  return !!contract?.world?.trim();
+}
 
 function cleanList(items: readonly string[], label: string): string[] {
   const cleaned = items.map((item) => item.trim()).filter(Boolean);
@@ -45,11 +82,71 @@ function cleanList(items: readonly string[], label: string): string[] {
   return cleaned;
 }
 
+/** The world shape's write rules: on an app activity only, a world, 1–3
+ *  truths and a question, with no freedoms and no gate. */
+function normalizeWorldContract(
+  raw: BuildContract,
+  appActivity: boolean,
+): BuildContract {
+  if (!appActivity) {
+    throw new Error(
+      "A world applies only to an app activity: it is what the scholar's app is a model of.",
+    );
+  }
+  const world = raw.world?.trim() ?? "";
+  if (world.length > WORLD_CONTRACT_LIMITS.maxWorldChars) {
+    throw new Error(
+      `The world must be ${WORLD_CONTRACT_LIMITS.maxWorldChars} characters or fewer.`,
+    );
+  }
+  const truths = cleanList(raw.invariants, "\"what stays real\"");
+  if (
+    truths.length < WORLD_CONTRACT_LIMITS.minTruths ||
+    truths.length > WORLD_CONTRACT_LIMITS.maxTruths
+  ) {
+    throw new Error(
+      `A world needs ${WORLD_CONTRACT_LIMITS.minTruths}–${WORLD_CONTRACT_LIMITS.maxTruths} things that stay real (got ${truths.length}).`,
+    );
+  }
+  const question = raw.question?.trim() ?? "";
+  if (!question) {
+    throw new Error("A world needs the one question scholars see.");
+  }
+  if (question.length > WORLD_CONTRACT_LIMITS.maxQuestionChars) {
+    throw new Error(
+      `The question must be ${WORLD_CONTRACT_LIMITS.maxQuestionChars} characters or fewer.`,
+    );
+  }
+  const limits = cleanList(raw.limits ?? [], "limit");
+  if (limits.length > WORLD_CONTRACT_LIMITS.maxLimits) {
+    throw new Error(
+      `A world takes at most ${WORLD_CONTRACT_LIMITS.maxLimits} limits (got ${limits.length}).`,
+    );
+  }
+  if (raw.freedoms.some((freedom) => freedom.trim())) {
+    throw new Error(
+      "A world has no \"scholar owns\" list: everything inside the world that is not a truth or a limit is the scholar's.",
+    );
+  }
+  if (raw.gate?.trim()) {
+    throw new Error(
+      "A world has no mission line: the question is what scholars see.",
+    );
+  }
+  return { invariants: truths, freedoms: [], world, question, limits };
+}
+
 export function normalizeBuildContract(
   raw: BuildContract,
   opts: { appActivity?: boolean } = { appActivity: true },
 ): BuildContract {
   const appActivity = opts.appActivity !== false;
+  if (isWorldContract(raw)) return normalizeWorldContract(raw, appActivity);
+  if (raw.question?.trim() || (raw.limits ?? []).some((limit) => limit.trim())) {
+    throw new Error(
+      "A question and limits belong to an app's world: set the world too.",
+    );
+  }
   const invariants = cleanList(raw.invariants, "\"must be true\"");
   const freedoms = cleanList(raw.freedoms, "\"scholar owns\"");
   if (appActivity) {
@@ -192,4 +289,96 @@ export function buildContractPatch(
       fields.allowSilence && resultingContract ? true : undefined;
   }
   return patch;
+}
+
+/** A stored contract as every reader sees it, in one of its two shapes:
+ *  trimmed, blank lines dropped. The one place the raw fields are read. */
+export type ResolvedBuildContract =
+  | {
+      shape: "world";
+      world: string;
+      /** The truths the app behaves by. Never shown to a scholar. */
+      staysReal: string[];
+      question: string;
+      limits: string[];
+    }
+  | {
+      shape: "mission";
+      missionLine: string | null;
+      mustBeTrue: string[];
+      scholarOwns: string[];
+    };
+
+function readerLines(values: readonly string[] | null | undefined): string[] {
+  return (values ?? [])
+    .map((value) => value.trim())
+    .filter((value) => value !== "");
+}
+
+export function resolveBuildContract(contract: BuildContract): ResolvedBuildContract;
+export function resolveBuildContract(
+  contract: BuildContract | null | undefined,
+): ResolvedBuildContract | null;
+export function resolveBuildContract(
+  contract: BuildContract | null | undefined,
+): ResolvedBuildContract | null {
+  if (!contract) return null;
+  const world = contract.world?.trim();
+  if (world) {
+    return {
+      shape: "world",
+      world,
+      staysReal: readerLines(contract.invariants),
+      question: contract.question?.trim() ?? "",
+      limits: readerLines(contract.limits),
+    };
+  }
+  return {
+    shape: "mission",
+    missionLine: contract.gate?.trim() || null,
+    mustBeTrue: readerLines(contract.invariants),
+    scholarOwns: readerLines(contract.freedoms),
+  };
+}
+
+/** The cause-and-effect truths of either shape: what stays real, or Must be
+ *  true. */
+export function contractTruths(resolved: ResolvedBuildContract | null): string[] {
+  if (!resolved) return [];
+  return resolved.shape === "world" ? resolved.staysReal : resolved.mustBeTrue;
+}
+
+/** Whether an app with this contract gets generated mission criteria (the
+ *  "Your mission" labels): a mission-shape contract with Must be true lines.
+ *  A world row never does; its question takes their place. */
+export function contractGetsMissionCriteria(
+  contract: BuildContract | null | undefined,
+): boolean {
+  const resolved = resolveBuildContract(contract);
+  return resolved?.shape === "mission" && resolved.mustBeTrue.length > 0;
+}
+
+/**
+ * A stored mission as people read it, under the activity editor's own labels
+ * (components/nodeEditor/MissionFields.tsx): Mission = `gate`, Must be true =
+ * `invariants`, Scholar owns = `freedoms`. Trimmed, blank lines dropped. Read
+ * by the teacher Apps page (scholarBuiltApps.appDetail) and the staff aide's
+ * transcript read (lib/scholarReads.ts), so both name the same lines. A thin
+ * adapter over `resolveBuildContract`: a world row reads as its truths, with
+ * no mission line and nothing listed as scholar-owned.
+ */
+export function missionForReaders(contract: BuildContract): {
+  mission: string | null;
+  mustBeTrue: string[];
+  scholarOwns: string[];
+} {
+  const resolved = resolveBuildContract(contract);
+  if (resolved.shape === "world") {
+    return { mission: null, mustBeTrue: resolved.staysReal, scholarOwns: [] };
+  }
+  return {
+    mission: resolved.missionLine,
+    mustBeTrue: resolved.mustBeTrue,
+    scholarOwns: resolved.scholarOwns,
+  };
 }

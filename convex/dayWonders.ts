@@ -18,8 +18,8 @@
  * if it means a slightly messier slack"). Two kids with one first name go
  * under their full names.
  *
- * It rides on the end-of-day check-in: `eodCheckin.runDaily`, on the same
- * 2:05 pm cron, schedules `postForDay` once its check-ins are done, so it
+ * It rides on the end-of-day posts: `eodCheckin.runDaily`, on the same
+ * 2:05 pm cron, schedules `postForDay` once its posts are done, so it
  * shares their weekend skip and needs no cron of its own.
  *
  * A class's run carries the wonders asked since its previous run, so a
@@ -31,8 +31,8 @@
  * one run at most.
  *
  * Left out:
- *   - a channel whose bindings span more than one school (the rule the EOD
- *     check-in's `deliveryAllowed` applies), or one Slack says is shared with
+ *   - a channel whose bindings span more than one school (the rule the
+ *     end-of-day posts' `deliveryAllowed` applies), or one Slack says is shared with
  *     another organization: nothing posts there;
  *   - a wonder with no finished answer yet when the run is claimed;
  *   - EVERY wonder of a FLAGGED kid: one with a `welfare` alert (the
@@ -41,7 +41,7 @@
  *     onward. Per kid, not per chat, because alerts are deduped: a
  *     connection note is raised once per kid and severity for three days, so
  *     a second flagged chat in that time leaves no alert of its own;
- *   - a chat the EOD check-in would not picture either (eodCheckin
+ *   - a chat the builds post would not picture either (eodCheckin
  *     `buildSessionPostable`: archived by a teacher, a test drive, or stamped
  *     to another school);
  *   - a kid not on the class roster, or not enrolled at the class's school
@@ -67,8 +67,8 @@
  *
  * Once per wonder (`dayWonderNotes`, one row per class per run): the row is
  * claimed, with its wonders, before any post; every post carries delivery
- * metadata a later attempt looks for before posting again (the EOD
- * check-in's reconciliation); a wonder is mapped only once Slack has its
+ * metadata a later attempt looks for before posting again (the end-of-day
+ * posts' reconciliation); a wonder is mapped only once Slack has its
  * message, so no mapping ever points at a message nobody saw; and an attempt
  * holds a lease, with the next attempt scheduled for when it runs out.
  */
@@ -88,6 +88,7 @@ import { firstReplyExcerpt } from "./wonders";
 import { ideasOnWonder } from "./wonderQuestIdeas";
 import { effectiveInstitutionTimeZone } from "./lib/institutionTime";
 import { scholarInstitutionId } from "./lib/scholarEnrollment";
+import { countsInStaffRoundup } from "./lib/enrollmentStanding";
 import { ROLES } from "./lib/roles";
 import { escapeSlackText } from "./lib/slackText";
 import {
@@ -153,7 +154,7 @@ type NoteScholar = { scholarId: Id<"users">; name: string; wonders: NoteWonder[]
 /**
  * The one school whose classes are bound to this channel, or null when the
  * bindings span more than one school, or one has no school. The same rule the
- * EOD check-in's `deliveryAllowed` holds a channel to.
+ * end-of-day posts' `deliveryAllowed` holds a channel to.
  */
 export async function channelSchool(
   ctx: QueryCtx,
@@ -209,9 +210,10 @@ export async function scholarIsFlagged(
 
 /**
  * A kid's wonders asked in [windowStartMs, cutoffMs) that may post, oldest
- * first, or null when the kid may not post at all (off the roster, not
- * enrolled at the class's school, flagged, or nothing left). `onlySeedIds`
- * keeps a claimed run to the wonders it was claimed with.
+ * first, or null when the kid may not post at all (off the roster, not one a
+ * staff roundup may name, not enrolled at the class's school, flagged, or
+ * nothing left). `onlySeedIds` keeps a claimed run to the wonders it was
+ * claimed with.
  */
 async function scholarForNote(
   ctx: QueryCtx,
@@ -226,6 +228,7 @@ async function scholarForNote(
   const scholar = await ctx.db.get(scholarId);
   const name = scholar?.name?.trim();
   if (!scholar || scholar.role !== ROLES.SCHOLAR || !name) return null;
+  if (!countsInStaffRoundup(scholar)) return null;
   if ((await scholarInstitutionId(ctx, scholarId)) !== institutionId) return null;
   if (await scholarIsFlagged(ctx, scholarId, windowStartMs)) return null;
   const seeds = await ctx.db

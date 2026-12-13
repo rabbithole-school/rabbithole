@@ -228,6 +228,11 @@ function asSkillState(row: Doc<"practiceMastery">): SkillState {
   };
 }
 
+/**
+ * A step-in that opened before 2026-11-22, when three counted misses still
+ * started one: the miss is recorded through submitAnswer, then the lifecycle
+ * the removed trigger used to stamp on it is written directly.
+ */
 async function triggerBreaker(t: TC, scholarId: Id<"users">) {
   const asScholar = await asUser(t, scholarId);
   const result = await asScholar.mutation(api.practiceSkills.submitAnswer, {
@@ -235,12 +240,19 @@ async function triggerBreaker(t: TC, scholarId: Id<"users">) {
     itemId: TRIGGER_ITEM_ID,
     answer: "999999",
   });
-  const recovery = result.breakerRecovery;
-  if (!recovery) throw new Error("Expected the miss to trigger breaker recovery");
-  const triggerAttemptId = await t.run(async (ctx) =>
-    ctx.db.normalizeId("practiceAttempts", recovery.triggerAttemptId),
-  );
-  if (!triggerAttemptId) throw new Error("Breaker trigger attempt ID was invalid");
+  expect(result).not.toHaveProperty("breakerRecovery");
+  const triggerAttemptId = result.attemptId;
+  if (!triggerAttemptId) throw new Error("Expected a recorded threshold miss");
+  await t.run(async (ctx) => {
+    const trigger = await ctx.db.get(triggerAttemptId);
+    await ctx.db.patch(triggerAttemptId, {
+      breakerLifecycle: {
+        version: 2,
+        triggerNodeKey: trigger!.nodeKey,
+        triggeredAt: Date.now(),
+      },
+    });
+  });
   return triggerAttemptId;
 }
 

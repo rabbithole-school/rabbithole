@@ -11,7 +11,10 @@ import {
   type ArtifactDeliverableButtonProps,
 } from "@/components/ArtifactDeliverableButton";
 import { system } from "@/lib/theme";
-import { FINISH_AND_SEND_CONFIRM } from "@/shared/finishAndSend";
+import {
+  FINISH_AND_SEND_CONFIRM,
+  SEND_APP_CONFIRM,
+} from "@/shared/finishAndSend";
 import { MissionControl } from "./MissionControl";
 
 vi.mock("convex/react", () => ({
@@ -119,6 +122,24 @@ describe("finish-only artifact submission", () => {
       expect(retrySetup).not.toHaveBeenCalled();
     },
   );
+
+  test("an app in the Workshop sends to the teacher as a snapshot, matching the BunnyPad", async () => {
+    await renderButton({ sendsApp: true });
+    expect(button().textContent).toBe("Send to teacher");
+
+    vi.mocked(window.confirm).mockReturnValueOnce(false);
+    await act(async () => button().click());
+    expect(window.confirm).toHaveBeenCalledWith(
+      "Send to your teacher\n\nYour teacher gets a copy of your app as it is right now. You can keep building after.",
+    );
+    expect(window.confirm).toHaveBeenCalledWith(
+      `${SEND_APP_CONFIRM.title}\n\n${SEND_APP_CONFIRM.body}`,
+    );
+    expect(submit).not.toHaveBeenCalled();
+
+    await act(async () => button().click());
+    expect(submit).toHaveBeenCalledOnce();
+  });
 
   test("keeps submission unavailable for observers and while work is busy", async () => {
     for (const overrides of [

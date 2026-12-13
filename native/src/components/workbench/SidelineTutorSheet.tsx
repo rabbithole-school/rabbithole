@@ -22,9 +22,9 @@ import {
   ScrollView,
   StyleSheet,
   Text,
-  type TextInput,
   View,
 } from "react-native";
+import type { ScrollViewInstance, TextInputInstance } from "react-native";
 import { fetch as expoFetch } from "expo/fetch";
 import { useMutation, useQuery } from "convex/react";
 import { useAuthToken } from "@convex-dev/auth/react";
@@ -70,8 +70,8 @@ export function SidelineTutorSheet({
   const [streaming, setStreaming] = useState(false);
   const [streamingText, setStreamingText] = useState("");
   const [activity, setActivity] = useState<TutorActivity | null>(null);
-  const scrollRef = useRef<ScrollView>(null);
-  const inputRef = useRef<TextInput>(null);
+  const scrollRef = useRef<ScrollViewInstance>(null);
+  const inputRef = useRef<TextInputInstance>(null);
   const authToken = useAuthToken();
   // Each ⌘/ focuses once; a later tap on the header's Tutor button does not.
   const focusedRequestRef = useRef(0);

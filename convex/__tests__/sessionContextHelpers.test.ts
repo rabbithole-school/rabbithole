@@ -152,6 +152,33 @@ describe("buildMasteryContext", () => {
       },
     ]);
   });
+  // The prompt lists these rows as what the scholar has demonstrated. A
+  // misconception row is filed under the concept the scholar got wrong, so
+  // passing it through told the tutor the opposite of what the observer saw.
+  test("leaves misconception rows out", () => {
+    const demonstrated = {
+      conceptLabel: "area of a rectangle",
+      domain: "math",
+      masteryLevel: 3,
+      confidenceScore: 0.8,
+      evidenceSummary: "found area by counting rows and columns",
+      studentInitiated: false,
+      evidenceType: "direct_demonstration",
+    };
+    const misconception = {
+      conceptLabel: "taxonomic ranks are nested",
+      domain: "biology",
+      masteryLevel: 1,
+      confidenceScore: 0.7,
+      evidenceSummary: "placed a class above its phylum",
+      studentInitiated: false,
+      evidenceType: "misconception_signal",
+    };
+    expect(
+      buildMasteryContext([demonstrated, misconception])?.map((e) => e.concept),
+    ).toEqual(["area of a rectangle"]);
+    expect(buildMasteryContext([misconception])).toBeNull();
+  });
 });
 
 describe("buildSignalContext", () => {

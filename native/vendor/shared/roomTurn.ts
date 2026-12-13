@@ -21,48 +21,31 @@
  *     teacher's dashboard.
  */
 
-import { dayKeyForTimezone } from "./institutionDay";
-
 // ─── Which clock does `endsAt` mean? ───────────────────────────────────
 
 /**
- * A class focus's `endsAt` carries two meanings. A block push (the assign
- * dialog's duration, a timetable placement) ends on the institution day it
- * went live: that is the ROOM's clock, and everything below is built for it.
- * A teacher-given lifetime ("through Friday", the staff aide's `endsAtMs`)
- * ends on a LATER day: it only says how long the focus stays on screen, and
- * says nothing about when the room turns. Reading a lifetime as a block end
- * told a scholar on a Saturday that "your class is with X, until the block
- * wraps (~11:59 PM)" — the time of day of a deadline thirteen days out.
+ * A class focus's `endsAt` carries two meanings. An "In that class" give (a
+ * bell block, a timetable placement) ends when the room moves on: that is
+ * the ROOM's clock, and everything below is built for it. An "Open until a
+ * date" give ends at the close of a later day: it only says how long the work
+ * stays available, and says nothing about when the room turns. Reading that
+ * close as a block end told a scholar on a Saturday that "your class is with
+ * X, until the block wraps (~11:59 PM)" — the time of day of a deadline
+ * thirteen days out.
  *
- * Keyed on `setAt` rather than the viewer's clock, so the classification is
- * stable for the whole life of the focus (including its final day).
+ * Which one it is comes from the give's stored timing kind (TRA-726): the
+ * server sends an open-until give's close as `openUntil`
+ * (shared/openUntil.ts `openUntilClosesAt`), and null for every other focus.
+ * Every surface that builds a live focus goes through this, so none can
+ * forget the split.
  */
-export function isLifetimeFocus(
-  setAt: number | null | undefined,
-  endsAt: number | null | undefined,
-  timeZone: string,
-): boolean {
-  // A missing or zero setAt (the server's last-resort coercion) is no evidence.
-  if (!setAt || endsAt == null) return false;
-  try {
-    return dayKeyForTimezone(endsAt, timeZone) !== dayKeyForTimezone(setAt, timeZone);
-  } catch {
-    return false;
-  }
-}
-
-/** The room-clock reading of a live focus: `endsAt` only when it is a block
- *  end, plus the lifetime end (or null) for the lifetime copy. Every surface
- *  that builds a live focus goes through this, so none can forget the split. */
 export function roomClockForFocus(focus: {
-  setAt?: number | null;
   endsAt?: number | null;
-  timeZone: string;
+  openUntil?: number | null;
 }): { endsAt: number | null; lifetimeEndsAt: number | null } {
   const endsAt = focus.endsAt ?? null;
-  return isLifetimeFocus(focus.setAt, endsAt, focus.timeZone)
-    ? { endsAt: null, lifetimeEndsAt: endsAt }
+  return focus.openUntil != null
+    ? { endsAt: null, lifetimeEndsAt: focus.openUntil }
     : { endsAt, lifetimeEndsAt: null };
 }
 

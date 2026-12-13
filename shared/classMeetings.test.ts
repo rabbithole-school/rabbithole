@@ -97,7 +97,7 @@ describe("endFromRequestedWindow", () => {
   it("an open-until focus fades too", () => {
     const setAt = hst(MON, "08:30");
     const endsAt = endOfDay(WED) + 1;
-    expect(isOpenUntil({ mode: "classFocus", setAt, endsAt }, TZ)).toBe(true);
+    expect(isOpenUntil({ mode: "classFocus", endsAt, openUntilKind: true })).toBe(true);
     expect(endFromRequestedWindow({ kind: "focus", endsAt }, setAt, TZ)).toEqual({
       endsAt,
       afterEnd: "fade",

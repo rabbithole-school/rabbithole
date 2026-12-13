@@ -54,10 +54,13 @@ import {
   type StyleProp,
   type ViewStyle,
 } from "react-native";
+import type { ViewInstance } from "react-native";
 import {
   Gesture,
   GestureDetector,
-  ScrollView as RNGHScrollView,
+  // Legacy: the builder-API pans below block this scroll by ref, and Gesture
+  // Handler 3 only links builder gestures to its Legacy wrappers.
+  LegacyScrollView as RNGHScrollView,
 } from "react-native-gesture-handler";
 import Animated, {
   runOnJS,
@@ -949,7 +952,7 @@ export const SlidesEditorNative = forwardRef<
   }, []);
 
   const showSlideMenu = useCallback(
-    (slideIndex: number, anchor: View | null, onClose?: () => void) => {
+    (slideIndex: number, anchor: ViewInstance | null, onClose?: () => void) => {
       const target = visibleDeck.slides[slideIndex];
       if (!target) {
         onClose?.();
@@ -1724,7 +1727,7 @@ function ReorderableSlides({
    * A thumbnail was held still past `HOLD_MS`: a long press, so open its menu,
    * and call `onClose` when the menu goes away so the thumbnail can settle.
    */
-  onLift: (index: number, anchor: View | null, onClose?: () => void) => void;
+  onLift: (index: number, anchor: ViewInstance | null, onClose?: () => void) => void;
   /** The finger pulled a long-pressed thumbnail away: close its menu, it is a drag now. */
   onPullAway: () => void;
   onMove: (slideId: string, afterSlideId: string | null) => void;
@@ -1751,7 +1754,7 @@ function ReorderableSlides({
   const heldKey = useSharedValue<string | null>(null);
   const pinnedKey = useSharedValue<string | null>(null);
   const pinOrigin = useSharedValue<Point | null>(null);
-  const cellRefs = useRef(new Map<string, View | null>());
+  const cellRefs = useRef(new Map<string, ViewInstance | null>());
   const slides = deck.slides;
 
   const openMenu = useCallback(

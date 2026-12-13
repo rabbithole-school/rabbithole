@@ -4,7 +4,7 @@
 //
 // The published copy ships no rasterizer: the one the original deployment uses
 // is MPL-2.0, outside this repository's dependency license policy. Until you
-// add one, the screen-time charts that follow the Friday check-in roundup are
+// add one, the screen-time charts that follow Friday's screen-time roundup are
 // skipped (the roundup text still posts). To enable them, implement
 // rasterizeChartSvg with a renderer that runs in a Convex "use node" action
 // and loads the bundled Hanken Grotesk, since Convex has no system fonts.

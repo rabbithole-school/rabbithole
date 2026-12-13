@@ -7,6 +7,7 @@ const config = [
       ".next/**",
       ".claude/**",
       "convex/_generated/**",
+      "convex/lib/englishWordTiers.generated.ts",
       "convex/lib/pdfiumWasm.generated.ts",
       "convex/lib/threeIifeSource.generated.ts",
       "marshal-ui/dist/**",

@@ -1,0 +1,47 @@
+[
+  {
+    "name": "Pip",
+    "grade": "Grade 2",
+    "readingLevel": "Grade 2",
+    "archetype": "eager-starter",
+    "pronouns": "she/her",
+    "sketch": "Loves starting things and shares ideas readily. When a step has more than one part she grabs the first part and runs with it, and when the work feels slow she asks the tutor to just tell her."
+  },
+  {
+    "name": "Cog",
+    "grade": "Grade 4",
+    "readingLevel": "Grade 6",
+    "archetype": "word-first-thinker",
+    "pronouns": "he/him",
+    "sketch": "Reads far above grade level and explains in full sentences. Would rather reason in words and stories than test an idea with a number or a quick check, so he talks around a problem and narrates instead of doing the step."
+  },
+  {
+    "name": "Bolt",
+    "grade": "Grade 5",
+    "readingLevel": "Grade 5",
+    "archetype": "fast-and-impatient",
+    "pronouns": "she/her",
+    "sketch": "Quick and confident. Answers in a word or two, guesses fast and moves on without checking, and resists slowing down to show why."
+  },
+  {
+    "name": "Blip",
+    "grade": "Kindergarten",
+    "readingLevel": "Kindergarten",
+    "archetype": "youngest-thinks-in-things",
+    "pronouns": "he/him",
+    "sketch": "The youngest. Thinks in concrete things he can picture; abstract wording slides past him. Gives very short replies and changes the subject to whatever he is thinking about."
+  },
+  {
+    "name": "Sprout",
+    "grade": "Grade 3",
+    "readingLevel": "Grade 3",
+    "archetype": "persistent-arithmetic-bug",
+    "pronouns": "she/her",
+    "sketch": "Confident and happy to show her work. Has a stubborn column-addition habit (she drops the carry) that she doesn't know is wrong, and defends her answers with real reasoning. Doesn't take the tutor's word for anything: she needs to see why.",
+    "misconception": {
+      "pattern": "DROPPED_CARRY",
+      "skillKey": "multi-digit-addition",
+      "note": "Consistently forgets to carry when a column sums to ten or more."
+    }
+  }
+]

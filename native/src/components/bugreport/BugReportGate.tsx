@@ -3,7 +3,7 @@ import Constants from "expo-constants";
 import * as Device from "expo-device";
 import * as Haptics from "expo-haptics";
 import { usePathname } from "expo-router";
-import { useMutation, useQuery } from "convex/react";
+import { useMutation } from "convex/react";
 import { requireOptionalNativeModule } from "expo-modules-core";
 import { Pressable, StyleSheet, View } from "react-native";
 import { captureScreen } from "react-native-view-shot";
@@ -12,6 +12,7 @@ import {
   subscribeBugReportGesture,
   type BugReportGestureEvent,
 } from "../../../modules/bug-report-gesture";
+import { useContainedQuery } from "@/hooks/useContainedQuery";
 import { useOfflineRecovery } from "@/hooks/useOfflineRecovery";
 import { appStatusBus } from "@/lib/appStatusBus";
 import { api } from "@/lib/convex";
@@ -51,7 +52,10 @@ function errorMessage(error: unknown): string {
 
 export function BugReportGate({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
-  const currentUser = useQuery(api.users.currentUser, {});
+  // Contained: this gate wraps the whole app, above every screen's boundary,
+  // and shares this subscription with Home. A plain useQuery would rethrow a
+  // failed read here first and abort the app, whatever Home's own wall does.
+  const currentUser = useContainedQuery(api.users.currentUser, {}).data;
   const generateUploadUrl = useMutation(api.files.generateUploadUrl);
   const submitBugReport = useMutation(api.bugReports.submit);
   const {

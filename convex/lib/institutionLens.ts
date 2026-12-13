@@ -1,7 +1,7 @@
 import type { Doc, Id } from "../_generated/dataModel";
 import type { QueryCtx } from "../_generated/server";
 import { ROLES, isPlatformAdminRole } from "./roles";
-import { isEnrolledScholar, isWithdrawn } from "./enrollmentStanding";
+import { isProgramGuest, isWithdrawn } from "./enrollmentStanding";
 import {
   authorizedInstitutionIds,
   staffCapabilityInstitutionIds,
@@ -414,8 +414,10 @@ export async function scholarIdsInLens(
     includeWithdrawn = false,
   }: { includeProgramGuests?: boolean; includeWithdrawn?: boolean } = {},
 ): Promise<Set<Id<"users">>> {
+  // A visitor sits in a regular class, so only program guests wait for the
+  // opt-in (lib/enrollmentStanding.ts).
   const keep = (scholar: Doc<"users">) =>
-    (includeProgramGuests || isEnrolledScholar(scholar)) &&
+    (includeProgramGuests || !isProgramGuest(scholar)) &&
     (includeWithdrawn || !isWithdrawn(scholar));
   if (lens.scope === "all" && lens.isAdmin) {
     const ids = await allScholarIds(ctx);

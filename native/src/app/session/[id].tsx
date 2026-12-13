@@ -10,11 +10,14 @@ import {
   Pressable,
   StyleSheet,
   Text,
-  TextInput,
   useWindowDimensions,
   View,
 } from "react-native";
-import { FlatList } from "react-native-gesture-handler";
+import type { TextInputInstance } from "react-native";
+// Gesture Handler 3's FlatList is built on its hook API, and
+// manipulative pans `blocksExternalGesture(scrollRef)` with the builder API;
+// relations don't cross the two. The Legacy wrappers keep that link working.
+import { LegacyFlatList as FlatList } from "react-native-gesture-handler";
 import Animated, { Keyframe, useReducedMotion } from "react-native-reanimated";
 import { SymbolView } from "expo-symbols";
 import { Image } from "expo-image";
@@ -470,7 +473,7 @@ function SessionScreen() {
   // this session tells it what a tap opens.
   useEffect(() => setCompassHandler(() => setWhereOpen(true)), []);
   const authToken = useAuthToken();
-  const inputRef = useRef<TextInput>(null);
+  const inputRef = useRef<TextInputInstance>(null);
   const chatScrollRef = useRef(null);
   const welcomeSentRef = useRef<string | null>(null);
   const kickoffPendingRef = useRef(false);
@@ -2156,7 +2159,7 @@ function SessionScreen() {
                   ready.
                 </Text>
               </View>
-            ) : null
+            ) : undefined
           }
           ListHeaderComponent={
             <View>

@@ -60,6 +60,7 @@ import { ONBOARDING_UNIT_SLUG } from "./onboardingData";
 import {
   DEFAULT_TIMEZONE,
   dayKeyForTimezone,
+  dayStartForDayKey,
   shiftDayKey,
   weekdayForDayKey,
 } from "../shared/institutionDay";
@@ -69,7 +70,10 @@ import { unitSubjectFitsClass } from "./lib/classResolver";
 import { youtubeVideoId } from "../shared/activityResourceEmbed";
 import { addUrlResource } from "./activityResources";
 import { getGame } from "../lib/games/catalog";
-import { isScholarHomeworkMark } from "./lib/activityCompletionCore";
+import {
+  findAssignmentCompletion,
+  isScholarHomeworkMark,
+} from "./lib/activityCompletionCore";
 import type { Id, Doc } from "./_generated/dataModel";
 import type { QueryCtx, MutationCtx } from "./_generated/server";
 import {
@@ -110,7 +114,7 @@ import {
   type ComingUpPlanned,
 } from "../shared/comingUp";
 import { effectiveActivityKind } from "../shared/appSurface";
-import { isOpenUntil } from "../shared/openUntil";
+import { isOpenUntil, openUntilClosesAt } from "../shared/openUntil";
 import {
   GiveQuestionError,
   giveChoices as giveChoicesFor,
@@ -253,57 +257,21 @@ async function homeworkInstitutionForAssignment(
 
 /**
  * Live give counts for a teacher's chips, worded by finish (TRA-722): an
- * open-until give is stored as class focus but counted on its own, read with
- * the same `isOpenUntilEntry` rule every other surface uses. Reads no clock.
+ * open-until give is a class focus stored with its own `openUntil` kind and
+ * counted on its own (shared/openUntil.ts `isOpenUntil`). Reads no clock.
  */
-async function liveGiveCounts(
-  ctx: QueryCtx,
-  assignment: Doc<"assignments">,
-  entries: readonly Pick<ScheduleEntry, "mode" | "setAt" | "startsAt" | "endsAt" | "openUntilKind">[],
-  classLinkCache: ClassLinkReadCache,
-): Promise<{ classFocusCount: number; openUntilCount: number; homeworkCount: number }> {
+function liveGiveCounts(
+  entries: readonly Pick<ScheduleEntry, "mode" | "endsAt" | "openUntilKind">[],
+): { classFocusCount: number; openUntilCount: number; homeworkCount: number } {
   let classFocusCount = 0;
   let openUntilCount = 0;
   let homeworkCount = 0;
   for (const e of entries) {
     if (e.mode === "homework") homeworkCount++;
-    else if (await isOpenUntilEntry(ctx, assignment, e, classLinkCache)) openUntilCount++;
+    else if (isOpenUntil(e)) openUntilCount++;
     else classFocusCount++;
   }
   return { classFocusCount, openUntilCount, homeworkCount };
-}
-
-/**
- * Is this class focus "open until a date" (shared/openUntil.ts), read in the
- * assignment's own school time zone?
- */
-async function isOpenUntilEntry(
-  ctx: QueryCtx,
-  assignment: Doc<"assignments">,
-  entry: Pick<ScheduleEntry, "mode" | "setAt" | "startsAt" | "endsAt" | "openUntilKind">,
-  classLinkCache?: ClassLinkReadCache,
-): Promise<boolean> {
-  if (entry.mode !== "classFocus" || entry.endsAt == null) return false;
-  return isOpenUntil(
-    entry,
-    await timeZoneForAssignment(ctx, assignment, classLinkCache),
-  );
-}
-
-/**
- * The give's own school time zone: where the teacher set its closing day.
- * The ONE zone every write path reads a give's open-until window in (giving
- * it, opening its offline page, marking it done).
- */
-export async function timeZoneForAssignment(
-  ctx: QueryCtx,
-  assignment: Doc<"assignments">,
-  classLinkCache?: ClassLinkReadCache,
-): Promise<string> {
-  const institutionId = await homeworkInstitutionForAssignment(ctx, assignment);
-  return classLinkCache
-    ? (await loadClassLinkData(ctx, institutionId, classLinkCache)).timeZone
-    : await timeZoneForInstitution(ctx, institutionId);
 }
 
 /**
@@ -320,11 +288,10 @@ async function armFocusAutoClear(
   assignment: Doc<"assignments">,
   activityId: Id<"activities">,
   entry: Pick<ScheduleEntry, "mode" | "setAt" | "startsAt" | "endsAt" | "openUntilKind">,
-  classLinkCache?: ClassLinkReadCache,
 ): Promise<Id<"_scheduled_functions"> | undefined> {
   if (entry.mode !== "classFocus" || entry.endsAt == null) return undefined;
   if (entry.endsAt <= Date.now()) return undefined;
-  if (await isOpenUntilEntry(ctx, assignment, entry, classLinkCache)) return undefined;
+  if (isOpenUntil(entry)) return undefined;
   // Armed for this live occurrence (its `setAt`); the caller stores the
   // handle on the row so clear, archive and a re-time can cancel it.
   return await ctx.scheduler.runAt(
@@ -722,13 +689,12 @@ async function enrichScheduleEntryForScholar(
       ? await resolveActivityWebTarget(ctx, activity)
       : null;
   // Has this scholar completed this activity under this Assignment?
-  const completion = await ctx.db
-    .query("activityCompletions")
-    .withIndex("by_scholar_assignment", (q) =>
-      q.eq("scholarId", scholarId).eq("assignmentId", assignment._id),
-    )
-    .filter((q) => q.eq(q.field("activityId"), entry.activityId))
-    .first();
+  const completion = await findAssignmentCompletion(
+    ctx,
+    scholarId,
+    assignment._id,
+    entry.activityId,
+  );
   return {
     assignmentId: assignment._id,
     activityId: entry.activityId,
@@ -779,6 +745,9 @@ async function enrichScheduleEntryForScholar(
     // the type checker, falling back to startsAt then 0.
     setAt: entry.setAt ?? entry.startsAt ?? 0,
     endsAt: entry.endsAt ?? null,
+    // An open-until give's close, from its stored kind (TRA-726): the room
+    // clock reads it as a lifetime, never a block end (shared/roomTurn.ts).
+    openUntil: openUntilClosesAt(entry),
     dueAt: entry.dueAt ?? null,
     // The institution's IANA timezone — "the turn, not the bell" renders
     // `endsAt` as a soft local wall-clock instant (e.g. "10:25 AM"), never a
@@ -1189,7 +1158,7 @@ const assignWorkTargetValidator = v.union(
     mode: v.optional(v.union(v.literal("classFocus"), v.literal("homework"))),
     endsAt: v.optional(v.number()),
     // "Open until" (true) or "in that class" (false) for a raw class-focus
-    // end (TRA-726). Optional: absent, the dates decide, as before.
+    // end (TRA-726). A raw end without it is refused with the finish question.
     openUntilKind: v.optional(v.boolean()),
     dueAt: v.optional(v.number()),
     // Optional per-scholar targeting (divide & conquer). Subset of
@@ -1255,8 +1224,9 @@ function openUntilKindFor(
  * A legacy `mode` (older clients, and controls that re-send an entry the
  * teacher already answered) still parses, but only counts as an answer where
  * it says everything: class focus with no end means "in that class" and gets
- * the bell-block end; an explicit end (Extend +10) or due date is kept; and
- * homework with no date is refused rather than given an invented one.
+ * the bell-block end; an explicit end (Extend +10) or due date is kept, a
+ * class-focus end only with its finish (`openUntilKind`); and homework with
+ * no date, or an end with no finish, is refused rather than guessed.
  */
 async function windowForGive(
   ctx: QueryCtx,
@@ -1288,7 +1258,11 @@ async function windowForGive(
     }, classLinkCache);
   }
   if (answer.mode === "classFocus" && answer.endsAt !== undefined) {
-    // The caller's finish when it says; absent, the store reads the dates.
+    // A raw end must say which finish it is (TRA-726): nothing reads the
+    // dates to guess. Without one, ask the finish question.
+    if (answer.openUntilKind === undefined) {
+      throw new GiveQuestionError(MISSING_FINISH_QUESTION);
+    }
     return { mode: "classFocus", endsAt: answer.endsAt, openUntilKind: answer.openUntilKind };
   }
   if (answer.mode === "classFocus") {
@@ -1452,17 +1426,21 @@ async function applyGive(
   if (existing?.setAt != null) {
     const effectiveStart = Math.max(args.startsAt, now);
     const window = await args.resolve(effectiveStart);
-    // Re-giving live work "in that class" is a new class occurrence (TRA-638).
-    // Readers still date-guess a `focus` row from its `setAt` until TRA-726
-    // step 3, so keeping yesterday's would read today's in-class give as
-    // "Open until <today>". An "open until" re-give is stored as `openUntil`
-    // and needs no new start; it keeps its own.
+    // Live work given again "In that class" is a new class occurrence
+    // (TRA-638): it starts now, so it joins the class that meets now and
+    // gets its own clear job. That is homework, open-until work, or an
+    // untimed focus (never closed, so it may have gone live days ago). Only
+    // an in-class give still running in its own class keeps its start, as
+    // does an open-until give moved to another day.
+    const runningInClass =
+      existing.mode === "classFocus" &&
+      existing.endsAt !== undefined &&
+      !isOpenUntil(existing);
     const restartedAt =
       window.mode === "classFocus" &&
       window.endsAt !== undefined &&
-      window.openUntilKind !== true &&
-      (await isOpenUntilEntry(ctx, a, { ...window, openUntilKind: undefined, setAt: existing.setAt }, classLinkCache)) &&
-      !(await isOpenUntilEntry(ctx, a, { ...window, openUntilKind: undefined, setAt: now }, classLinkCache))
+      window.openUntilKind === false &&
+      !runningInClass
         ? now
         : undefined;
     await applyScheduleActivity(ctx, a, {
@@ -1804,7 +1782,7 @@ export const pushActivity = curriculumRunMutation({
     finish: v.optional(giveFinishValidator),
     endsAt: v.optional(v.number()),
     // "Open until" (true) or "in that class" (false) for a raw class-focus
-    // end (TRA-726). Optional: absent, the dates decide, as before.
+    // end (TRA-726). A raw end without it is refused with the finish question.
     openUntilKind: v.optional(v.boolean()),
     dueAt: v.optional(v.number()),
     // Optional per-scholar targeting; subset of the roster, absent = all.
@@ -1859,7 +1837,7 @@ export const scheduleActivity = curriculumRunMutation({
     startsAt: v.number(),
     endsAt: v.optional(v.number()),
     // "Open until" (true) or "in that class" (false) for a raw class-focus
-    // end (TRA-726). Optional: absent, the dates decide, as before.
+    // end (TRA-726). A raw end without it is refused with the finish question.
     openUntilKind: v.optional(v.boolean()),
     dueAt: v.optional(v.number()),
     // Optional per-scholar targeting; subset of the roster, absent = all.
@@ -1987,7 +1965,6 @@ export const listForTeacher = curriculumRunQuery({
     const now = Date.now();
     const timeZone = await timeZoneForStaff(ctx, ctx.user._id);
     const todayDayKey = dayKeyForTimezone(now, timeZone);
-    const classLinkCache: ClassLinkReadCache = new Map();
     const rows = await runnableOwnedRows(
       ctx,
       ctx.user,
@@ -2018,7 +1995,7 @@ export const listForTeacher = curriculumRunQuery({
           .filter((p) => !p.isOffline);
         const schedule = await activeScheduleEntries(ctx, a, now, todayDayKey, timeZone);
         const { classFocusCount, openUntilCount, homeworkCount } =
-          await liveGiveCounts(ctx, a, schedule, classLinkCache);
+          liveGiveCounts(schedule);
         // Tiny slice of scholar info for the facepile — first 5 + a
         // count so the UI can render "N more".
         const facepileLimit = 5;
@@ -2075,7 +2052,6 @@ export const listForUnit = curriculumRunQuery({
     const now = Date.now();
     const timeZone = await timeZoneForStaff(ctx, ctx.user._id);
     const todayDayKey = dayKeyForTimezone(now, timeZone);
-    const classLinkCache: ClassLinkReadCache = new Map();
     const rows = await ctx.db
       .query("assignments")
       .withIndex("by_unit", (q) => q.eq("unitId", unitId))
@@ -2110,7 +2086,7 @@ export const listForUnit = curriculumRunQuery({
           .filter((p) => !p.isOffline);
         const schedule = await activeScheduleEntries(ctx, a, now, todayDayKey, timeZone);
         const { classFocusCount, openUntilCount, homeworkCount } =
-          await liveGiveCounts(ctx, a, schedule, classLinkCache);
+          liveGiveCounts(schedule);
         const facepileLimit = 5;
         const facepile = await Promise.all(
           a.scholarIds.slice(0, facepileLimit).map(async (sid) => {
@@ -2534,7 +2510,7 @@ export const get = curriculumRunQuery({
       // institution-day focus predicate as the scholar.
       // Counted by finish: class focus not counting open-until gives, which
       // have their own count (TRA-722).
-      ...(await liveGiveCounts(ctx, a, active, new Map())),
+      ...liveGiveCounts(active),
       // The partition counts deliberately do not use the showing predicate. "Was
       // this sent, or is it still planned?" is one bit — `setAt` — and every
       // surface that answers it must read that same bit, or the header and
@@ -3163,7 +3139,7 @@ export async function scholarClassFocusEntries(
       if (e.mode !== "classFocus") continue;
       // Open until a later day is Homework, not the class section
       // (shared/openUntil.ts), even though it is stored as class focus.
-      if (isOpenUntil(e, timeZone)) continue;
+      if (isOpenUntil(e)) continue;
       if (!entryTargetsScholar(e, scholarId)) continue;
       if (await scholarCompletedFocusActivity(ctx, scholarId, e.activityId, a))
         continue;
@@ -3352,12 +3328,16 @@ const COMING_UP_HORIZON_OPEN_DAYS = 5;
  * `setAt` boundary still governs whether a scholar can START anything, so these
  * previews stay unlaunchable. See review/homework-flow-plan.html §Move 3.
  *
- * The minute-rounded client timestamp (`now`) is an intentional reactive
- * dependency: Convex re-runs the query as wall-clock time passes — across the
- * institution-local midnight (rolling the horizon) — without the client having
- * to invent or know a day key. The server still derives and returns the
- * institution-authoritative day, and reads `now` only as its time source (the
- * client cannot spoof the timezone).
+ * The client's minute-rounded timestamp (`now`) is the query's only clock, and
+ * the answer depends on it only through the institution-local day it falls
+ * in. So the answer also carries `rollsAt`, the first moment of the next
+ * institution-local day, and the cards keep sending the same `now` until that
+ * passes (`comingUpClock` in shared/comingUp.ts). A card left on screen then
+ * runs the query once a day instead of once a minute (a remounted card starts
+ * from the current minute). Each fresh run is another chance to meet a passing
+ * server error, and on a BunnyPad one of those used to close the app. The
+ * server still derives and returns the institution-authoritative day, and
+ * reads `now` only as its time source (the client cannot spoof the timezone).
  */
 export const comingUpForSelf = authedQuery({
   args: {
@@ -3367,7 +3347,7 @@ export const comingUpForSelf = authedQuery({
   handler: async (ctx, args) => comingUpForScholar(ctx, ctx.user, args),
 });
 
-/** comingUpForSelf for an already-resolved scholar (the parity check reuses it). */
+/** comingUpForSelf for an already-resolved scholar. */
 export async function comingUpForScholar(
   ctx: QueryCtx,
   scholar: Doc<"users">,
@@ -3377,11 +3357,15 @@ export async function comingUpForScholar(
     const timeZone = await timeZoneForScholar(ctx, scholar._id);
     const now = args.now;
     const dayKey = dayKeyForTimezone(now, timeZone);
+    // Every field below depends on `now` only through `dayKey`, so the answer
+    // holds until the next institution-local day starts.
+    const rollsAt = dayStartForDayKey(shiftDayKey(dayKey, 1), timeZone);
     const institutionId = await scholarInstitutionId(ctx, scholar._id);
     if (!(await hasScholarMembership(ctx, scholar._id)) || !institutionId) {
       return {
         timeZone,
         dayKey,
+        rollsAt,
         nextOpenSchoolDayKey: null,
         horizonDayKeys: [] as string[],
         groups: [],
@@ -3397,7 +3381,14 @@ export async function comingUpForScholar(
     );
     const nextOpenSchoolDayKey = horizonDayKeys[0] ?? null;
     if (nextOpenSchoolDayKey == null) {
-      return { timeZone, dayKey, nextOpenSchoolDayKey, horizonDayKeys, groups: [] };
+      return {
+        timeZone,
+        dayKey,
+        rollsAt,
+        nextOpenSchoolDayKey,
+        horizonDayKeys,
+        groups: [],
+      };
     }
     const horizonSet = new Set(horizonDayKeys);
 
@@ -3444,7 +3435,14 @@ export async function comingUpForScholar(
 
     const groups = buildComingUpGroups({ planned, horizonDayKeys, timeZone });
 
-    return { timeZone, dayKey, nextOpenSchoolDayKey, horizonDayKeys, groups };
+    return {
+      timeZone,
+      dayKey,
+      rollsAt,
+      nextOpenSchoolDayKey,
+      horizonDayKeys,
+      groups,
+    };
   }
 }
 
@@ -3662,11 +3660,11 @@ async function assertSchedulableActivity(
   activityId: Id<"activities">,
   // The give's window, enough to tell "Open until a date" from "In that
   // class" (shared/openUntil.ts).
-  window: Pick<ScheduleEntry, "mode" | "setAt" | "startsAt" | "endsAt" | "openUntilKind">,
+  window: Pick<ScheduleEntry, "mode" | "endsAt" | "openUntilKind">,
   // The activity is already live on this assignment (an extend, a re-time,
   // more scholars): scholars already have it, so the go-live check below
   // does not apply.
-  opts: { alreadyLive?: boolean; classLinkCache?: ClassLinkReadCache } = {},
+  opts: { alreadyLive?: boolean } = {},
 ): Promise<void> {
   const mode = window.mode;
   const act = await ctx.db.get(activityId);
@@ -3692,7 +3690,7 @@ async function assertSchedulableActivity(
   if (
     mode === "classFocus" &&
     act.kind === "offline" &&
-    (await isOpenUntilEntry(ctx, a, window, opts.classLinkCache)) &&
+    isOpenUntil(window) &&
     !(await hasReadableOfflineHomeworkContent(ctx, act))
   ) {
     throw new ConvexError("Add instructions or materials first, then give it.");
@@ -3753,24 +3751,17 @@ export async function applyScheduleActivity(
   const existing = found && !isClosedFocusEntry(found, now) ? found : undefined;
   const setAt =
     existing?.setAt != null ? (args.restartedAt ?? existing.setAt) : undefined;
-  // Judge the entry this call will store (a closed one's old `setAt` is
-  // dropped above), so re-planning old open-until work "In that class" is
-  // never read as open-until.
+  // Judge the give this call will store: its finish, not the old entry's.
   await assertSchedulableActivity(
     ctx,
     a,
     args.activityId,
     {
       mode: args.mode,
-      setAt,
-      startsAt: args.startsAt,
       endsAt: args.endsAt,
       openUntilKind: args.openUntilKind,
     },
-    {
-      alreadyLive: await isLiveOnAssignment(ctx, a, args.activityId),
-      classLinkCache,
-    },
+    { alreadyLive: await isLiveOnAssignment(ctx, a, args.activityId) },
   );
   // A live class focus re-applied with the SAME end keeps its auto-clear job
   // (the recurring re-materialization re-applies this path every tick and
@@ -3813,7 +3804,7 @@ export async function applyScheduleActivity(
       startsAt: args.startsAt,
       endsAt: args.endsAt,
       openUntilKind: args.openUntilKind,
-    }, classLinkCache);
+    });
   }
   base.push({
     activityId: args.activityId,
@@ -4125,12 +4116,8 @@ export async function applyPushActivity(
     ctx,
     a,
     args.activityId,
-    // Push-now goes live at once, so the window starts now.
-    { mode: args.mode, setAt: Date.now(), endsAt: args.endsAt, openUntilKind: args.openUntilKind },
-    {
-      alreadyLive: await isLiveOnAssignment(ctx, a, args.activityId),
-      classLinkCache,
-    },
+    { mode: args.mode, endsAt: args.endsAt, openUntilKind: args.openUntilKind },
+    { alreadyLive: await isLiveOnAssignment(ctx, a, args.activityId) },
   );
   const now = Date.now();
   const merged = args.addToLiveAudience
@@ -4167,7 +4154,7 @@ export async function applyPushActivity(
       startsAt: now,
       endsAt,
       openUntilKind,
-    }, classLinkCache);
+    });
   }
   const schedule = current.filter((e) => e.activityId !== args.activityId);
   schedule.push({
@@ -4484,7 +4471,7 @@ export const dispatchActivity = teacherMutation({
     startsAt: v.optional(v.number()),
     endsAt: v.optional(v.number()),
     // "Open until" (true) or "in that class" (false) for a raw class-focus
-    // end (TRA-726). Optional: absent, the dates decide, as before.
+    // end (TRA-726). A raw end without it is refused with the finish question.
     openUntilKind: v.optional(v.boolean()),
     dueAt: v.optional(v.number()),
   },
@@ -5521,7 +5508,7 @@ export const aideScheduleActivity = internalMutation({
     startsAt: v.number(),
     endsAt: v.optional(v.number()),
     // "Open until" (true) or "in that class" (false) for a raw class-focus
-    // end (TRA-726). Optional: absent, the dates decide, as before.
+    // end (TRA-726). A raw end without it is refused with the finish question.
     openUntilKind: v.optional(v.boolean()),
     dueAt: v.optional(v.number()),
   },
@@ -5559,7 +5546,7 @@ export const aidePushActivityNow = internalMutation({
     finish: v.optional(giveFinishValidator),
     endsAt: v.optional(v.number()),
     // "Open until" (true) or "in that class" (false) for a raw class-focus
-    // end (TRA-726). Optional: absent, the dates decide, as before.
+    // end (TRA-726). A raw end without it is refused with the finish question.
     openUntilKind: v.optional(v.boolean()),
     dueAt: v.optional(v.number()),
     scholarIds: v.optional(v.array(v.id("users"))),
@@ -5592,7 +5579,7 @@ export const aideDispatchActivity = internalMutation({
     startsAt: v.optional(v.number()),
     endsAt: v.optional(v.number()),
     // "Open until" (true) or "in that class" (false) for a raw class-focus
-    // end (TRA-726). Optional: absent, the dates decide, as before.
+    // end (TRA-726). A raw end without it is refused with the finish question.
     openUntilKind: v.optional(v.boolean()),
     dueAt: v.optional(v.number()),
   },
@@ -5807,7 +5794,7 @@ export const autoClearActivity = internalMutation({
     if (armedSetAt !== undefined && entry.setAt !== armedSetAt) return;
     // Open-until work keeps its row past the close (armFocusAutoClear).
     // This covers a job queued before the entry became open-until.
-    if (await isOpenUntilEntry(ctx, a, entry)) return;
+    if (isOpenUntil(entry)) return;
     if (entry.endsAt > Date.now()) {
       // The focus now ends later. When the row already holds a job, that job
       // owns the new end (every re-time schedules its own); leave it alone.

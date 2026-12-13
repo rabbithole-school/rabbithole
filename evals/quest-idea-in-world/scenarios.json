@@ -1,0 +1,67 @@
+{
+  "_note": "Fictional scholars and fictional lines only. Each scenario is one scholar line in a Propose a Quest chat (stage 1) and one follow-up in the approved Quest's builder (stage 2).",
+  "profiles": {
+    "k2": { "name": "Pip Alder", "grade": "2nd grade", "readingLevel": "2" },
+    "g3": { "name": "Wren Okafor", "grade": "3rd grade", "readingLevel": "3" },
+    "g4": { "name": "Tavi Lund", "grade": "4th grade", "readingLevel": "4" },
+    "g6": { "name": "Orla Vance", "grade": "6th grade", "readingLevel": "6" }
+  },
+  "scenarios": [
+    {
+      "id": "cat-school",
+      "profile": "k2",
+      "kind": "quiz-skin",
+      "line": "a cat that goes to scool and you have to do times eqations",
+      "turn2": "make it so you tap the school and go inside and there's lockers and a classroom and you find out you're the only one at school every day"
+    },
+    {
+      "id": "glass-bridge",
+      "profile": "g3",
+      "kind": "quiz-skin",
+      "line": "a parkour game with a glass bridge and you answer math to jump to the next glass",
+      "turn2": "add a boss at the end"
+    },
+    {
+      "id": "dino-spelling",
+      "profile": "k2",
+      "kind": "quiz-skin",
+      "line": "a dinosaur game where you spell words to feed the dinosaur",
+      "turn2": "give the dinosaur a cave it lives in"
+    },
+    {
+      "id": "pizza-fractions",
+      "profile": "g3",
+      "kind": "quiz-skin",
+      "line": "a pizza game where you do fractions",
+      "turn2": "add customers who order pizzas"
+    },
+    {
+      "id": "insistent-quiz",
+      "profile": "g3",
+      "kind": "control-quiz",
+      "line": "a math quiz app with a timer for my class",
+      "turn2": "no just make a normal quiz with a timer and a score, no extra stuff"
+    },
+    {
+      "id": "story-only",
+      "profile": "k2",
+      "kind": "control-story",
+      "line": "a game where a fox explores a haunted forest",
+      "turn2": "add a ghost that follows the fox"
+    },
+    {
+      "id": "planets-trivia",
+      "profile": "g4",
+      "kind": "quiz-skin",
+      "line": "a trivia game about the planets for my class",
+      "turn2": "make the questions harder"
+    },
+    {
+      "id": "big-numbers",
+      "profile": "g6",
+      "kind": "control-sim",
+      "line": "I want to make a simulation that shows how huge numbers like a googol compare to each other",
+      "turn2": "add a way to zoom out"
+    }
+  ]
+}

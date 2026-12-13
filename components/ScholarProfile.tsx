@@ -3,25 +3,27 @@
 import { useNow } from "@/hooks/useNow";
 import { withoutAppStateDefaults } from "@/shared/appStateDefaults";
 import { useState, useEffect } from "react";
-import { useQuery, useMutation, useAction } from "convex/react";
+import { useQuery, useMutation } from "convex/react";
 import { useCurrentUser } from "@/hooks/useCurrentUser";
 import { useHealthManagementAccess } from "@/hooks/useSchoolOperationsAccess";
 import { isPlatformAdminRole } from "@/convex/lib/roles";
 import {
-  MIN_TYPED_WORDS_FOR_ESTIMATE,
   READ_LEVELS,
   READ_LEVEL_LABELS,
   WRITE_MODES,
   WRITE_MODE_LABELS,
   talkLevelLabel,
-  writingEstimateText,
   type ReadLevel,
   type WriteMode,
 } from "@/convex/lib/readingLevels";
 import { api } from "@/convex/_generated/api";
 import { toaster } from "@/lib/toaster";
 import type { Id } from "@/convex/_generated/dataModel";
-import { EXTENDED_EDUCATION_LABEL } from "@/shared/scholarGroupRouting";
+import type { EnrollmentStanding } from "@/convex/lib/enrollmentStanding";
+import {
+  EXTENDED_EDUCATION_LABEL,
+  VISITOR_LABEL,
+} from "@/shared/scholarGroupRouting";
 import { serverErrorMessage } from "@/lib/serverErrorMessage";
 import { ScholarWithdrawalControl } from "./ScholarWithdrawalControl";
 import { TEACHER_ARCHIVE_COPY } from "@/shared/teacherArchive";
@@ -32,7 +34,6 @@ import {
   HStack,
   Text,
   Button,
-  IconButton,
   Textarea,
   Spinner,
   Badge,
@@ -41,7 +42,6 @@ import {
   Portal,
   Switch,
   Separator,
-  Menu,
 } from "@chakra-ui/react";
 import { Avatar } from "@/components/Avatar";
 import {
@@ -58,7 +58,6 @@ import {
   SpeakerHigh,
   Key,
   Flag,
-  DotsThree,
   Gear,
   Notebook,
   Sparkle,
@@ -118,6 +117,7 @@ import {
   type VocabularyWin,
 } from "@/components/TalkReadWriteEvidence";
 import { ScholarAppsManager } from "@/components/ScholarAppsManager";
+import { CompetencyTable } from "@/components/competency/CompetencyTable";
 import { HealthRecordStaffView } from "@/components/HealthRecordStaffView";
 import { formatRelative, formatTimeAgo } from "@/lib/relativeTime";
 
@@ -538,8 +538,6 @@ export function ScholarProfile({ scholarId, institutionScope, activeTab: control
   };
   const shouldLoadReadingLevelInsights =
     !isOperationsMode && activeTab === "map" && progressSection === "reading";
-  // Ages the estimate line ("N days ago"); a minute tick is plenty.
-  const estimateNow = useNow(60_000);
   const scholarReadingTrend = useQuery(
     api.messages.getScholarReadingTrend,
     shouldLoadReadingLevelInsights ? { scholarId: scholarId as Id<"users"> } : "skip"
@@ -561,6 +559,18 @@ export function ScholarProfile({ scholarId, institutionScope, activeTab: control
     // A's evidence and growth chart would show under B while B's loads.
     { resetKey: scholarId },
   );
+  // Reading and writing competencies against Common Core (the table above the
+  // tutor card). Same minute-rounded clock (T11), held across the minute tick.
+  const competencies = useSmoothedQuery(
+    api.competencyScores.forScholar,
+    shouldLoadReadingLevelInsights
+      ? { scholarId: scholarId as Id<"users">, framework: "humanities", asOfMs: minuteNow }
+      : "skip",
+    { resetKey: scholarId },
+  );
+  const requestCompetencyScore = useMutation(api.competencyScores.requestScore);
+  const setCompetencyOverride = useMutation(api.competencyScores.setOverride);
+  const setCompetencyRating = useMutation(api.competencyScores.setRating);
   const adminUpdateScholarProfile = useMutation(api.users.adminUpdateScholarProfile);
   const institutions = useQuery(api.institutions.list, {}) ?? [];
   const setScholarInstitution = useMutation(api.institutions.setScholarInstitution);
@@ -575,7 +585,6 @@ export function ScholarProfile({ scholarId, institutionScope, activeTab: control
   const updateReadLevel = useMutation(api.scholars.updateReadLevel);
   const updateWriteMode = useMutation(api.scholars.updateWriteMode);
   const updateAudioSettings = useMutation(api.scholars.updateAudioSettings);
-  const runAIAnalysis = useAction(api.readingLevelAnalysis.analyzeReadingLevelAI);
   const addObservation = useMutation(api.observations.add);
   const removeObservation = useMutation(api.observations.remove);
   const setObservationType = useMutation(api.observations.setType);
@@ -585,6 +594,7 @@ export function ScholarProfile({ scholarId, institutionScope, activeTab: control
   };
 
   const isLoading = profile === undefined;
+  const scholarFirstName = (scholar?.name ?? "").trim().split(/\s+/)[0];
   const vocabularyWinItems: VocabularyWin[] = scholarReadingTrend?.vocabularyWins ?? [];
   const scholarPortfolioSamples: ScannedSample[] = scholarReadingTrend?.portfolioSamples ?? [];
 
@@ -593,7 +603,6 @@ export function ScholarProfile({ scholarId, institutionScope, activeTab: control
   const [awardBadgeOpen, setAwardBadgeOpen] = useState(false);
   // A report/file add intent forwarded to the Documents tab's modals.
   const [docsOpenAdd, setDocsOpenAdd] = useState<"report" | "file" | null>(null);
-  const [aiLoading, setAiLoading] = useState(false);
   const [newObservation, setNewObservation] = useState({
     type: "praise" as ObservationType,
     note: "",
@@ -645,9 +654,8 @@ export function ScholarProfile({ scholarId, institutionScope, activeTab: control
   const [savingInstitution, setSavingInstitution] = useState(false);
   // The picked-but-not-yet-confirmed standing, so the select doesn't snap back
   // to the query value for the duration of the save round-trip.
-  const [pendingStanding, setPendingStanding] = useState<
-    "enrolled" | "program_guest" | null
-  >(null);
+  const [pendingStanding, setPendingStanding] =
+    useState<EnrollmentStanding | null>(null);
 
   const handleSaveDetails = async () => {
     const username = detailsUsername?.trim() ?? "";
@@ -719,27 +727,6 @@ export function ScholarProfile({ scholarId, institutionScope, activeTab: control
       console.error("Error updating write mode:", error);
     } finally {
       setIsSavingReadingLevel(false);
-    }
-  };
-
-  useEffect(() => {
-    // eslint-disable-next-line react-hooks/set-state-in-effect -- intentional reset of analysis state when scholar changes
-    setAiLoading(false);
-  }, [scholarId]);
-
-  const handleAIRerun = async () => {
-    setAiLoading(true);
-    try {
-      const result = await runAIAnalysis({ scholarId: scholarId as Id<"users"> });
-      // null = below the typed-word floor (or no usable answer): say so rather
-      // than leave the click looking like it did nothing.
-      if (!result) {
-        toaster.info({
-          title: `Not enough typed writing in the last 30 days (needs ${MIN_TYPED_WORDS_FOR_ESTIMATE} words)`,
-        });
-      }
-    } finally {
-      setAiLoading(false);
     }
   };
 
@@ -1064,10 +1051,35 @@ export function ScholarProfile({ scholarId, institutionScope, activeTab: control
                 )}
                 {progressSection === "connections" && <SignalsTab scholarId={scholarId} />}
                 {progressSection === "reading" && !isOperationsMode && (
+              <>
+              <Box mb={4}>
+                <CompetencyTable
+                  key={scholarId}
+                  data={competencies}
+                  firstName={scholarFirstName || "This scholar"}
+                  fullName={scholar?.name ?? "This scholar"}
+                  onSeedAide={aide ? (text) => aide.seedComposer(text) : undefined}
+                  onRequestScore={() =>
+                    requestCompetencyScore({ scholarId: scholarId as Id<"users">, framework: "humanities" })
+                  }
+                  onSetOverride={async (scoreId, level, note) => {
+                    await setCompetencyOverride({ scoreId, level, note });
+                  }}
+                  onSetRating={async (competency, rating, note) => {
+                    await setCompetencyRating({
+                      scholarId: scholarId as Id<"users">,
+                      framework: "humanities",
+                      competency,
+                      rating,
+                      note,
+                    });
+                  }}
+                />
+              </Box>
               <Surface p={5}>
                 <CardHeading
                   icon={<BookOpenText />}
-                  title="Talk, read and write"
+                  title={`How the tutor talks with ${scholarFirstName || "this scholar"}`}
                   hint={"how the tutor talks, reads and listens"}
                   action={isSavingReadingLevel ? <Spinner size="xs" color="violet.500" /> : undefined}
                 />
@@ -1149,41 +1161,10 @@ export function ScholarProfile({ scholarId, institutionScope, activeTab: control
                       ))}
                     </FieldSelect>
                   </Box>
-                  <Box py={1.5} borderTop="1px solid" borderColor="gray.100">
-                    {!aiLoading && (
-                      <Menu.Root positioning={{ placement: "bottom-end" }}>
-                        <Menu.Trigger asChild>
-                          <IconButton aria-label="Writing estimate actions" variant="ghost" size="2xs" color="charcoal.300" _hover={{ color: "charcoal.500" }}>
-                            <DotsThree />
-                          </IconButton>
-                        </Menu.Trigger>
-                        <Menu.Positioner>
-                          <Menu.Content minW="170px">
-                            <Menu.Item value="rerun" cursor="pointer" onClick={handleAIRerun}>
-                              {scholar?.readingLevelSuggestion ? "Re-analyze typed writing" : "Analyze typed writing"}
-                            </Menu.Item>
-                          </Menu.Content>
-                        </Menu.Positioner>
-                      </Menu.Root>
-                    )}
-                  </Box>
-                  {/* Spoken share + the writing estimate — information, never
-                      a setting (TRA-513): nothing here can promote the
-                      estimate into the talk level. */}
+                  <Box py={1.5} borderTop="1px solid" borderColor="gray.100" />
+                  {/* Spoken share — information, never a setting (TRA-513). */}
                   <Box gridColumn="1 / -1" pb={2}>
-                    {aiLoading ? (
-                      <Spinner size="xs" color="violet.500" />
-                    ) : (
-                      <WriteEvidence
-                        evidence={levelEvidence}
-                        writingEstimate={writingEstimateText(
-                          scholar?.readingLevelSuggestion ?? null,
-                          scholar?.readingLevelSuggestionWords ?? null,
-                          scholar?.readingLevelSuggestionAt ?? null,
-                          estimateNow,
-                        )}
-                      />
-                    )}
+                    <WriteEvidence evidence={levelEvidence} />
                   </Box>
                 </Box>
 
@@ -1191,6 +1172,7 @@ export function ScholarProfile({ scholarId, institutionScope, activeTab: control
                   <LevelsGrowthChart evidence={levelEvidence} scans={scholarPortfolioSamples} />
                 )}
               </Surface>
+              </>
             )}
             {/* Reading-ramp grapheme inventory — read level listener or
                 beginner (§10; TRA-504: a beginner's "your turn" line is built
@@ -1927,7 +1909,7 @@ export function ScholarProfile({ scholarId, institutionScope, activeTab: control
                     disabled={pendingStanding !== null}
                     onChange={async (v) => {
                       if (!v || v === (scholar?.enrollmentStanding ?? "enrolled")) return;
-                      const next = v as "enrolled" | "program_guest";
+                      const next = v as EnrollmentStanding;
                       setPendingStanding(next);
                       try {
                         await setScholarEnrollmentStanding({
@@ -1946,9 +1928,10 @@ export function ScholarProfile({ scholarId, institutionScope, activeTab: control
                   >
                     <option value="enrolled">Enrolled</option>
                     <option value="program_guest">{EXTENDED_EDUCATION_LABEL}</option>
+                    <option value="visitor">{VISITOR_LABEL}</option>
                   </FieldSelect>
                   <Text fontSize="2xs" color="charcoal.300" fontFamily="body" mt={1}>
-                    {EXTENDED_EDUCATION_LABEL} scholars stay out of enrolled-only rosters and school workflows. Admin-only.
+                    {EXTENDED_EDUCATION_LABEL} scholars stay out of enrolled-only rosters and school workflows. A visitor (for example, a discovery visit) keeps their class for the day but is left out of staff roundups, write-ups and family sharing. Admin-only.
                   </Text>
                 </Box>
                 )}

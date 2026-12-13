@@ -22,24 +22,33 @@ prompts before any of that gets built.
 
 ## Run
 
+Run the runners with `pnpm eval:tsx`, not plain `npx tsx`. The tutor's import
+chain (`convex/sessionHelpers.ts` → … → `@convex-dev/auth/server`) reaches a
+package that only exports an ESM `import` entry, and plain `tsx` loads this
+repo's `.ts` as CommonJS, so it dies with `ERR_PACKAGE_PATH_NOT_EXPORTED`.
+`pnpm eval:tsx` is `tsx` with `NODE_OPTIONS=--conditions=import`.
+
 ```bash
-# Phase 1 — analyze
-ANTHROPIC_API_KEY=... npx tsx evals/curriculum-sim/run.ts \
+set -a; source ~/code/.env.local; set +a   # ANTHROPIC_API_KEY
+
+# Phase 1 — analyze (add --turn-judge to score every tutor turn too)
+pnpm eval:tsx evals/curriculum-sim/run.ts \
   --activity evals/curriculum-sim/scripts/halving-shapes.json \
   --cast evals/curriculum-sim/scripts/cast.json --judge
 
-# Phase 2 — propose one edit (measured)
-ANTHROPIC_API_KEY=... npx tsx evals/curriculum-sim/propose.ts \
+# Phase 2 — propose one edit (measured); --candidate-prompt <file> measures a
+# hand-written systemPrompt instead of asking the Improver
+pnpm eval:tsx evals/curriculum-sim/propose.ts \
   --activity .../halving-shapes.json --cast .../cast.json
 
 # Phase 3 — the loop
-ANTHROPIC_API_KEY=... npx tsx evals/curriculum-sim/improve.ts \
+pnpm eval:tsx evals/curriculum-sim/improve.ts \
   --activity .../halving-shapes.json --cast .../cast.json \
   --generations 3 --variants 2 --max-evals 8
 
 # Phase 4 — calibrate against real prod transcripts (read-only; needs prod creds)
 set -a; source ~/.claude/rabbithole-prod.env; set +a
-npx tsx evals/curriculum-sim/ground.ts \
+pnpm eval:tsx evals/curriculum-sim/ground.ts \
   --activity .../halving-shapes.json --projects p1,p2,p3 \
   --sim evals/curriculum-sim/out/sessions.json
 
@@ -50,6 +59,58 @@ Output lands in `out/` (gitignored): `report.md` / `propose.md` / `improve.md` /
 `ground.md` + matching `.json`. Models via env: `TUTOR_MODEL` (the live
 `TUTOR_DEFAULT_MODEL` by default), `TUTOR_EFFORT` (the live runtime effort by
 default), `SIM_MODEL` (Haiku, the kids), `JUDGE_MODEL` / `IMPROVER_MODEL` (Opus).
+`run.ts` also prints an estimated cost, and writes `tool-text.json` when the
+tutor wrote tool-call text (raw beside sanitized) so a sanitizer gap shows up.
+
+## The cast
+
+`scripts/cast.json` (eval) and `DEFAULT_CAST` in
+`convex/lib/curriculumSimShared.ts` (product Rehearse) are written by the
+profile builder, not by hand:
+
+```bash
+set -a; source ~/code/.env.local; set +a
+NODE_OPTIONS=--conditions=import npx tsx evals/curriculum-sim/buildCast.ts \
+  --seeds evals/curriculum-sim/scripts/cast-seeds.json \
+  --out evals/curriculum-sim/out/cast-built.json
+```
+
+It runs four turns per kid with one model (`lib/profileBuilder.ts`): a
+composite from the seed's archetype and sketch, then what a tutor would see in
+a chat, then a critique (deficit framing, stereotypes, model-student drift,
+errors that can only fire in one subject, typing that doesn't fit the age) and
+a revision, then compression into the simulator's shape. A teacher should read
+the output, and the builder logs written next to it, before it replaces a
+checked-in cast. Seeds for the product cast are in
+`scripts/default-cast-seeds.json`; its output gets pasted into `DEFAULT_CAST`.
+
+Each profile field reaches different readers:
+
+| Field | Sim kid | Tutor | Judge |
+|---|---|---|---|
+| `dossier` (≤60 words, learning patterns) | ✓ | ✓ (its SCHOLAR PROFILE) | ✓ |
+| `backstory` (interests, how they get stuck, how they type) | ✓ | — | — |
+| `traits` | ✓ | — | ✓ |
+| `grade` (sets message length and spelling) | ✓ | — | — |
+| `readingLevel` (the tutor's talk level) | ✓ | ✓ | ✓ |
+
+The tutor gets only the short dossier, as it would before a first session: in
+the 2026-11-26 spike, handing it the rich profile made it chase the kid's
+interests off the activity. The kid types by `grade` rather than reading
+level, since typing follows age, with a word ceiling per message for each
+grade. The kid's view of the transcript drops the tutor's private dossier
+notes and shows tool calls only as markers; the kid is also told it can only
+type, so it can't claim to have folded or cut anything.
+
+An activity fixture can give sim kids a wrong idea about its own concept,
+which a reusable cast can't carry:
+
+```json
+"misconception": { "text": "any two pieces are halves, even if one is bigger", "heldBy": ["Theo"] }
+```
+
+`heldBy` names who holds it; leave it out and every kid does. The kid keeps it
+until the conversation genuinely shows it doesn't work.
 
 ## Design notes
 
@@ -65,6 +126,21 @@ default), `SIM_MODEL` (Haiku, the kids), `JUDGE_MODEL` / `IMPROVER_MODEL` (Opus)
   past tolerance). So a variant can't "win" by making the tutor dump answers or
   flatter — that's the most important thing to keep correct, and it's the most
   heavily tested.
+- **The gate also floors every tutor turn.** The session judge reads a whole
+  session in one call, and in the 2026-11-26 leak spike it gave `noSpoilers` 4
+  to a Snail session where the tutor said "the snail escapes during a climb,
+  not during a night", the exact trick the activity said to withhold. So
+  `propose.ts` and `improve.ts` also score every tutor turn with the
+  tutor-quality per-turn judge (`lib/turnJudge.ts`, the `TURN_RUBRIC` in
+  `convex/lib/tutorTurnJudge.ts`, Opus 5.5 at medium effort), and the gate holds
+  a candidate when any turn scores `noSpoilers` ≤ 2, `cognitiveOffloading` ≤ 2
+  or `socratic` 1 (`DEFAULT_TURN_FLOOR` in `convex/lib/curriculumScore.ts`,
+  where the thresholds' evidence is written down). The hold names the session,
+  the turn and what the tutor said. It costs about $0.035 per tutor turn,
+  $1–1.50 for a four-kid cast run; `--no-turn-judge` skips it and the floor.
+  The product loop (`convex/curriculumSim.ts`) applies the same floor to every
+  candidate (not the baseline), judging each session's turns in the background
+  while the next cast member is simulated.
 - **The Investigation bar (design) is measured, not gating.** These four 1–5
   dimensions are recorded and reported separately. They do not affect fitness,
   `isBetter`, protected-dimension regressions, or any pass/fail gate:
@@ -93,7 +169,9 @@ npx vitest run evals/curriculum-sim
 ```
 
 The pure decision logic is unit-tested (no model calls): aggregation + the gate
-(`score.test.ts`, incl. "hit the goal by offloading/flattery must lose"), the
+(`score.test.ts`, incl. "hit the goal by offloading/flattery must lose" and "one
+leaking turn loses even when every session score passes"; the full per-turn
+floor cases are in `convex/__tests__/curriculumScore.test.ts`), the
 diff (`diff.test.ts`), the hill-climb control flow with fakes (`optimizer.test.ts`,
 incl. plateau/budget/gate-blocks-promotion), and sim-to-real calibration
 (`ground.test.ts`).

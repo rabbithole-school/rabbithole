@@ -31,7 +31,11 @@ import {
 } from "./lib/formInstitutionGate";
 import { resolveInstitutionLens } from "./lib/institutionLens";
 import { isPlatformAdminRole } from "./lib/roles";
-import { ENROLLMENT_STANDINGS, isWithdrawn } from "./lib/enrollmentStanding";
+import {
+  ENROLLMENT_STANDINGS,
+  isVisitor,
+  isWithdrawn,
+} from "./lib/enrollmentStanding";
 import {
   hasHealthAccessAtInstitution,
   healthInstitutionIds,
@@ -964,8 +968,13 @@ export const listHealthScholarsForStaff = authedQuery({
       .collect();
     // The picker lists current scholars; a withdrawn scholar's record stays
     // reachable through requireStaffScholarAccess (staffScholarCandidates).
+    // A visitor is not one of the school's scholars and has no health record
+    // to keep, so the health dashboard leaves them out.
     return users
-      .filter((user) => user.role === "scholar" && !isWithdrawn(user))
+      .filter(
+        (user) =>
+          user.role === "scholar" && !isWithdrawn(user) && !isVisitor(user),
+      )
       .map((user) => ({
         id: user._id,
         name: user.name ?? user.username ?? "Scholar",

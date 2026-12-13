@@ -1,6 +1,7 @@
 import { memo, useEffect, useRef, useState, type ReactNode } from "react";
-import { Animated, Pressable, StyleSheet, Text, useAnimatedValue, View } from "react-native";
+import { Animated, Pressable, StyleSheet, Text, View } from "react-native";
 import Svg, { Path } from "react-native-svg";
+import { useStableAnimatedValue } from "./useStableAnimatedValue";
 
 import { useMathKeypadTheme, type MathKeypadTheme, type MathKeypadThemeOverride } from "../theme";
 import { itemSlots } from "../model/expressionTemplate";
@@ -121,7 +122,7 @@ function isOperatorToken(item: Item | undefined): boolean {
 
 /** The blinking insertion bar, sized to the local font. */
 function Caret({ fontSize, color }: { fontSize: number; color: string }) {
-  const opacity = useAnimatedValue(1);
+  const opacity = useStableAnimatedValue(1);
   useEffect(() => {
     const loop = Animated.loop(
       Animated.sequence([

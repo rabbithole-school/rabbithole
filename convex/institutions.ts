@@ -721,8 +721,8 @@ export const currentDayForScholar = authedQuery({
 
 /**
  * Resolve an institution's prompt-identity profile from its id, for the ADULT
- * aide surfaces (curriculum bot, teacher aide, parent chat, Slack, end-of-day
- * check-in) that resolve an institution id up front and then need to render its
+ * aide surfaces (curriculum bot, teacher aide, parent chat, Slack) that
+ * resolve an institution id up front and then need to render its
  * name/location/clock strings. A missing id or institution → the configured
  * primary default (byte-identical to the pre-parameterization prompts). See
  * lib/institutionPromptProfile.ts.

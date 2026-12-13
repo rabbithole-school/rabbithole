@@ -254,7 +254,7 @@ describe("every writer stores the folded shape", () => {
       parent: { kind: "lesson", lessonId },
       title: "Gecko climb",
       kind: "vibecode",
-      editAccess: "afterCompletion",
+      editAccess: "never",
     });
     expect(upserted.kind).toBe("vibecode"); // effective kind reported back
     expectFoldedApp(await read(t, upserted.activityId));

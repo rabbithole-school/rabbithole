@@ -19,6 +19,7 @@ import { api } from "@/lib/convex";
 import { useSmoothedQuery } from "@/hooks/useSmoothedQuery";
 import { fonts, useColors } from "@/theme";
 import {
+  comingUpClock,
   formatStartTime,
   type ComingUpDayGroup,
   type ComingUpEntry,
@@ -98,19 +99,25 @@ export function ComingUpCard({
 } = {}) {
   const colors = useColors();
   const styles = useMemo(() => makeStyles(colors), [colors]);
-  // A minute-rounded clock re-arms the reactive query across institution-local
-  // midnight (and as the horizon rolls) without inventing a day key.
+  // A minute-rounded clock that only moves once the server's `rollsAt` (the
+  // next institution-local midnight) passes, so the query runs again for the
+  // new day without inventing a day key (see `comingUpClock`). It used to move
+  // every minute, and each move was a fresh server run that could fail.
   const [now, setNow] = useState(() => floorToMinute(Date.now()));
-  useEffect(() => {
-    const id = setInterval(() => setNow(floorToMinute(Date.now())), MINUTE_MS);
-    return () => clearInterval(id);
-  }, []);
-  // Smoothed so each minute's re-subscription keeps the card on screen instead
+  // Smoothed so the midnight re-subscription keeps the card on screen instead
   // of dropping to `undefined` and vanishing for a round-trip.
   const result = useSmoothedQuery(api.assignments.comingUpForSelf, {
     now,
     includeWebActivities: true,
   });
+  const rollsAt = result?.rollsAt;
+  useEffect(() => {
+    const id = setInterval(
+      () => setNow((current) => comingUpClock(current, rollsAt, Date.now())),
+      MINUTE_MS,
+    );
+    return () => clearInterval(id);
+  }, [rollsAt]);
 
   if (result === undefined) return null;
   const { groups, timeZone, dayKey } = result;

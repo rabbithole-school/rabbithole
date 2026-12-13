@@ -127,6 +127,24 @@ const SKILL_DIRECTIVES: Record<string, string> = {
     `- Write "answer" as "a/b" (e.g. "3/4"); "solutionExpression" is the division "a / b".`,
 };
 
+// Which model writes which content. A live eval (2026-12-12) ran these generators
+// on Haiku 4.5, Sonnet 5.5 and Opus 5.5 with the same prompts:
+// - Word problems: Haiku stored 24 of 32 (a whole GCF batch failed its own
+//   check, and one stored answer was wrong); Opus 5.5 stored 32 of 32, all
+//   correct and on skill. They are made in the background, so Opus's ~35 s per
+//   batch keeps no one waiting.
+// - "Show me another": a scholar waits for it. Haiku's steps worked a different
+//   problem from the stated one in 2 of 15 taps; Sonnet 5.5 in 0 of 15, at
+//   Haiku's speed (3.1 s median against Opus's 8.2 s).
+// Both 5.5 models refuse a forced `tool_choice` and always think, so these
+// calls use `auto`, an explicit effort, and room for thinking in max_tokens.
+const WORD_PROBLEM_MODEL = MODELS.OPUS_5_5;
+const WORD_PROBLEM_EFFORT = "high" as const;
+const WORKED_EXAMPLE_MODEL = MODELS.SONNET_5_5;
+const WORKED_EXAMPLE_EFFORT = "medium" as const;
+/** Thinking bills against max_tokens on the 5.5 models. */
+const THINKING_MAX_TOKENS = 16000;
+
 export const generateVerifiedItems = internalAction({
   args: { skillKey: v.string(), count: v.optional(v.number()), replace: v.optional(v.boolean()) },
   handler: async (
@@ -168,15 +186,16 @@ export const generateVerifiedItems = internalAction({
       (SKILL_DIRECTIVES[args.skillKey] ?? "");
 
     const response = await anthropic.messages.create({
-      model: MODELS.HAIKU,
-      max_tokens: 2048,
+      model: WORD_PROBLEM_MODEL,
+      max_tokens: THINKING_MAX_TOKENS,
+      output_config: { effort: WORD_PROBLEM_EFFORT },
       tools: [GEN_TOOL],
-      tool_choice: { type: "tool", name: "emit_problems" },
+      tool_choice: { type: "auto" },
       messages: [{ role: "user", content: prompt }],
     });
     await recordAnthropicUsage(ctx, {
       source: "practice-gen",
-      model: MODELS.HAIKU,
+      model: WORD_PROBLEM_MODEL,
       usage: response.usage,
     });
 
@@ -215,7 +234,7 @@ export const generateVerifiedItems = internalAction({
           answerType: p.candidate.answerType,
           answerCanonical,
           verifierKind: "arithmetic",
-          model: MODELS.HAIKU,
+          model: WORD_PROBLEM_MODEL,
           ...(revealLine ? { revealLine } : {}),
           ...(answerUnit ? { answerUnit } : {}),
         };
@@ -468,22 +487,26 @@ export const generateInstructionContent = internalAction({
   },
 });
 
-const WORKED_EXAMPLE_TOOL = {
+// Field ORDER is load-bearing: the model writes tool input in schema order. With
+// `steps` first it worked one problem, then wrote a "new" examplePrompt to obey
+// the avoid rule, and the two disagreed in 7 of 30 live examples (2026-12-12).
+// Question first, then the steps that work it: 0 of 30.
+export const WORKED_EXAMPLE_TOOL = {
   name: "emit_worked_example",
   description: "Return ONE fresh worked example that teaches the given move.",
   input_schema: {
     type: "object" as const,
     properties: {
       strategyLabel: { type: "string", description: "Names the move (<= 60 chars)." },
+      examplePrompt: { type: "string", description: "A NEW example problem, different from any avoided one." },
       steps: {
         type: "array",
         items: { type: "string" },
         description: "2-5 short steps that work the example, each <= 200 chars.",
       },
-      examplePrompt: { type: "string", description: "A NEW example problem, different from any avoided one." },
       exampleAnswer: { type: "string", description: "Its answer, derivable from the steps." },
     },
-    required: ["strategyLabel", "steps", "examplePrompt", "exampleAnswer"],
+    required: ["strategyLabel", "examplePrompt", "steps", "exampleAnswer"],
   },
 };
 
@@ -501,6 +524,21 @@ type ExampleGenContext = {
 export const MAX_AVOID_PROMPTS = 20;
 export const MAX_AVOID_PROMPT_CHARS = 300;
 
+/**
+ * True when the steps use every number the example's question states. A worked
+ * example whose steps never mention one of its question's numbers is working a
+ * different problem (e.g. "factors of 18" with steps about 20), which the shared
+ * `verifyInstructionContent` gate does not check. 0 and 1 are skipped: steps
+ * often write them as words or leave them out ("1 × 20" is a factor pair, not
+ * one of the question's numbers).
+ */
+export function stepsUseExampleNumbers(example: { examplePrompt: string; steps: string[] }): boolean {
+  const stepNumbers = new Set(extractNumbers(example.steps.join(" ")));
+  return extractNumbers(example.examplePrompt)
+    .filter((n) => n >= 2)
+    .every((n) => stepNumbers.has(n));
+}
+
 export function sanitizeAvoidPrompts(avoidPrompts: string[]): string[] {
   const sanitized: string[] = [];
   for (const prompt of avoidPrompts) {
@@ -515,8 +553,9 @@ export function sanitizeAvoidPrompts(avoidPrompts: string[]): string[] {
 /**
  * Core: generate ONE fresh worked example that teaches `genCtx.move`, avoiding
  * `avoidPrompts`, and return it only if it passes the deterministic
- * `verifyInstructionContent` gate (up to 3 tries). Returns null if every
- * candidate fails the gate or just repeats an avoided prompt. Records usage.
+ * `verifyInstructionContent` gate (up to 3 tries) and its steps use the
+ * question's numbers (`stepsUseExampleNumbers`). Returns null if every
+ * candidate fails, or just repeats an avoided prompt. Records usage.
  * Never stores anything — the result is transient by design. Live model calls.
  */
 async function generateVerifiedWorkedExample(
@@ -534,7 +573,7 @@ async function generateVerifiedWorkedExample(
     `Write ONE fresh WORKED example that teaches the move "${genCtx.move}" ` +
     `(strand "${genCtx.strand}" in ${genCtx.domain}) to ${genCtx.gradePhrase}.\n\n` +
     `Rules:\n` +
-    `- Name the move (strategyLabel), give 2-5 short steps, and a NEW examplePrompt with its exampleAnswer.\n` +
+    `- Name the move (strategyLabel), write a NEW examplePrompt, then 2-5 short steps that work THAT examplePrompt with its own numbers, then its exampleAnswer.\n` +
     `- The answer must be derivable from its OWN steps and numbers. Never reference an outside problem.\n` +
     `- Teach the METHOD; do not just assert an answer. No phrases like "the answer is".\n` +
     `- Keep the numbers grade-appropriate for this move.\n` +
@@ -546,15 +585,16 @@ async function generateVerifiedWorkedExample(
 
   for (let attempt = 0; attempt < 3; attempt++) {
     const response = await anthropic.messages.create({
-      model: MODELS.HAIKU,
-      max_tokens: 1024,
+      model: WORKED_EXAMPLE_MODEL,
+      max_tokens: THINKING_MAX_TOKENS,
+      output_config: { effort: WORKED_EXAMPLE_EFFORT },
       tools: [WORKED_EXAMPLE_TOOL],
-      tool_choice: { type: "tool", name: "emit_worked_example" },
+      tool_choice: { type: "auto" },
       messages: [{ role: "user", content: prompt }],
     });
     await recordAnthropicUsage(ctx, {
       source: "practice-gen",
-      model: MODELS.HAIKU,
+      model: WORKED_EXAMPLE_MODEL,
       usage: response.usage,
       institutionId,
     });
@@ -574,6 +614,8 @@ async function generateVerifiedWorkedExample(
       (p) => p.toLowerCase() === candidate.examplePrompt.trim().toLowerCase(),
     );
     if (repeated) continue;
+    // Reject one whose steps work a different problem than its question states.
+    if (!stepsUseExampleNumbers(candidate)) continue;
 
     const verdict = verifyInstructionContent({ title: genCtx.title, atoms: [candidate] });
     if (verdict.status === "passed") return candidate;

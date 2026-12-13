@@ -111,6 +111,16 @@ async function applyMerge(
       await ctx.db.patch(attachment._id, { portfolioItemId: keep._id });
     }
   }
+  // Both copies share one visibility (prepareMerge checks), so a teacher's
+  // hand-set choice on either one carries to the kept row and survives a
+  // later refile (`staffOnlyWasChosen`).
+  const familyVisibilitySetAt = Math.max(
+    keep.familyVisibilitySetAt ?? 0,
+    remove.familyVisibilitySetAt ?? 0,
+  );
+  if (familyVisibilitySetAt > (keep.familyVisibilitySetAt ?? 0)) {
+    await ctx.db.patch(keep._id, { familyVisibilitySetAt });
+  }
   await deletePortfolioItem(ctx, remove, dismissal);
   await reconcilePortfolioMaterialization(ctx, keep._id);
 }

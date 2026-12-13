@@ -1,10 +1,13 @@
 // Pure resolution logic for inbox/portfolio items. An item has TWO fields a
-// human (or the AI) must resolve before it's fully filed:
+// human (or the AI) can resolve:
 //   - scholar    (matchStatus + scholarId)
 //   - assignment (assignmentStatus + assignmentId)
-// It only counts as "Processed" when BOTH are resolved; otherwise it's "To
-// Review". Kept pure so the bucket logic is unit-testable and shared between
-// the scanner-feed query and any other surface.
+// Only the scholar is required: a scan tagged with a scholar and no
+// assignment is a finished state (Andy, 2026-12-10), so the upload queue's
+// "To review" list and badge hold only scans with no scholar. "Filed" in the
+// sticky, content-gating sense (`isProcessed`, `hasBeenFiled`) still means
+// both fields are resolved. Kept pure so the bucket logic is unit-testable
+// and shared between the scanner-feed query and any other surface.
 
 export interface ResolvableItem {
   matchStatus: "unmatched" | "ambiguous" | "matched" | "confirmed";
@@ -48,9 +51,13 @@ export function hasBeenFiled(
   return item.firstFiledAt != null || isProcessed(item);
 }
 
-/** Needs a human to fill in scholar and/or assignment. */
+/**
+ * Needs a human to say whose work it is. An open assignment doesn't count:
+ * staff can still file one from the Filed list, but it doesn't wait in the
+ * queue or the badge.
+ */
 export function needsReview(item: ResolvableItem): boolean {
-  return !isProcessed(item);
+  return !scholarResolved(item);
 }
 
 /** Which fields are still open — drives what pickers the review row shows. */
@@ -82,4 +89,32 @@ export function resolveAssignment(
   if (!a) return { assignmentStatus: "unresolved" };
   if (!a.scholarIds.includes(scholarId)) return { assignmentStatus: "unresolved" };
   return { assignmentId: guessId, assignmentStatus: "matched" };
+}
+
+/**
+ * Whether an item's staff-only setting is a teacher's choice rather than a
+ * default. A scan waits staff-only until a teacher files it; filing it, to an
+ * assignment or to "No assignment", shares it with the families of its
+ * scholars (Andy, 2026-12-02: a scan with no assignment may be shared and
+ * shown in the portfolio). Staff-only was chosen when a teacher set it with
+ * the share button (`familyVisibilitySetAt`), or, on rows from before that
+ * stamp, when the item has an assignment: filing to an assignment always
+ * shared, so staff-only there was set by hand. A refile keeps a choice.
+ */
+export function staffOnlyWasChosen(item: {
+  familyVisibility?: "staff_only" | "attributed_families" | null;
+  familyVisibilitySetAt?: number | null;
+  assignmentId?: unknown | null;
+}): boolean {
+  if (item.familyVisibility !== "staff_only") return false;
+  return item.familyVisibilitySetAt != null || item.assignmentId != null;
+}
+
+/**
+ * Sources a teacher curates by hand: capture-station builds and
+ * decibel-meter talks start staff-only on purpose. Filing one as
+ * "No assignment" leaves its family sharing as it was.
+ */
+export function isHandCuratedSource(source: string | null | undefined): boolean {
+  return source === "capture_station" || source === "decibel_meter";
 }

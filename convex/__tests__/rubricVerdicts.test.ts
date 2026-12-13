@@ -119,6 +119,18 @@ describe("applyCheckResult persists per-criterion verdicts", () => {
       { criterionId: "length", level: "half", note: "borderline" },
       { criterionId: "specificity", level: "not", note: "missing" },
     ]);
+
+    // The mastery note it wrote is queued for the science tagger, so
+    // handed-in work reaches Skills › Science.
+    const note = await t.run((ctx) =>
+      ctx.db
+        .query("masteryObservations")
+        .withIndex("by_session", (q) => q.eq("sessionId", sessionId))
+        .unique(),
+    );
+    const scheduled = await t.run((ctx) => ctx.db.system.query("_scheduled_functions").collect());
+    const tagging = scheduled.filter((job) => job.name.includes("standardsMapper"));
+    expect(tagging.map((job) => job.args[0])).toEqual([{ scholarId, observationIds: [note!._id] }]);
   });
 
   test("overall=full records diagnostics without completing the activity", async () => {

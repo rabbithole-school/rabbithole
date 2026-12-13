@@ -3,7 +3,6 @@ import { internalMutation } from "./_generated/server";
 import { authedQuery } from "./lib/customFunctions";
 import { requireTeacherOrSelf } from "./lib/auth";
 import { requireActiveScholarAccess } from "./lib/access";
-import { pcmDimensionValidator } from "./lib/pcm";
 import type { Doc } from "./_generated/dataModel";
 
 /** Identity of a connection within a session: its domains, order- and case-free. */
@@ -33,7 +32,6 @@ export const record = internalMutation({
     description: v.string(),
     studentInitiated: v.boolean(),
     transcriptExcerpt: v.optional(v.string()),
-    pcmDimension: v.optional(pcmDimensionValidator),
   },
   handler: async (ctx, args) => {
     if (args.domains.length < 2) return null;
@@ -65,7 +63,6 @@ export const record = internalMutation({
         description: args.description,
         studentInitiated: args.studentInitiated,
         transcriptExcerpt: args.transcriptExcerpt,
-        pcmDimension: args.pcmDimension,
       });
       for (const duplicate of duplicates) await ctx.db.delete(duplicate._id);
       return keep._id;
@@ -79,7 +76,6 @@ export const record = internalMutation({
       description: args.description,
       studentInitiated: args.studentInitiated,
       transcriptExcerpt: args.transcriptExcerpt,
-      pcmDimension: args.pcmDimension,
     });
   },
 });

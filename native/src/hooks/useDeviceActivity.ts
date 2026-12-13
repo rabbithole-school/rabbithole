@@ -27,6 +27,7 @@ import { useConvexAuth, useMutation } from "convex/react";
 import type { FunctionReference } from "convex/server";
 import { useEffect, useRef } from "react";
 import { AppState, type AppStateStatus } from "react-native";
+import { currentAppState } from "@/lib/appState";
 
 import { api } from "@/lib/convex";
 import { getStableDeviceId } from "@/lib/deviceIdentity";
@@ -73,7 +74,7 @@ export function useDeviceActivity() {
   const recordActivity = useMutation(
     (api as unknown as DeviceActivityApi).deviceActivity.record,
   );
-  const appStateRef = useRef<AppStateStatus>(AppState.currentState);
+  const appStateRef = useRef<AppStateStatus>(currentAppState());
   // Starts at 0 — NOT seeded from mount/foreground/sign-in. Only recordInteraction
   // (a real touch/keypress) advances it, so an unattended relaunch reads as idle.
   const lastInteractionRef = useRef<number>(0);
@@ -127,7 +128,7 @@ export function useDeviceActivity() {
       deviceActivityQueue,
       flush,
     );
-    stuckInactiveWatch.update(AppState.currentState);
+    stuckInactiveWatch.update(currentAppState());
 
     void getStableDeviceId()
       .then((resolved) => {

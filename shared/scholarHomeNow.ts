@@ -6,6 +6,10 @@ export type ScholarHomeRow = {
   // The session holds an app the scholar built (a `type: "code"` artifact —
   // the same test the teacher archive uses). Such a row also shows on Apps.
   isApp?: boolean;
+  /** An app the scholar built and sent to their teacher (scholarPlate.ts):
+   *  it shows on Apps only, never on Now, a subject tab or Archived, since
+   *  sending changes no rules. */
+  appSent?: boolean;
   /** When an open-until row's window closes (shared/openUntil.ts), else
    *  null. Optional for an older backend's rows (deploy skew). */
   openUntil?: number | null;
@@ -88,6 +92,12 @@ const ASSIGNED_ORIGINS = new Set<ScholarHomeRow["origin"]>([
   "homework",
 ]);
 
+/** Assigned work the scholar's class and subject tabs list. A sent app is
+ *  assigned work too, but it lives under Apps (`appSent`). */
+export function isAssignedHomeRow(row: ScholarHomeRow): boolean {
+  return ASSIGNED_ORIGINS.has(row.origin) && row.appSent !== true;
+}
+
 function foldedSubject(subject: string | null | undefined): string | null {
   const trimmed = subject?.trim();
   return trimmed ? trimmed.toLowerCase() : null;
@@ -117,7 +127,7 @@ export function deriveHomeTabs({
   rows: ScholarHomeRow[];
   hasApps?: boolean;
 }): { tabs: ScholarHomeTab[]; hasOther: boolean } {
-  const assignedRows = rows.filter((row) => ASSIGNED_ORIGINS.has(row.origin));
+  const assignedRows = rows.filter(isAssignedHomeRow);
   const assignedSubjects = new Set(
     assignedRows
       .map((row) => row.subject)
@@ -157,7 +167,7 @@ export function filterRowsForTab<T extends ScholarHomeRow>(
   rows: T[],
   tabKey: string,
 ): T[] {
-  const assignedRows = rows.filter((row) => ASSIGNED_ORIGINS.has(row.origin));
+  const assignedRows = rows.filter(isAssignedHomeRow);
   if (tabKey === "quests") {
     return rows.filter((row) => row.origin === "is");
   }

@@ -15,7 +15,7 @@ import { type Scholar, timeAgo } from "./types";
 // now a quiet "who's who + what are they doing right now", nothing more.
 //
 // SUBSCRIPTIONS: no per-card queries. The parent (GroupOverview) owns ONE clock
-// + ONE rosterPulse and passes practiced-today down; active-now reads the
+// + ONE practiced-today read and passes it down; active-now reads the
 // already-loaded roster feed. There is no tonight read here anymore — it lives
 // on the Homework tab.
 

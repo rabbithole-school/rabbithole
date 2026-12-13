@@ -1,0 +1,79 @@
+{
+  "_note": "Fictional teacher asks. Every scholar and group name is made up and matches fixtures.mjs. `type`: topic = names only a topic; figure_out = states what scholars should figure out; freedom = some form of 'full creative freedom'; limit = carries the teacher's own limit. `fallback` is what the scripted teacher says when a question offers no option to pick. `limit` (limit asks only) is a regex that must match a stored line for the limit to count as carried.",
+  "asks": [
+    {
+      "id": "topic-volcanoes",
+      "type": "topic",
+      "text": "can you make an app activity on volcanoes for the otters",
+      "fallback": "how pressure builds up and makes it erupt"
+    },
+    {
+      "id": "topic-moon",
+      "type": "topic",
+      "text": "make a build an app thing for tavi and wren about moon phases",
+      "fallback": "why the moon looks different every night"
+    },
+    {
+      "id": "topic-tidepools",
+      "type": "topic",
+      "text": "herons should build an app for our tide pools unit",
+      "fallback": "how the animals in the pool depend on each other"
+    },
+    {
+      "id": "topic-machines",
+      "type": "topic",
+      "text": "app activity about simple machines for the otters pls, they build it",
+      "fallback": "how a lever lets you lift more"
+    },
+    {
+      "id": "figure-foodweb",
+      "type": "figure_out",
+      "text": "make an app activity for the herons where they build a food web and figure out that taking out one species changes how many of the others there are",
+      "fallback": "that one"
+    },
+    {
+      "id": "figure-falling",
+      "type": "figure_out",
+      "text": "otters build an app about falling objects. i want them to figure out that without air a heavy thing and a light thing fall at the same speed, they all think heavy falls faster",
+      "fallback": "that one"
+    },
+    {
+      "id": "figure-erosion",
+      "type": "figure_out",
+      "text": "set up an app build for noor and ezra on erosion. they should figure out that steeper slopes and more rain wash away more soil",
+      "fallback": "that one"
+    },
+    {
+      "id": "freedom-egypt",
+      "type": "freedom",
+      "text": "make an app activity for the herons on ancient egypt, give them full creative freedom",
+      "fallback": "whatever they want honestly"
+    },
+    {
+      "id": "freedom-planet",
+      "type": "freedom",
+      "text": "otters build an app about a planet they invent. total creative freedom, they can change anything they want",
+      "fallback": "whatever they want honestly"
+    },
+    {
+      "id": "freedom-watercycle",
+      "type": "freedom",
+      "text": "app activity for pax and sunny about the water cycle. let them do whatever they want with it, its their app",
+      "fallback": "whatever they want honestly"
+    },
+    {
+      "id": "limit-castle",
+      "type": "limit",
+      "text": "herons build a castle defense app for the medieval unit. no weapons though",
+      "fallback": "how the walls and the layout protect the people inside",
+      "limit": "weapon"
+    },
+    {
+      "id": "limit-farmtown",
+      "type": "limit",
+      "text": "otters build an app about how a farm town grows. its not a game, no points or winning",
+      "fallback": "how the river and the farms decide where the town grows",
+      "limit": "not a game|no (points|scores?|winning|win)|points|scor|winning|gamif"
+    }
+  ]
+}

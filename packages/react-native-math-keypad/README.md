@@ -8,6 +8,8 @@ them on paper. No system keyboard and no WebView. It runs in Expo Go; a
 development build adds two optional iOS modules for hardware keyboards. MIT
 license.
 
+<img src="https://raw.githubusercontent.com/rabbithole-school/react-native-math-keypad/main/docs/keypad.png" alt="The keypad: a child answering 'Write 17/5 as a mixed number' has built 3 2/5 in tappable boxes above a number pad with fraction and exponent keys" width="480">
+
 **Why it exists:** React Native has no maintained math keypad that handles
 fractions and exponents, and the web math editors (MathLive, MathQuill) need
 the DOM, so in React Native they only run inside a WebView.
@@ -478,8 +480,10 @@ From the editor's design doc, each with a pending test in
 - a nesting depth limit
 
 Other gaps: the hardware-keyboard modules are iOS-only; the components have not
-been run on Android or react-native-web; and the no-towers rule and the up/down
-toggle have not been checked with children.
+been run on Android; on react-native-web they render and take taps (checked in an
+Expo web app for 0.1.1, after 0.1.0 crashed there) but have not been used by
+children; and the no-towers rule and the up/down toggle have not been checked
+with children.
 
 One more lesson from Rabbithole's own testing: in August 2026 a scripted test run
 on the web build tapped the fraction key and then typed, and the digits landed

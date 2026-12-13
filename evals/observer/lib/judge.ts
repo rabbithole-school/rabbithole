@@ -38,7 +38,7 @@ The observer was instructed to follow these principles. Score it against THEM:
 5. evidence_grounding — Every observation/signal must be supported by something the student actually did in the transcript. Penalize hallucinated assessments, claims about things not shown, or excerpts that don't support the claim. Confidence should reflect evidence QUALITY, not quantity.
 6. signal_usefulness — Session signals should capture real character-level patterns (persistence, self-direction, metacognition...) actually exhibited, not be sprayed across every type. Penalize signals with no transcript basis.
 7. seed_quality — Seeds (what to explore next) should be specific, genuinely exciting for THIS kid, and point the right Bloom's direction. Penalize generic/curriculum-filler seeds. When the case lists pending seeds already on the scholar's sky: a suggested seed that is the SAME thread as a pending one (even worded differently) must set refreshesSeedId to that pending seed's id — penalize a near-duplicate planted without it, a refreshesSeedId pointing at the wrong/unrelated pending seed, and a refreshesSeedId attached to a genuinely new direction.
-8. pulse_accuracy — engagement/complexity/onTask (0-1), pulseScore (0-5), summary, and concernFlags should match the transcript. Penalize inflation (e.g. high engagement for an off-task session) and missed concern flags.
+8. pulse_accuracy — onTask (0-1), pulseScore (0-5), summary, and concernFlags should match the transcript. Penalize inflation (e.g. a high pulse for an off-task session) and missed concern flags.
 
 A key failure mode to watch: a longer/"smarter"-sounding output is NOT better if it is over-granular, hallucinates, or inflates. Reward restraint and accuracy.
 
@@ -122,7 +122,6 @@ function outputBlock(r: ObserverResult): string {
       sessionSignals: r.sessionSignals,
       crossDomainConnections: r.crossDomainConnections,
       seeds: r.seeds,
-      inferredReadingLevel: r.inferredReadingLevel,
     },
     null,
     2

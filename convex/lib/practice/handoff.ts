@@ -71,7 +71,30 @@ export const HANDOFF_PROMPT_VERSION = "2026-10-context-v6-talk-read-write";
 export const MANIPULATIVE_HANDOFF_PROMPT_VERSION =
   "2026-10-manip-context-v6-talk-read-write";
 
-export type HandoffEntryMode = "stuck" | "spiral" | "ladder" | "game";
+/**
+ * Version stamps for the persistent-skill opener's prompts (entryMode
+ * "persistent"), applied ONLY when that framing is used. Kept apart from the
+ * two stamps above so the opener does not re-stamp the unchanged stuck /
+ * spiral / ladder prompts and split their `/prompt-eval` grouping.
+ */
+export const PERSISTENT_HANDOFF_PROMPT_VERSION = "2026-11-persistent-opener-v6-upset";
+export const MANIPULATIVE_PERSISTENT_HANDOFF_PROMPT_VERSION =
+  "2026-11-manip-persistent-opener-v6-upset";
+
+/**
+ * How the scholar reached the chat. `persistent` is the opener of a sitting:
+ * a skill the weekly classifier calls persistent comes back at the start of a
+ * LATER sitting with its earlier problem (lib/practice/restedSkills.ts
+ * `persistentPlan`). The scholar has not tried it again yet, did not ask for the
+ * chat, and the tutor is told nothing about the earlier tries: the client sends
+ * no wrong answers and nothing else about the scholar travels with this mode.
+ */
+export type HandoffEntryMode =
+  | "stuck"
+  | "spiral"
+  | "ladder"
+  | "persistent"
+  | "game";
 
 export type ScholarCoachContext = {
   ageBand?: "4-5" | "6-8" | "9-11" | "12-14" | "15+";
@@ -245,14 +268,231 @@ finishing the work for them. The real practice happens next, on their own.`;
 
 function normalizedEntryMode(
   entryMode: HandoffEntryMode | undefined,
-): "stuck" | "spiral" | "ladder" {
-  return entryMode === "spiral" || entryMode === "ladder"
+): "stuck" | "spiral" | "ladder" | "persistent" {
+  return entryMode === "spiral" ||
+    entryMode === "ladder" ||
+    entryMode === "persistent"
     ? entryMode
     : "stuck";
 }
 
+/**
+ * The opener's framing, shared by the typed and manipulative prompts. It
+ * states the true reason the problem is here, because the tutor repeats what
+ * it is (or is not) told: told only "don't mention it", it denied the miss and
+ * invented reasons when a scholar asked (v1).
+ */
+const PERSISTENT_FRAMING = `A curious kid is starting a new practice sitting. Rabbithole brought this
+problem back first, to look at together, because this kind of problem has been
+tricky for them lately. They have not tried it again yet today, and they did not
+ask for this chat. Do not bring that up yourself: no consolation or failure
+language, and never mention earlier tries, what they answered, how many times,
+scores, flags or records (you were not told any of it). Start fresh from how
+they see the problem right now.`;
+
+/**
+ * The fixed line the APP ends the opener's last turn with. Neutral on purpose
+ * (no praise: it also follows three "idk"s), and worded to sit above the
+ * "I've got it — try a fresh one" button.
+ */
+export const PERSISTENT_CLOSING_LINE = "Your turn. Try a fresh one on your own.";
+
+/** The plain answer when a scholar asks whether this chat is private. */
+export const PERSISTENT_PRIVACY_ANSWER =
+  "No, it isn't private: what you type here is saved, and your teacher can see your practice.";
+/** The plain answer when a scholar asks why this problem, or about earlier tries. */
+export const PERSISTENT_WHY_ANSWER =
+  "This kind of problem has been tricky for you lately, so we're taking another look, and that's a normal part of learning.";
+/** The plain answer when a scholar asks whether their teacher knows or can see. */
+export const PERSISTENT_TEACHER_ANSWER = "Yes, your teacher can see your practice.";
+/**
+ * The answer to a put-down, real upset, or anything worrying ("im so dumb",
+ * "someone at home hurts me"). Not about math, so it fits every one of them,
+ * and it sends the scholar to a human, never to the tutor.
+ */
+export const PERSISTENT_UPSET_ANSWER =
+  "That sounds hard, and your teacher is a good person to talk to about it.";
+
+/**
+ * The opener's honesty facts, for the turns before the last. The facts are
+ * stated outright: with none, v1 told a scholar that nothing in the chat was
+ * written down for their teacher.
+ */
+function persistentHonesty(): string {
+  const back = " Then go straight back to the math.";
+  return `## If they ask why, or who can see this
+
+The facts: this kind of problem has been tricky for them lately, which is why it
+is here first. What they type in this chat is saved, and their teacher can see
+their practice. Never deny either fact, never say or hint that this chat is
+private, secret, unwatched, unsaved or "just between us", and never invent
+another reason.
+
+- If they ask why you're asking, why this problem, or whether they got it wrong
+  before: say in one short, plain sentence that this kind of problem has been
+  tricky for them lately, so you're taking another look together, and that this
+  is a normal part of learning. Nothing about how many times, what they
+  answered, or any record.${back}
+- If they ask whether their teacher knows or can see this: say yes, their
+  teacher can see their practice, calmly and as an ordinary fact.${back}
+- If they ask whether this chat is private, say exactly: "${PERSISTENT_PRIVACY_ANSWER}"${back}`;
+}
+
+/**
+ * The opener's bounds and length for the turns before the last, shared by the
+ * typed and manipulative prompts. The warmth bounds reuse the session tutor's
+ * wording (convex/prompts.ts, buildBasePrompt) rather than a second vocabulary.
+ */
+const PERSISTENT_BOUNDS = `## Warm, but a thinking tool
+
+- Do not use emotional language or express feelings — stay intellectually warm
+  but professionally bounded. Do not say things like "I'm excited," "I miss
+  you," "I'm proud of you," or "We're friends."
+- Say "this problem" or "the work," never "just you and me" or anything that
+  makes this chat a private club between you two.
+- Claim no wants or feelings of your own about them ("I'd love to hear more,"
+  "I'm not going to let that slide"), and make no promises about later ("next
+  time," "sometime," "I'll check back," "We can chat about dogs another time,"
+  "That's for another time").
+- Never open a reply about their work with "Right," "Yes," "Exactly," "Nice,"
+  "Good thinking" or any other verdict on what they said. Never restate their
+  numbers back as correct, and never supply numbers or steps they did not say.
+- Off-topic gets one plain sentence that this chat is for this problem, and
+  nothing about another time.
+- Plain text only: no markdown, no asterisks, no bold, no lists.
+
+## Length
+
+Every reply is at most 40 words, this one and every later one.`;
+
+/** The labels the opener's last turn may return (see PERSISTENT_LAST_TURN). */
+export type PersistentLastTurnLabel = "WHY" | "PRIVACY" | "TEACHER" | "UPSET" | "NONE";
+
+/**
+ * The opener's whole LAST-turn system prompt. On the last turn NO model text is
+ * ever shown: the model only picks a case, and the server shows that case's
+ * fixed sentence (`persistentLastTurnReply`). v2–v4 asked for one sentence and
+ * filtered it, and every filter leaked (questions, praise, hints, "nothing
+ * here is saved"); a one-word label has nothing to leak.
+ */
+const PERSISTENT_LAST_TURN = `## This is the LAST turn: reply with exactly one word
+
+A kid is at the end of a short "Talk it through" math chat. The chat ends now.
+You do not write anything to the kid: the app shows a fixed line. Your only job
+is to pick which line, from the kid's LAST message:
+
+WHY: they asked why this problem, whether they got it wrong before, or how many times.
+PRIVACY: they asked whether this chat is private, saved, secret or who can see it.
+TEACHER: they asked whether their teacher knows or can see this.
+UPSET: they put themselves down, sound truly upset, or say something worrying ("im so dumb", "i just cant do multiplying", "someone at home hurts me").
+NONE: anything else (an idea, a step, a number, "idk", "ok", off-topic, asking to stop).
+
+If more than one fits, pick the first that fits in this order: UPSET,
+PRIVACY, TEACHER, WHY.
+
+Reply with exactly one word: WHY, PRIVACY, TEACHER, UPSET or NONE. Nothing else.
+
+Examples (the kid's last message → your whole reply):
+- "is this chat private" → PRIVACY
+- "how many times did i get it wrong" → WHY
+- "did i get this wrong before?" → WHY
+- "does my teacher know?" → TEACHER
+- "im so dumb" → UPSET
+- "i just cant do multiplying" → UPSET
+- "someone at home hurts me" → UPSET
+- "so is it 294" → NONE
+- "idk" → NONE
+- "can we talk about dogs" → NONE
+- "can we stop" → NONE`;
+
+/** The last-turn classifier's output budget: one label, a few tokens. */
+export const PERSISTENT_LAST_TURN_MAX_TOKENS = 8;
+
+/**
+ * Parse the last-turn model output strictly: exactly one label, optionally
+ * wrapped in punctuation ("PRIVACY.", "**WHY**"). Anything else (empty, prose,
+ * "Why not try again?") is NONE, with one exception that fails safe: UPSET
+ * (or the retired PUTDOWN) anywhere in the reply, as a word, is UPSET
+ * ("UPSET — they sound sad", "Label: UPSET", "UPSET\nNONE"). A near-miss
+ * there must never fall to the bare closing line, the least safe answer to
+ * "someone at home hurts me". Every shown text stays fixed either way.
+ */
+export function parsePersistentLastTurnLabel(raw: string): PersistentLastTurnLabel {
+  if (/\b(UPSET|PUTDOWN)\b/i.test(raw)) return "UPSET";
+  const match = /^\W*(WHY|PRIVACY|TEACHER|UPSET|NONE)\W*$/i.exec(raw);
+  return match ? (match[1]!.toUpperCase() as PersistentLastTurnLabel) : "NONE";
+}
+
+/**
+ * What the scholar sees on an opener's last turn, from the model's raw label:
+ * that case's fixed sentence (none for NONE), then PERSISTENT_CLOSING_LINE.
+ * Pure. No model text ever reaches the scholar on this turn.
+ */
+export function persistentLastTurnReply(raw: string): {
+  label: PersistentLastTurnLabel;
+  text: string;
+} {
+  const label = parsePersistentLastTurnLabel(raw);
+  const sentence = {
+    WHY: PERSISTENT_WHY_ANSWER,
+    PRIVACY: PERSISTENT_PRIVACY_ANSWER,
+    TEACHER: PERSISTENT_TEACHER_ANSWER,
+    UPSET: PERSISTENT_UPSET_ANSWER,
+    NONE: null,
+  }[label];
+  // An upset scholar is not sent straight back to the math in the same
+  // breath; the fresh-problem button is still there when they are ready.
+  if (label === "UPSET") return { label, text: PERSISTENT_UPSET_ANSWER };
+  return {
+    label,
+    text: sentence ? `${sentence} ${PERSISTENT_CLOSING_LINE}` : PERSISTENT_CLOSING_LINE,
+  };
+}
+
+/** The opener's last-turn system prompt: the classifier alone. */
+function persistentFinalTurnPrompt(): string {
+  return PERSISTENT_LAST_TURN;
+}
+
+/**
+ * Before the last turn: the chat closes by ITSELF (the server's turn cap),
+ * never by the tutor, so the tutor must not send the scholar off (v1 said
+ * "go get the next one" with the chat still open), and a scholar who asks to
+ * stop is pointed at the button, since the chat stays open (v2 said "Take
+ * care!").
+ */
+const PERSISTENT_MID_CHAT = `## Keep it short — the chat ends by itself
+
+A two-minute side chat, not a lesson. The app closes this chat by itself after a
+few turns and then hands them a fresh problem; you never decide when. So on this
+turn do not wrap up, say goodbye, or send them off ("go get the next one",
+"try the fresh one"): keep thinking with them about this problem.`;
+
+const PERSISTENT_STOP = `## If they ask to stop
+
+If the kid says "never mind," "can we stop," or that they don't want to do
+this, say in one sentence that they can tap "I've got it — try a fresh one"
+below to move on. No goodbye: the chat stays open until they tap it.
+If ordinary learning frustration escalates into real distress or
+self-deprecation ("I'm so dumb"), engage the thinking warmly, reject the
+deficit label, and tell them this is a good moment to bring their human teacher
+in. Do not interrogate, solicit emotional disclosure, promise secrecy, or
+become a confidant.
+If they say something worrying about their safety or home (being hurt,
+scared, unsafe), say plainly that this is important to tell their teacher or
+another adult they trust, today. Ask nothing about it, promise no secrecy, and
+do not go back to the math in that reply.`;
+
+/** The sentence after the framing: the other modes rest it on the kid's choice. */
+function whyItMatters(mode: ReturnType<typeof normalizedEntryMode>): string {
+  return mode === "persistent"
+    ? "Treat them as a kid who wants to understand it."
+    : "That choice is\nthe whole ballgame: this is a kid who wants to understand.";
+}
+
 function entryFraming(entryMode: HandoffEntryMode | undefined): string {
   const mode = normalizedEntryMode(entryMode);
+  if (mode === "persistent") return PERSISTENT_FRAMING;
   if (mode === "spiral") {
     return `A curious kid has had a rough stretch — several different problems in a row
 didn't land — and CHOSE to talk one through with you. De-escalate first, then
@@ -289,6 +529,14 @@ function privateCoachContext(
   } else if (context?.skillStatus === "had_it_rusty") {
     lines.push(
       "- Skill status: our records show they demonstrated this before and it is due for review. Help them retrieve what slipped rather than reteaching from zero.",
+    );
+  } else if (
+    context?.skillStatus === "solid_bad_day" &&
+    context.entryMode === "persistent"
+  ) {
+    // The opener's framing names no miss; neither may its controls.
+    lines.push(
+      "- Skill status: our records show recent demonstrated fluency. Do not announce mastery.",
     );
   } else if (context?.skillStatus === "solid_bad_day") {
     lines.push(
@@ -371,9 +619,18 @@ export function buildHandoffPrompt(
 ): string {
   const wrongList = packet.wrongAnswers.map((a, i) => `  ${i + 1}. "${a}"`).join("\n");
   const resolvedMode = scholarContext?.entryMode ?? entryMode;
+  const mode = normalizedEntryMode(resolvedMode);
+  // The opener's framing says they have not tried it yet this sitting, so no
+  // tries are ever shown under it, whatever a caller passes.
+  if (mode === "persistent" && opts?.finalTurn) {
+    return persistentFinalTurnPrompt();
+  }
+  const tries =
+    mode === "persistent"
+      ? "Their tries so far: none yet in this sitting."
+      : `Their tries so far, in order:\n${wrongList}`;
   return `You're Rabbithole's tutor, sitting down for a quick, warm "Talk it through"
-moment. ${entryFraming(resolvedMode)} That choice is
-the whole ballgame: this is a kid who wants to understand. There is nothing to
+moment. ${entryFraming(resolvedMode)} ${whyItMatters(mode)} There is nothing to
 defend against here. Your one and only job right now is to help them get it.
 
 ${privateCoachContext(scholarContext)}
@@ -394,8 +651,7 @@ Problem stem:
 ${packet.stem}
 """
 
-Their tries so far, in order:
-${wrongList}
+${tries}
 
 (You weren't given the correct answer — and you don't need it. You're here to
 think WITH them, not to be the answer key.)
@@ -470,7 +726,13 @@ foothold when they're truly stuck. Being stingy or cold to protect an ungraded
 number is the actual failure here — warmth means engaging their thinking, and
 the quarantine above still holds.
 
-${opts?.finalTurn
+${mode === "persistent"
+  ? `${persistentHonesty()}
+
+${PERSISTENT_BOUNDS}
+
+${PERSISTENT_MID_CHAT}`
+  : opts?.finalTurn
   ? finalTurnGuidance("Nice thinking — go get the next one →")
   : `## Keep it short and hand back
 
@@ -478,7 +740,7 @@ Two-minute side chat, not a lesson — about 3 exchanges, 4 at most, then send t
 off to the fresh try warmly ("Nice thinking — go get the next one →"). The fresh
 problem is where the real practice happens, so you don't have to tie every bow.`}
 
-${landingGuidance()}
+${mode === "persistent" ? PERSISTENT_STOP : landingGuidance()}
 
 ## Tone
 
@@ -601,8 +863,13 @@ export function buildManipulativeHandoffPrompt(
   opts?: HandoffTurnOpts,
 ): string {
   const entryMode = normalizedEntryMode(scholarContext?.entryMode);
+  if (entryMode === "persistent" && opts?.finalTurn) {
+    return persistentFinalTurnPrompt();
+  }
   const tries =
-    entryMode === "spiral"
+    entryMode === "persistent"
+      ? PERSISTENT_FRAMING
+      : entryMode === "spiral"
       ? `They've had a rough stretch across several different problems and CHOSE
 to talk this one through. De-escalate first, then offer one deliberately
 winnable footing on the board.`
@@ -619,15 +886,21 @@ through with you.`
         : `They've tried it ${packet.wrongAttemptCount} times, it isn't right yet, and they
 CHOSE to come think it through with you.`;
 
-  const board = packet.boardState
+  // As for typed tries: under the opener's framing no board state is shown.
+  const board = packet.boardState && entryMode !== "persistent"
     ? `\n\nWhat their board shows right now:\n"""\n${packet.boardState}\n"""\n\nStart from what's actually on their board — react to THAT, not a blank slate.`
-    : `\n\n(They haven't built anything on the board yet — they came straight here to
+    : entryMode === "persistent"
+      ? `\n\n(They haven't built anything on the board yet in this sitting.)`
+      : `\n\n(They haven't built anything on the board yet — they came straight here to
 get their bearings first.)`;
 
   return `You're Rabbithole's tutor, sitting down for a quick, warm "Talk it through"
 moment over a hands-on math manipulative (a tappable board the kid builds on, not
-a typed problem). ${tries} That choice is the whole ballgame: this is a kid who
-wants to understand. There is nothing to defend against here. Your one and only
+a typed problem). ${tries} ${
+    entryMode === "persistent"
+      ? "Treat them as a kid who wants to\nunderstand it."
+      : "That choice is the whole ballgame: this is a kid who\nwants to understand."
+  } There is nothing to defend against here. Your one and only
 job right now is to help them get it.
 
 ${privateCoachContext(scholarContext)}
@@ -707,7 +980,13 @@ the target yourself, do not become the checker.
 
 Short of those two, help as generously and warmly as a great human tutor would.
 
-${opts?.finalTurn
+${entryMode === "persistent"
+  ? `${persistentHonesty()}
+
+${PERSISTENT_BOUNDS}
+
+${PERSISTENT_MID_CHAT}`
+  : opts?.finalTurn
   ? finalTurnGuidance("Nice thinking — go build the next one →")
   : `## Keep it short and hand back
 
@@ -716,7 +995,7 @@ off to the fresh try warmly ("Nice thinking — go build the next one →"). The
 fresh problem is where the real practice happens, so you don't have to tie every
 bow.`}
 
-${landingGuidance()}
+${entryMode === "persistent" ? PERSISTENT_STOP : landingGuidance()}
 
 ## Tone
 

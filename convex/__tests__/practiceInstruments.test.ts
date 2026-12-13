@@ -61,7 +61,6 @@ describe("practiceInstruments — admin gate", () => {
     expect(res.valve).toEqual({ fired: 0, stillHolding: 0, lapsed: 0, lapseRate: 0 });
     expect(res.sourceMix.total).toBe(0);
     expect(res.latency.count).toBe(0);
-    expect(res.errorPatterns).toEqual([]);
     expect(res.domainExhaustion).toEqual([]);
   });
 });
@@ -122,25 +121,6 @@ describe("practiceInstruments — aggregation", () => {
         halfLifeDays: 2, lastPracticedAt: now, frontier: true,
         source: "practice", updatedAt: now, latencyMedianMs: 3000,
       });
-
-      // ── practiceErrorEvents: 2 recent "SMALLER_FROM_LARGER", 1 recent "REVERSED_OPERANDS",
-      //    1 STALE "SMALLER_FROM_LARGER" outside the 14-day window (must be excluded).
-      await ctx.db.insert("practiceErrorEvents", {
-        scholarId: scholarA, nodeKey: "a", domain, pattern: "SMALLER_FROM_LARGER",
-        itemId: "i1", createdAt: now,
-      });
-      await ctx.db.insert("practiceErrorEvents", {
-        scholarId: scholarB, nodeKey: "b", domain, pattern: "SMALLER_FROM_LARGER",
-        itemId: "i2", createdAt: now - DAY,
-      });
-      await ctx.db.insert("practiceErrorEvents", {
-        scholarId: scholarA, nodeKey: "c", domain, pattern: "REVERSED_OPERANDS",
-        itemId: "i3", createdAt: now,
-      });
-      await ctx.db.insert("practiceErrorEvents", {
-        scholarId: scholarA, nodeKey: "a", domain, pattern: "SMALLER_FROM_LARGER",
-        itemId: "i4", createdAt: now - 20 * DAY,
-      });
     });
 
     return { admin, scholarA, scholarB };
@@ -173,18 +153,6 @@ describe("practiceInstruments — aggregation", () => {
     expect(res.latency.min).toBe(2000);
     expect(res.latency.median).toBe(3000);
     expect(res.latency.max).toBe(4000);
-  });
-
-  test("error patterns: 14-day window + distinct-scholar counts", async () => {
-    const t = convexTest(schema, modules);
-    const { admin } = await seedWorld(t);
-    const res = await (await asUser(t, admin)).query(api.practiceInstruments.getInstruments, {});
-    // The stale SMALLER_FROM_LARGER (20 days old) is excluded, leaving 2 recent SMALLER_FROM_LARGER
-    // (scholarA + scholarB) and 1 REVERSED_OPERANDS (scholarA).
-    expect(res.errorPatterns).toEqual([
-      { pattern: "SMALLER_FROM_LARGER", count: 2, scholarCount: 2 },
-      { pattern: "REVERSED_OPERANDS", count: 1, scholarCount: 1 },
-    ]);
   });
 
   test("domain exhaustion: totalNodes / scholarCount / fluentNodeInstances / avgPercentComplete", async () => {
@@ -225,7 +193,6 @@ describe("practiceInstruments — aggregation", () => {
     });
     expect(res.valve).toEqual({ fired: 0, stillHolding: 0, lapsed: 0, lapseRate: 0 });
     expect(res.sourceMix.total).toBe(0);
-    expect(res.errorPatterns).toEqual([]);
     // "writing" has 1 knowledgeNode and 0 mastery rows → still listed, at 0%.
     expect(res.domainExhaustion).toEqual([
       { domain: "writing", totalNodes: 1, scholarCount: 0, fluentNodeInstances: 0, avgPercentComplete: 0 },
@@ -269,56 +236,6 @@ describe("practiceInstruments — FIRe implicit refresh block", () => {
       totalImplicitCount: 5, // 3 + 2 + 0
       dueNow: 2, // rows b and c are decayed below threshold; a is fresh
     });
-  });
-});
-
-describe("practiceInstruments — auto-remediation coverage block (§5)", () => {
-  const domain = "remediation_test";
-
-  test("remediation: activeTargets counts served scholars; scholarsWithOpenFlags counts all flagged", async () => {
-    const t = convexTest(schema, modules);
-    const admin = await seedUser(t, "platform_admin", "admin_rem");
-    const served = await seedUser(t, "scholar", "scholar_served");
-    const secondServed = await seedUser(t, "scholar", "scholar_second_served");
-    const belowCount = await seedUser(t, "scholar", "scholar_below");
-    const now = Date.now();
-
-    await t.run(async (ctx) => {
-      // Graph: prereq "p" → flagged "f".
-      await ctx.db.insert("knowledgeNodeEdges", { fromKey: "p", toKey: "f", domain, kind: "buildsOn" });
-
-      // Weak-but-attempted prereq state, shared shape (retention ≈0.76 → candidate).
-      const weakPrereq = (scholarId: Id<"users">, extra: Record<string, unknown> = {}) => ({
-        scholarId, skillKey: "p", domain, repetition: FLUENT_REPS,
-        halfLifeDays: 10, lastPracticedAt: now - 4 * DAY, frontier: false,
-        source: "practice", updatedAt: now, ...extra,
-      });
-      const openFlag = (scholarId: Id<"users">, count: number) => {
-        const rows: Promise<unknown>[] = [];
-        for (let i = 0; i < count; i++) {
-          rows.push(
-            ctx.db.insert("practiceErrorEvents", {
-              scholarId, nodeKey: "f", domain, pattern: "DROPPED_CARRY",
-              itemId: `it#${scholarId}#${i}`, createdAt: now - (i + 1) * DAY,
-            }),
-          );
-        }
-        return Promise.all(rows);
-      };
-
-      // 1. Open flag + weak prereq → an active target.
-      await ctx.db.insert("practiceMastery", weakPrereq(served));
-      await openFlag(served, 3);
-      // 2. A second open flag + weak prereq → a second active target.
-      await ctx.db.insert("practiceMastery", weakPrereq(secondServed));
-      await openFlag(secondServed, 3);
-      // 3. Only two misses (below MIN_COUNT) → not flagged at all.
-      await ctx.db.insert("practiceMastery", weakPrereq(belowCount));
-      await openFlag(belowCount, 2);
-    });
-
-    const res = await (await asUser(t, admin)).query(api.practiceInstruments.getInstruments, { domain });
-    expect(res.remediation).toEqual({ activeTargets: 2, scholarsWithOpenFlags: 2 });
   });
 });
 

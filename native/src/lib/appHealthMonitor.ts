@@ -1,5 +1,6 @@
 import * as Device from "expo-device";
 import { AppState, type AppStateStatus } from "react-native";
+import { currentAppState } from "@/lib/appState";
 
 import {
   classifyPreviousLaunch,
@@ -165,6 +166,31 @@ export function reportRenderCrash(error: unknown, componentStack?: string) {
   });
 }
 
+/**
+ * Called by a ContainmentBoundary that caught a render crash and kept the app
+ * open. Files the same js_crash report the root boundary would (same signature,
+ * so a recurrence still finds its open dispatch) without the fatal mark or the
+ * abort. Once per launch, and a fatal already being filed wins. Its id differs
+ * from the fatal's, so a real crash later in the same launch is still filed.
+ */
+let containedFiled = false;
+export function reportContainedRenderCrash(
+  error: unknown,
+  componentStack?: string,
+): void {
+  if (containedFiled || fatalPersist || !journal) return;
+  containedFiled = true;
+  try {
+    void file(
+      jsCrashReport(journal, error, Date.now(), componentStack ?? "(contained)", {
+        contained: true,
+      }),
+    ).catch(() => undefined);
+  } catch {
+    // Reporting must never turn a contained crash back into a real one.
+  }
+}
+
 function installFatalHook() {
   const utils = errorUtils();
   if (!utils) return;
@@ -196,7 +222,7 @@ export function startAppHealthMonitor(): void {
   const startedAt = Date.now();
   const startedMono = performance.now();
   const route = appStatusBus.getRoute();
-  const initialState = journalState(AppState.currentState);
+  const initialState = journalState(currentAppState());
   journal = {
     launchId: newLaunchId(),
     startedAt,

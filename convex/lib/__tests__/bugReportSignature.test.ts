@@ -61,6 +61,9 @@ describe("STATIC_ROUTE_SEGMENTS", () => {
     const walkWeb = (dir: string) => {
       for (const entry of readdirSync(dir, { withFileTypes: true })) {
         if (!entry.isDirectory() || entry.name === "__tests__") continue;
+        // A private folder (_x) takes itself and everything under it out of
+        // routing, so its subfolders aren't route words (_artRoom/algorithms).
+        if (entry.name.startsWith("_")) continue;
         if (!dynamic.test(entry.name)) out.add(entry.name);
         walkWeb(join(dir, entry.name));
       }

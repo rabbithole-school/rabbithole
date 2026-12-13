@@ -1,7 +1,8 @@
 import { useEffect, useState } from "react";
-import { useConvex, useQuery } from "convex/react";
+import { useConvex } from "convex/react";
 
 import { api } from "@/lib/convex";
+import { useContainedQuery } from "@/hooks/useContainedQuery";
 import { getStableDeviceId } from "@/lib/deviceIdentity";
 import {
   captureStationGateMode,
@@ -43,10 +44,13 @@ export function useAssignedDeviceCaptureStation() {
 
   // This is deliberately a live subscription, not a persisted/cached assignment:
   // losing its connection immediately returns the device to the scholar app.
-  const assignment = useQuery(
+  // Contained, and a failed read does the same: this hook runs in AuthGate,
+  // above every screen's boundary, where a rethrown server error would abort
+  // the app on whatever screen is open.
+  const assignment = useContainedQuery(
     api.captureStations.assignedDeviceCaptureState,
     deviceId && isConnected ? { deviceId } : "skip",
-  );
+  ).data;
   useEffect(() => {
     if (!assignment) return;
     const timer = setTimeout(

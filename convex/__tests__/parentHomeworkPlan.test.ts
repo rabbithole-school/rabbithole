@@ -15,6 +15,7 @@ import {
 import { dayStartForDayKey } from "../../shared/institutionDay";
 import { insertAssignmentWithSchedule, setSchedule } from "./scheduleFixtures";
 import { readSchedule } from "../lib/scheduleStore";
+import { homeworkItemStatus } from "../parents";
 
 // The parent Homework tab's plan (parents.childHomeworkPlan): every homework
 // give that reaches the child, guardian-gated, PLAN ONLY (TRA-574). These pin
@@ -308,7 +309,7 @@ describe("parents.childHomeworkPlan", () => {
     const viaAide = await t.query(internal.parents.getChildHomeworkPlan, {
       scholarId: child.id as Id<"users">,
     });
-    expect(viaAide!.items).toEqual(before.items);
+    expect(viaAide!.items.map(withoutStatus)).toEqual(before.items);
 
     // The October calendar asks from Sep 28, the Monday of the week holding
     // Oct 1: the September give is back for that month. A malformed day key
@@ -569,7 +570,7 @@ describe("parents.childHomeworkPlan", () => {
     expect(childRows.map((row) => row.title)).toContain("Moon journal");
   });
 
-  test("the aide's internal read returns the same plan", async () => {
+  test("the aide's internal read returns the same plan, plus a status", async () => {
     const t = convexTest(schema, modules);
     const { world, parent, child } = await setUp(t);
     const viaPortal = await (await world.as.parent(parent)).query(
@@ -579,9 +580,155 @@ describe("parents.childHomeworkPlan", () => {
     const viaAide = await t.query(internal.parents.getChildHomeworkPlan, {
       scholarId: child.id as Id<"users">,
     });
-    expect(viaAide).toEqual({
+    expect({
+      timeZone: viaAide!.timeZone,
+      items: viaAide!.items.map(withoutStatus),
+    }).toEqual({
       timeZone: viaPortal.timeZone,
       items: viaPortal.items,
     });
+  });
+});
+
+function withoutStatus<T extends { status: unknown }>({ status: _s, ...item }: T) {
+  return item;
+}
+
+// The parent aide's homework status (parents.homeworkItemStatus): the Now
+// tab's own "finished" (an assignment-scoped completion) and "late" (due day
+// passed, not finished) rules, with unmarked away-from-BunnyPad work left as
+// "not marked" rather than overdue.
+describe("parents.getChildHomeworkPlan status", () => {
+  const statusByTitle = async (t: T, scholarId: Id<"users">) => {
+    const plan = await t.query(internal.parents.getChildHomeworkPlan, {
+      scholarId,
+    });
+    return Object.fromEntries(plan!.items.map((item) => [item.title, item.status]));
+  };
+
+  test("finished, not finished and overdue follow the child's completions", async () => {
+    const t = convexTest(schema, modules);
+    const { child, work } = await setUp(t);
+    expect(await statusByTitle(t, child.id as Id<"users">)).toEqual({
+      "Leaf rubbings": "overdue",
+      "Moon journal": "not finished",
+      "Build a sundial": "not finished",
+    });
+
+    await t.run(async (ctx) => {
+      for (const activityId of [work.pastDue, work.thisWeek]) {
+        await ctx.db.insert("activityCompletions", {
+          scholarId: child.id,
+          activityId,
+          lessonId: work.lessonId,
+          unitId: work.unitId,
+          assignmentId: work.assignmentId,
+          completedAt: NOW - 60_000,
+        });
+      }
+    });
+    expect(await statusByTitle(t, child.id as Id<"users">)).toEqual({
+      "Leaf rubbings": "finished",
+      "Moon journal": "finished",
+      "Build a sundial": "not finished",
+    });
+  });
+
+  test("a completion under another assignment does not count", async () => {
+    const t = convexTest(schema, modules);
+    const { schoolA, child, work } = await setUp(t);
+    const otherAssignment = await t.run((ctx) =>
+      insertAssignmentWithSchedule(ctx, {
+        teacherId: schoolA.teacher.id,
+        unitId: work.unitId,
+        scholarIds: [],
+        startedAt: NOW - 30 * 86_400_000,
+        activitySchedule: [],
+      }),
+    );
+    await t.run((ctx) =>
+      ctx.db.insert("activityCompletions", {
+        scholarId: child.id,
+        activityId: work.pastDue,
+        lessonId: work.lessonId,
+        unitId: work.unitId,
+        assignmentId: otherAssignment,
+        completedAt: NOW - 60_000,
+      }),
+    );
+    expect((await statusByTitle(t, child.id as Id<"users">))["Leaf rubbings"]).toBe(
+      "overdue",
+    );
+  });
+
+  test("past-due work done away from the BunnyPad is not marked until someone marks it", async () => {
+    const t = convexTest(schema, modules);
+    const { schoolA, child, work } = await setUp(t);
+    const paper = await makeActivity(t, work.lessonId, {
+      title: "Paper map",
+      kind: "offline",
+      order: 3,
+      scholarDescription: "Draw a map of your street on paper.",
+    });
+    const paperAssignment = await t.run((ctx) =>
+      insertAssignmentWithSchedule(ctx, {
+        teacherId: schoolA.teacher.id,
+        unitId: work.unitId,
+        scholarIds: [child.id],
+        startedAt: NOW - 7 * 86_400_000,
+        activitySchedule: [
+          {
+            activityId: paper,
+            mode: "homework" as const,
+            setAt: NOW - 7 * 86_400_000,
+            dueAt: dueOn("2026-11-03"),
+          },
+        ],
+      }),
+    );
+    const plan = await t.query(internal.parents.getChildHomeworkPlan, {
+      scholarId: child.id as Id<"users">,
+    });
+    expect(plan!.items.find((item) => item.title === "Paper map")).toMatchObject({
+      awayFromBunnyPad: true,
+      status: "not marked",
+    });
+
+    await t.run((ctx) =>
+      ctx.db.insert("activityCompletions", {
+        scholarId: child.id,
+        activityId: paper,
+        lessonId: work.lessonId,
+        unitId: work.unitId,
+        assignmentId: paperAssignment,
+        completedAt: NOW - 60_000,
+      }),
+    );
+    expect((await statusByTitle(t, child.id as Id<"users">))["Paper map"]).toBe(
+      "finished",
+    );
+  });
+});
+
+describe("homeworkItemStatus", () => {
+  const item = (over: Partial<{ dueAt: number | null; openUntil: number | null; awayFromBunnyPad: boolean }>) => ({
+    dueAt: null,
+    openUntil: null,
+    awayFromBunnyPad: false,
+    ...over,
+  });
+  test("due today is not yet overdue; yesterday is", () => {
+    expect(homeworkItemStatus(item({ dueAt: dueOn(TODAY) }), false, NOW, TIME_ZONE)).toBe(
+      "not finished",
+    );
+    expect(
+      homeworkItemStatus(item({ dueAt: dueOn("2026-11-03") }), false, NOW, TIME_ZONE),
+    ).toBe("overdue");
+  });
+  test("open-until work and undated work are never overdue", () => {
+    expect(
+      homeworkItemStatus(item({ openUntil: dueOn("2026-11-01") }), false, NOW, TIME_ZONE),
+    ).toBe("not finished");
+    expect(homeworkItemStatus(item({}), false, NOW, TIME_ZONE)).toBe("not finished");
   });
 });

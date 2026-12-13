@@ -165,6 +165,7 @@ describe("grid gives", () => {
         (await ctx.db.query("classes").collect()).find((c) => c.groupId === w.groupId)!._id);
       const pushId = String(
         await w.insertPush({
+          timing: { kind: "openUntil" },
           classId,
           dayKey: "2026-11-12",
           setAt: at("09:30", "2026-11-12"),
@@ -187,6 +188,7 @@ describe("grid gives", () => {
       const w = await setup();
       const pushId = String(
         await w.insertPush({
+          timing: { kind: "openUntil" },
           setAt: at("08:00", "2026-11-11"),
           startsAt: at("08:00", "2026-11-11"),
           endsAt: endOf("2026-11-25"),
@@ -208,6 +210,7 @@ describe("grid gives", () => {
       // Humanities meets Tuesdays only; this closes on Wednesday.
       const pushId = String(
         await w.insertPush({
+          timing: { kind: "openUntil" },
           classId,
           dayKey: "2026-11-10",
           setAt: at("09:30", "2026-11-10"),
@@ -224,6 +227,7 @@ describe("grid gives", () => {
       const w = await setup();
       const pushId = String(
         await w.insertPush({
+          timing: { kind: "openUntil" },
           setAt: at("08:00", "2026-11-11"),
           startsAt: at("08:00", "2026-11-11"),
           endsAt: endOf("2026-11-25"),
@@ -255,6 +259,7 @@ describe("grid gives", () => {
       const w = await setup();
       const pushId = String(
         await w.insertPush({
+          timing: { kind: "openUntil" },
           setAt: at("08:00", "2026-11-11"),
           startsAt: at("08:00", "2026-11-11"),
           endsAt: endOf("2026-11-25"),
@@ -271,6 +276,7 @@ describe("grid gives", () => {
       const w = await setup();
       const pushId = String(
         await w.insertPush({
+          timing: { kind: "openUntil" },
           setAt: at("08:00", "2026-11-10"),
           startsAt: at("08:00", "2026-11-10"),
           endsAt: endOf("2026-11-12"),

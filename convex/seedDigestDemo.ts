@@ -170,6 +170,7 @@ export const seed = internalMutation({
             setAt: Date.now() - 2 * 86_400_000,
             startsAt: Date.now() - 2 * 86_400_000,
             endsAt: Date.now() - 1 * 86_400_000,
+            openUntilKind: false,
           },
         ]);
     }

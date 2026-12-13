@@ -1,10 +1,13 @@
 import * as SecureStore from "expo-secure-store";
-import { useConvexAuth, useMutation, useQuery } from "convex/react";
+import { useConvexAuth, useMutation } from "convex/react";
 import type { FunctionReturnType } from "convex/server";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AppState, type AppStateStatus } from "react-native";
+import { currentAppState } from "@/lib/appState";
 
+import { useContainedQuery } from "@/hooks/useContainedQuery";
 import { useOfflineRecovery } from "@/hooks/useOfflineRecovery";
+import { nextRetained } from "@/hooks/useSmoothedQuery";
 import {
   applyAsamAction,
   asamTransitionReason,
@@ -107,7 +110,7 @@ export function useAsamController(): AsamController {
   const releasedForSystemUI = systemUIHolders.size > 0;
   const [rearmVersion, setRearmVersion] = useState(0);
   const [appEntryVersion, setAppEntryVersion] = useState(0);
-  const appStateRef = useRef<AppStateStatus>(AppState.currentState);
+  const appStateRef = useRef<AppStateStatus>(currentAppState());
   const oneTimeObservedRef = useRef<{
     desiredUpdatedAt: number;
     appEntryVersion: number;
@@ -117,10 +120,20 @@ export function useAsamController(): AsamController {
   // The inputs of the previous reconcile pass, so an entry can say what changed.
   const lastReasonInputsRef = useRef<AsamReasonInputs | null>(null);
 
-  const remoteState = useQuery(
+  // Contained: AsamHybridHost wraps the whole app, above every screen's
+  // boundary, so a plain useQuery would rethrow a failed read here and abort
+  // the app. While a read is failing, the last answer stands, so a server
+  // error never unlocks a locked iPad (or locks an unlocked one). With no
+  // answer yet, an error reads like loading: "unknown", which holds whatever
+  // lock iOS is in. deviceId never changes once read, so the retained answer
+  // always belongs to this iPad.
+  const liveRemoteState = useContainedQuery(
     api.deviceLock.stateForDevice,
     deviceId ? { deviceId } : "skip",
-  );
+  ).data;
+  const [lastRemoteState, setLastRemoteState] = useState(liveRemoteState);
+  const remoteState = nextRetained(liveRemoteState, lastRemoteState, !deviceId);
+  if (remoteState !== lastRemoteState) setLastRemoteState(remoteState);
   const reportAppliedState = useMutation(api.deviceLock.reportAppliedState);
   const consumeOneTimeDisarm = useMutation(
     api.deviceLock.consumeOneTimeDisarm,

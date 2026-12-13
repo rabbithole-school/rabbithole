@@ -333,13 +333,58 @@ export async function requireGuardianOrStaffPreview(
 ): Promise<Doc<"users">> {
   const user = await requireUser(ctx);
   if (await isGuardianOf(ctx, user._id, scholarId)) return user;
-  if (
+  if (await canPreviewFamilyView(ctx, user, scholarId)) return user;
+  throw new Error("Forbidden: not a guardian of this scholar");
+}
+
+/**
+ * The staff branch of `requireGuardianOrStaffPreview`: a teacher-role user who
+ * can already read `scholarId`'s learning record through a teacher membership.
+ */
+export async function canPreviewFamilyView(
+  ctx: QueryCtx,
+  user: Pick<Doc<"users">, "_id" | "role">,
+  scholarId: Id<"users">,
+): Promise<boolean> {
+  return (
     isTeacherRole(user.role) &&
     (await canReadScholarAsTeacher(ctx, user, scholarId))
-  ) {
-    return user;
+  );
+}
+
+export const PARENT_SIGN_IN_REFUSAL =
+  "A parent's sign-in link only goes to a teacher or school admin who can see " +
+  "all of that parent's children. To get this parent signed in, send them an " +
+  "Invite from the school directory; it goes to the email on file.";
+
+/**
+ * Whether `user` may be handed a working sign-in for `parentId` (a raw
+ * one-time enroll link). Whoever opens that link signs in AS the parent and
+ * reads every linked child's portfolio, reports, Math Skills and Reading &
+ * writing, so it goes only to someone who could already preview each of
+ * those children (`canPreviewFamilyView`).
+ *
+ * An operations-only staffer (`school:operations`, no teacher role) never
+ * qualifies, even for a parent with no linked child yet: a passkey registered
+ * today still works after a child is linked tomorrow. They get a parent
+ * signed in by email instead (`parents.sendClaimInvite`).
+ */
+export async function mayHoldParentSignIn(
+  ctx: QueryCtx,
+  user: Pick<Doc<"users">, "_id" | "role">,
+  parentId: Id<"users">,
+): Promise<boolean> {
+  if (!isTeacherRole(user.role)) return false;
+  const links = await ctx.db
+    .query("guardianships")
+    .withIndex("by_parent", (q) => q.eq("parentUserId", parentId))
+    .collect();
+  for (const link of links) {
+    if (!(await canPreviewFamilyView(ctx, user, link.scholarUserId))) {
+      return false;
+    }
   }
-  throw new Error("Forbidden: not a guardian of this scholar");
+  return true;
 }
 
 /**

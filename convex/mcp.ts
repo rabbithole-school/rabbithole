@@ -32,6 +32,9 @@ import {
 import { accessibleScholarIds } from "./lib/access";
 import { gatherMathPortrait } from "./mathPortrait";
 import { staffMathLevel } from "./lib/scholarReadTools";
+import { familyMayRead, parentReadingWriting, staffReadingWriting } from "./readingWriting";
+import { readScholarRecentDays } from "./scholarRecentDays";
+import { interestAudienceForRole } from "./lib/interests";
 import type { ScholarSchoolCalendar } from "./academicCalendar";
 import {
   isReadOnlyToolName,
@@ -277,6 +280,7 @@ export const listScholars = authedQuery({
             ...(s.extendedEducation === true
               ? { extendedEducation: true as const }
               : {}),
+            ...(s.visitor === true ? { visitor: true as const } : {}),
           }))
         : rows;
     const note = extendedEducationOmittedNote(extendedEducationOmitted);
@@ -318,9 +322,9 @@ export const getScholarInterests = authedQuery({
     await requireTool(ctx, ctx.user, "get_scholar_interests");
     const scholar = await resolveScholarForUser(ctx, ctx.user, args.scholarName);
     if (!scholar) return null;
-    const audience = isTeacherRole(ctx.user.role as Role | undefined)
-      ? "teacher"
-      : "parent";
+    // Parents get only what a teacher chose to share; a scholar reads their
+    // own; any other non-teacher caller gets the narrowest (parent) view.
+    const audience = interestAudienceForRole(ctx.user.role);
     return {
       scholar: scholar.name ?? "Scholar",
       ...(await readScholarInterests(ctx, scholar._id, audience)),
@@ -366,8 +370,8 @@ export const getScholarSeeds = authedQuery({
     if (!scholar) return null;
     return {
       scholar: scholar.name ?? "Scholar",
-      // Caller-tiered: a scholar or parent gets the scholar-facing seed text
-      // in place of the teacher-private rationale.
+      // Caller-tiered (readScholarSeeds): a scholar gets the scholar-facing
+      // seed text; a parent gets active seeds as topic and domain only.
       seeds: await readScholarSeeds(
         ctx,
         scholar._id,
@@ -418,6 +422,9 @@ export const getSessionTranscript = authedQuery({
     const transcript = await readSessionTranscript(ctx, scholar._id, {
       sessionId: args.sessionId,
       limit: args.limit,
+      // t11-ok: only an app's last-7-days time reads it, and that window
+      // moves by days; the MCP route reads this once per tool call.
+      now: Date.now(),
     });
     if (!transcript) return null;
     return { scholar: scholar.name ?? "Scholar", ...transcript };
@@ -458,6 +465,44 @@ export const getScholarPractice = authedQuery({
       ...redactScholarPractice(practice, role),
       ...(mathLevel ? { mathLevel } : {}),
     };
+  },
+});
+
+export const getScholarReadingWriting = authedQuery({
+  args: { scholarName: v.string() },
+  handler: async (ctx, args) => {
+    // Teacher/admin and parents only (lib/scholarReadPolicy.ts); scholars
+    // never reach it.
+    await requireTool(ctx, ctx.user, "get_scholar_reading_writing");
+    // Resolution matches only within the caller's allowed set (a parent's
+    // children, a staff member's schools), so another school's scholar
+    // resolves to null before any read.
+    const scholar = await resolveScholarForUser(ctx, ctx.user, args.scholarName);
+    if (!scholar) return null;
+    // t11-ok: the window and the 28-day counts move by days.
+    const now = Date.now();
+    // A parent gets what the portal tab shows: words and dates, never the
+    // child's sentence. Teacher/admin get the sentences.
+    if (ctx.user.role === ROLES.PARENT) {
+      if (!familyMayRead(scholar)) return null;
+      return { scholar: scholar.name ?? "Scholar", ...(await parentReadingWriting(ctx, scholar, now)) };
+    }
+    return { scholar: scholar.name ?? "Scholar", ...(await staffReadingWriting(ctx, scholar, now)) };
+  },
+});
+
+export const getScholarRecentDays = authedQuery({
+  args: { scholarName: v.string(), days: v.optional(v.number()) },
+  handler: async (ctx, args) => {
+    // Teacher/admin through the policy table. A parent reaches it only through
+    // the in-app aide, never through the connector.
+    await requireTool(ctx, ctx.user, "get_scholar_recent_days");
+    const scholar = await resolveScholarForUser(ctx, ctx.user, args.scholarName);
+    if (!scholar || scholar.role !== ROLES.SCHOLAR) return null;
+    // Teacher/admin only: the policy table keeps parents off this route.
+    // t11-ok: picks school days by date; the tool reads once per call.
+    const result = await readScholarRecentDays(ctx, scholar, Date.now(), args.days, "staff");
+    return { scholar: scholar.name ?? "Scholar", ...result };
   },
 });
 

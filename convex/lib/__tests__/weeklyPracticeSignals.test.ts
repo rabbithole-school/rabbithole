@@ -10,8 +10,6 @@
 import { describe, expect, it } from "vitest";
 import {
   computeWeeklyPracticeSignals,
-  FRICTION_MIN_MISSES,
-  type WeeklyErrorRow,
   type WeeklyMasteryRow,
 } from "../practiceDigest";
 
@@ -29,23 +27,12 @@ function mastery(over: Partial<WeeklyMasteryRow> = {}): WeeklyMasteryRow {
   };
 }
 
-function error(over: Partial<WeeklyErrorRow> = {}): WeeklyErrorRow {
-  return {
-    domain: DOMAIN,
-    nodeKey: "add-within-20",
-    createdAt: NOW - DAY_MS,
-    ...over,
-  };
-}
-
 function run(
   masteryRows: WeeklyMasteryRow[],
-  errorRows: WeeklyErrorRow[] = [],
   labelOf = new Map<string, string>(),
 ) {
   return computeWeeklyPracticeSignals({
     masteryRows,
-    errorRows,
     domain: DOMAIN,
     since: SINCE,
     now: NOW,
@@ -95,7 +82,6 @@ describe("skillsTurnedFluent", () => {
         mastery({ skillKey: "older", becameFluentAt: NOW - 4 * DAY_MS }),
         mastery({ skillKey: "newer", becameFluentAt: NOW - DAY_MS }),
       ],
-      [],
       new Map([
         ["older", "Older skill"],
         ["newer", "Newer skill"],
@@ -142,7 +128,6 @@ describe("skillsAdvanced / frontierLabels", () => {
         mastery({ skillKey: "b", frontier: true, lastPracticedAt: NOW - DAY_MS }),
         mastery({ skillKey: "c", frontier: false, lastPracticedAt: NOW }),
       ],
-      [],
       new Map([
         ["a", "Skill A"],
         ["b", "Skill B"],
@@ -150,54 +135,6 @@ describe("skillsAdvanced / frontierLabels", () => {
       ]),
     );
     expect(signals.frontierLabels).toEqual(["Skill B", "Skill A"]);
-  });
-});
-
-describe("friction", () => {
-  it("stays silent below the calibrated floor", () => {
-    const rows = Array.from({ length: FRICTION_MIN_MISSES - 1 }, () => error());
-    const signals = run([mastery()], rows);
-    expect(signals.frictionSkillLabel).toBeNull();
-    expect(signals.frictionMisses).toBe(0);
-  });
-
-  it("reports the worst skill at or above the floor", () => {
-    const signals = run(
-      [mastery()],
-      [
-        ...Array.from({ length: 4 }, () => error({ nodeKey: "hard" })),
-        ...Array.from({ length: 3 }, () => error({ nodeKey: "less-hard" })),
-      ],
-      new Map([
-        ["hard", "Hard skill"],
-        ["less-hard", "Less hard skill"],
-      ]),
-    );
-    expect(signals.frictionSkillLabel).toBe("Hard skill");
-    expect(signals.frictionMisses).toBe(4);
-  });
-
-  it("excludes a skill that turned fluent in the same window", () => {
-    // Struggling on the way to a crossing is learning, not friction.
-    const signals = run(
-      [mastery({ skillKey: "hard", becameFluentAt: NOW - DAY_MS })],
-      Array.from({ length: 5 }, () => error({ nodeKey: "hard" })),
-      new Map([["hard", "Hard skill"]]),
-    );
-    expect(signals.frictionSkillLabel).toBeNull();
-  });
-
-  it("ignores misses from another domain and outside the window", () => {
-    const signals = run(
-      [mastery()],
-      [
-        ...Array.from({ length: 5 }, () => error({ domain: "fractions" })),
-        ...Array.from({ length: 5 }, () =>
-          error({ createdAt: NOW - 30 * DAY_MS }),
-        ),
-      ],
-    );
-    expect(signals.frictionSkillLabel).toBeNull();
   });
 });
 

@@ -21,13 +21,15 @@
  * At bedtime it also closes an in-app Safari sheet, which iOS presents above
  * everything React draws.
  */
-import { useConvexAuth, useQuery } from "convex/react";
+import { useConvexAuth } from "convex/react";
 import * as WebBrowser from "expo-web-browser";
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 
 import { BedtimeLayers } from "@/components/BedtimeLayers";
 import { BedtimeContext } from "@/contexts/BedtimeContext";
 import { useBedtime } from "@/hooks/useBedtime";
+import { useContainedQuery } from "@/hooks/useContainedQuery";
+import { nextRetained } from "@/hooks/useSmoothedQuery";
 import { api } from "@/lib/convex";
 import {
   bedtimeSubline,
@@ -44,7 +46,18 @@ export function BedtimeGate({
   renderLayers?: boolean;
 }) {
   const { isAuthenticated } = useConvexAuth();
-  const me = useQuery(api.users.currentUser, isAuthenticated ? {} : "skip");
+  // Contained: this gate wraps the whole app, above every screen's boundary,
+  // and shares this subscription with Home. A plain useQuery would rethrow a
+  // failed read here and abort the app. While a read is failing, the last
+  // answer stands, so a server error at night does not lift bedtime; signing
+  // out drops it.
+  const live = useContainedQuery(
+    api.users.currentUser,
+    isAuthenticated ? {} : "skip",
+  ).data;
+  const [lastMe, setLastMe] = useState(live);
+  const me = nextRetained(live, lastMe, !isAuthenticated);
+  if (me !== lastMe) setLastMe(me);
   const timeZone = (isAuthenticated && me?.bedtimeTimeZone) || null;
   // The child's own window (a parent may set a stricter one), else the
   // school's.

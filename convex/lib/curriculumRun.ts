@@ -30,7 +30,7 @@ import {
   scholarIdsForInstitution,
   scholarInstitutionId,
 } from "./scholarEnrollment";
-import { isEnrolledScholar } from "./enrollmentStanding";
+import { ENROLLMENT_STANDINGS, type EnrollmentStanding } from "./enrollmentStanding";
 
 type Ctx = QueryCtx | MutationCtx;
 
@@ -185,12 +185,12 @@ export type RunnerAssignableScholar = {
   name: string;
   username: string | null;
   image: string | null;
-  enrollmentStanding: "enrolled" | "program_guest";
+  enrollmentStanding: EnrollmentStanding;
 };
 
 /**
  * The assignee picker for a runner: identity only (name, username, avatar,
- * enrolled vs Extended Education) for scholars at the given schools. No
+ * enrollment standing) for scholars at the given schools. No
  * reading level, grade, birthday, activity or group membership.
  */
 export async function runnerAssignableScholars(
@@ -210,9 +210,8 @@ export async function runnerAssignableScholars(
         name: scholar.name ?? scholar.username ?? "(unnamed)",
         username: scholar.username ?? null,
         image: scholar.image ?? null,
-        enrollmentStanding: isEnrolledScholar(scholar)
-          ? "enrolled"
-          : "program_guest",
+        enrollmentStanding:
+          scholar.enrollmentStanding ?? ENROLLMENT_STANDINGS.ENROLLED,
       });
     }
   }

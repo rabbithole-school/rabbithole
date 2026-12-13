@@ -3,6 +3,7 @@ import { describe, expect, test } from "vitest";
 import schema from "../schema";
 import { api, internal } from "../_generated/api";
 import type { Id } from "../_generated/dataModel";
+import { readScholarMastery } from "../lib/scholarReads";
 import {
   seedScholarInInstitution,
   seedStaffWithMembership,
@@ -489,7 +490,7 @@ describe("teachBacks.setReviewed — teacher-gated", () => {
 // The BLOCKER guard. Grading writes the rubric ONLY to the teacher-only
 // teachBacks row — it must NOT create any masteryObservations row, because those
 // carry masteryLevel/confidenceScore that scholar- and parent-facing reads
-// return (masteryObservations.listForScholar, parents.childMastery).
+// return (masteryObservations.listForScholar, the parent aide's mastery read).
 
 describe("teach-back grading writes NO scholar/parent-readable mastery", () => {
   test("recordGrade touches only teachBacks — no masteryObservations row is created", async () => {
@@ -543,7 +544,7 @@ describe("teach-back grading writes NO scholar/parent-readable mastery", () => {
     ).toBe(false);
   });
 
-  test("a parent's childMastery read exposes nothing from a graded teach-back", async () => {
+  test("a parent's mastery read exposes nothing from a graded teach-back", async () => {
     const t = convexTest(schema, modules);
     const scholar = await seedUser(t, "scholar");
     const parent = await seedUser(t, "parent", { username: "parent1" });
@@ -566,10 +567,9 @@ describe("teach-back grading writes NO scholar/parent-readable mastery", () => {
       ctx.runMutation(internal.teachBacks.recordGrade, { teachBackId: id, rubric: RUBRIC }),
     );
 
-    const asParent = await withUser(t, parent);
-    const childMastery = await asParent.query(api.parents.childMastery, {
-      scholarId: scholar,
-    });
+    const childMastery = await t.run((ctx) =>
+      readScholarMastery(ctx, scholar, "parent"),
+    );
     // No domain narrative mentions the teach-back concept (nothing leaked in).
     const blob = JSON.stringify(childMastery).toLowerCase();
     expect(blob).not.toContain("moon");

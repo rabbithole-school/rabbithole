@@ -52,7 +52,6 @@ export interface MathSkillsNarrativeCandidate {
   nodeKey: string;
   tier: MathSkillsPriorityTopic["tier"];
   skillLabel: string;
-  patternDescription?: string;
   attemptCount: number;
   missCount: number;
   correctCount: number;
@@ -96,9 +95,6 @@ export function collectMathSkillsNarrativeCandidates(
           nodeKey: topic.nodeKey,
           tier: topic.tier,
           skillLabel: topic.label,
-          ...(topic.patternDescription
-            ? { patternDescription: topic.patternDescription }
-            : {}),
           attemptCount: topic.attemptCount,
           missCount: topic.missCount,
           correctCount: topic.correctCount,

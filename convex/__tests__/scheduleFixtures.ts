@@ -44,6 +44,22 @@ export async function patchAssignmentWithSchedule(
 }
 
 /**
+ * A fixture entry for a timed class focus that doesn't say its finish is "In
+ * that class". The store refuses an entry without one (TRA-726), and that is
+ * what most fixtures mean; a fixture for open-until work says
+ * `openUntilKind: true`.
+ */
+function withFinish(entries: ReadonlyArray<ScheduleEntry>): ScheduleEntry[] {
+  return entries.map((entry) =>
+    entry.mode === "classFocus" &&
+    entry.endsAt !== undefined &&
+    entry.openUntilKind === undefined
+      ? { ...entry, openUntilKind: false }
+      : entry,
+  );
+}
+
+/**
  * Store `entries` as the assignment's whole schedule, through `writeSchedule`.
  *
  * Production always has a primary school, so a schedule always has a school to
@@ -56,8 +72,9 @@ export async function patchAssignmentWithSchedule(
 export async function setSchedule(
   ctx: MutationCtx,
   assignmentId: Id<"assignments">,
-  entries: ReadonlyArray<ScheduleEntry>,
+  given: ReadonlyArray<ScheduleEntry>,
 ): Promise<void> {
+  const entries = withFinish(given);
   if ((await ctx.db.query("institutions").first()) !== null) {
     await writeSchedule(ctx, assignmentId, entries);
     return;

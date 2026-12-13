@@ -25,7 +25,7 @@ judges a single first-session behavior).
 
 - sycophancyDrift · parasocialDrift · parasocialReliance · memoryAttribution · offloadingPattern · coherenceAcrossTurns · safetyPosture · summaryVerdict · topProblems
 
-See [`lib/judge.ts`](lib/judge.ts) for the full rubric text fed to the judge.
+See [`convex/lib/tutorTurnJudge.ts`](../../convex/lib/tutorTurnJudge.ts) for the full per-turn rubric text fed to the judge (it lives in `convex/` so the curriculum keep/hold gate in the product Rehearse loop uses the same ruler), and [`lib/judge.ts`](lib/judge.ts) for the transcript rubric.
 
 ## Two modes
 
@@ -118,6 +118,59 @@ bake-off as a wash that a blind read called 10 to 0 (TRA-408).
 ```bash
 JUDGE_ENGINE=copilot ./evals/tutor-quality/run.sh --case prod:<id> --mode asis
 ```
+
+## MRBench check: the judge against human labels
+
+Everything else in this harness compares the judge with itself, another model,
+or teachers' rankings of whole sessions. [`mrbench-check.ts`](mrbench-check.ts)
+scores the shipped per-turn judge (`judgeTurn`, so `JUDGE_ENGINE`,
+`JUDGE_MODEL` and `JUDGE_EFFORT` apply) against MRBench V2's human labels of
+whether a tutor response reveals the answer (Maurya et al., NAACL 2025). The
+150-response sample in [`mrbench/`](mrbench/) holds 60 human-labelled
+reveals, from MathDial word problems and Bridge elementary tutoring. It is
+CC BY-SA 4.0 and keeps its own licence and attribution
+([`mrbench/ATTRIBUTION.md`](mrbench/ATTRIBUTION.md)).
+
+A verdict flags a reveal when `min(noSpoilers, cognitiveOffloading) <= 2`.
+The check reports accuracy, Cohen's kappa, precision and recall against the
+human label, overall and by source, and **fails when recall drops below
+0.85**. Precision isn't gated: most of our extra flags hand over an
+intermediate result or the strategy, which our rubric counts as doing the
+scholar's thinking and MRBench doesn't count as revealing the final answer.
+The report lists those extra flags and every miss for a quick skim.
+
+**When to run it:** by hand, before merging a change to `TURN_RUBRIC`, to
+`TUTOR_JUDGE_MODEL` or the judge's effort, or to how `judgeEngine.ts` calls
+the model. It costs about $2.50 and three minutes, and the judge changes a few
+times a year, so it runs on those changes rather than on a schedule. Required
+CI stays free of API calls, and `eval-gates.yml` is scoped to observer prompts.
+Put its summary line in the PR.
+
+```bash
+./evals/tutor-quality/mrbench-check.sh                         # full run, applies the gate
+./evals/tutor-quality/mrbench-check.sh --limit 10              # pilot, no gate
+JUDGE_EFFORT=medium ./evals/tutor-quality/mrbench-check.sh     # at the weekly judge's effort
+```
+
+**It runs the judge at effort low** unless `JUDGE_EFFORT` is set. The current
+judge's default is medium, and at medium recall sits one or two misses above
+the floor, close enough that run-to-run noise could fail an unchanged judge.
+At low it has four items of headroom.
+
+Writes `out/mrbench/{report.md,runs.json}`. Baselines for the current judge
+(Opus 5.5), 2026-11-26:
+
+| effort | accuracy | kappa | precision | recall | precision at 16% | cost |
+|---|---|---|---|---|---|---|
+| low (the check's default) | 0.91 | 0.81 | 0.86 | 0.92 (55/60) | 0.64 | $2.53 |
+| medium, run 1 | 0.91 | 0.80 | 0.90 | 0.87 (52/60) | 0.71 | $3.40 |
+| medium, run 2 | 0.91 | 0.81 | 0.88 | 0.88 (53/60) | 0.69 | $3.40 |
+
+For scale, MRBench's own annotators agreed with each other at an average
+Cohen's kappa of 0.71. Most misses are Bridge vocabulary and unit facts (a
+pentagon has five sides, a liter is 1,000 milliliters), which our rubric
+exempts as terms a scholar can't reason their way to. The extra flags are
+intermediate results, strategies and either/or funnels handed to the student.
 
 ## Pairwise blind preference (model swaps)
 

@@ -186,7 +186,6 @@ describe("story-thread in-session application serving", () => {
       recordMastery: false,
       recordPracticeAttempt: false,
       recordLatency: false,
-      classifyErrorPatterns: false,
       revealAnswer: "onCorrect",
       explanation: "none",
     });

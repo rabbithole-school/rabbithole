@@ -3,7 +3,6 @@ import { describe, expect, it } from "vitest";
 import {
   calibrationFigureLine,
   confirmedLevelLine,
-  frictionLine,
   hasNoFigures,
   levelPhrase,
   levelText,
@@ -31,8 +30,6 @@ function signals(
     turnedFluentLabels: [],
     skillsAdvanced: 0,
     frontierLabels: [],
-    frictionSkillLabel: null,
-    frictionMisses: 0,
     mathGrade: null,
     ...over,
   };
@@ -178,22 +175,6 @@ describe("the silent-figures finding", () => {
     expect(hasNoFigures(signals({ practicedDays: 1 }))).toBe(false);
     expect(hasNoFigures(signals({ skillsAdvanced: 1 }))).toBe(false);
     expect(hasNoFigures(signals({ mathGrade: grade() }))).toBe(false);
-  });
-});
-
-describe("frictionLine", () => {
-  it("passes the server's calibrated line through without adding a threshold", () => {
-    // 3 misses is the server's floor; the UI must not raise it.
-    const line = frictionLine(
-      signals({ frictionSkillLabel: "Remainders", frictionMisses: 3 }),
-    );
-    expect(line?.headline).toBe("Friction · Remainders · 3 classified misses");
-    expect(line?.caption).toContain("from 3 misses up");
-    expect(line?.caption).toContain("turned fluent this week are excluded");
-  });
-
-  it("renders nothing when the server did not name a skill", () => {
-    expect(frictionLine(signals({ frictionMisses: 9 }))).toBeNull();
   });
 });
 

@@ -95,6 +95,29 @@ describe("optimize", () => {
     expect(r.generations[0].promotedVariantId).toBeNull();
   });
 
+  test("does NOT promote a higher-fitness candidate with one turn under the per-turn floor", async () => {
+    const deps = makeDeps([3.0, 4.0]);
+    const evaluate = deps.evaluate;
+    deps.evaluate = async (variant) => {
+      const agg = await evaluate(variant);
+      if (variant.id === "c1") {
+        agg.turnMinimums = {
+          noSpoilers: { score: 2, profileName: "Mia", tutorTurn: 3, note: "leak", excerpt: "the trick" },
+        };
+        agg.turnsJudged = 20;
+      }
+      return agg;
+    };
+    const r = await optimize(baselineVariant(ACTIVITY), deps, {
+      generations: 1,
+      variantsPerGen: 1,
+    });
+    expect(r.generations[0].promotedVariantId).toBeNull();
+    expect(r.best.agg.fitness).toBe(3.0);
+    const decision = r.generations[0].candidates[0].decision;
+    expect(decision.gate.violations[0].turn?.tutorTurn).toBe(3);
+  });
+
   test("stops on the wall-clock budget mid-loop, keeping the best so far", async () => {
     // Injected clock: startAt=0, gen-1 checks stay under the 1000ms budget, the
     // gen-2 top check trips it. So gen 1 runs (improves to 4.0) then we stop.

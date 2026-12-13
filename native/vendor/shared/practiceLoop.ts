@@ -90,6 +90,145 @@ export const SPIRAL_RECOVERY_WON_CLOSE =
 export const SPIRAL_WARM_CLOSE =
   "All good — you put in real work today. That's the part that counts.";
 
+// ── The persistent-skill opener (entry "persistent") ─────────────────────────
+//
+// A skill the weekly classifier calls persistent opens a LATER sitting with the
+// problem that tripped it (`practiceSession.opener`). It runs on the step-in's
+// own cards and machinery: the worked-step rung when the item has one, then the
+// tutor always, then ONE fresh problem, then back into the day's practice.
+// Nothing has been missed yet this sitting, so none of the step-in's
+// "tricky ones" / "rough stretch" / "call it a day" copy applies, and there is
+// no easy way out: right or wrong, the one move after the fresh problem is
+// "Keep practicing". Every opener branch below is keyed on `entry`.
+
+/** How an episode began: undefined is the three-miss step-in. */
+export type BreakerEntry = "persistent" | undefined;
+
+/** The opener card's body, and the tutor's first line. Names the problem,
+ *  never a score or a miss. */
+export const PERSISTENT_OPENER_BODY =
+  "This one was tricky last time. Let's look at it together.";
+export const PERSISTENT_HANDOFF_OPENER = PERSISTENT_OPENER_BODY;
+/** After the fresh problem. Neither line is a verdict on the scholar. */
+export const PERSISTENT_FRESH_CORRECT_CLOSE = "Nice. That one's coming along.";
+/** The opener's recovery card when its fresh problem's request failed. */
+export const PERSISTENT_FRESH_FAILED_LINE = "The fresh problem couldn’t load yet.";
+/** The opener's close after its fresh answer was saved offline, ungraded. */
+export const PERSISTENT_FRESH_QUEUED_CLOSE =
+  "Saved. We'll check this one when you're back online.";
+export const PERSISTENT_FRESH_NOT_YET_CLOSE =
+  "Not yet. We'll come back to it another day.";
+/** The one control after the fresh problem: drop the opener, load the run. */
+export const PERSISTENT_CONTINUE_LABEL = "Keep practicing";
+
+/**
+ * The `persistentOpener` capability argument for a `practiceSession` load.
+ * Both clients send it under the SAME rule: the scholar's own ordinary run,
+ * so never a staff rehearsal, a scoped run (problem set, tune-up, bonus round,
+ * targeted skill) or the opt-in stretch tile. The server applies its own
+ * exclusions on top; this keeps the two clients from disagreeing.
+ */
+export function persistentOpenerArg<TriggerId extends string>(run: {
+  rehearse: boolean;
+  scoped: boolean;
+  stretch: boolean;
+  /** The openers the scholar left on this mount (`loadRun.declinedOpenerIds`):
+   *  the server offers none of them again. */
+  declinedTriggerIds?: readonly TriggerId[];
+}):
+  | { persistentOpener: true; declinedOpenerTriggerIds?: TriggerId[] }
+  | Record<string, never> {
+  if (run.rehearse || run.scoped || run.stretch) return {};
+  const declined = run.declinedTriggerIds ?? [];
+  return declined.length > 0
+    ? { persistentOpener: true, declinedOpenerTriggerIds: [...declined] }
+    : { persistentOpener: true };
+}
+
+/**
+ * What one `/practice-handoff` (or `/practice-dialogue`) response means for
+ * the chat, for both clients. Only a `reply` is a tutor turn. A body without
+ * one is an error even when it also says `ended` (the server's failure body
+ * is `{ error, ended: true }`): the chat stays open on its error line with the
+ * scholar's message kept, and the breaker's chat is NOT ended by it.
+ */
+export function handoffTurnOutcome(data: {
+  reply?: unknown;
+  ended?: unknown;
+  error?: unknown;
+}):
+  | { kind: "reply"; reply: string; ended: boolean; error: string | null }
+  | { kind: "error"; error: string } {
+  const error = typeof data.error === "string" ? data.error : null;
+  if (typeof data.reply === "string") {
+    return { kind: "reply", reply: data.reply, ended: data.ended === true, error };
+  }
+  return { kind: "error", error: error ?? "Something hiccuped — try again." };
+}
+
+/**
+ * Whether the opener's tutor chat offers "I've got it — try a fresh one".
+ * The opener runs the tutor before its fresh problem and has no easy way out,
+ * so the button waits until the scholar has sent at least one message in this
+ * chat (a reload starts a new chat, so it waits again), and shows at once when
+ * the chat is on an error line, so a tutor outage never traps anyone. Until
+ * then the composer is the way forward. The step-in's chat does not use it.
+ */
+export function persistentChatFreshOffered(chat: {
+  messages: readonly { role: string }[];
+  error: string | null;
+}): boolean {
+  return chat.error !== null || chat.messages.some((message) => message.role === "user");
+}
+
+/**
+ * Whether a tutor reply marked `ended` ends a breaker's chat at once (the
+ * machine's `lane:coachEnded`, which serves the fresh problem). The step-in's
+ * chat does. The opener's does not: its last reply stays on screen with the
+ * composer closed until the scholar taps "I've got it — try a fresh one", so
+ * the reply is read before the fresh problem replaces it. No timer.
+ */
+export function breakerChatEndsOnReply(entryMode: string | undefined): boolean {
+  return entryMode === "spiral";
+}
+
+/**
+ * Whether the opener chat's "I've got it — try a fresh one" is disabled: while
+ * the screen is busy, and while a tutor reply is on its way (a tap then ended
+ * the chat and dropped the reply). Both clients use it.
+ */
+export function persistentChatFreshDisabled(chat: { loading: boolean }, busy: boolean): boolean {
+  return busy || chat.loading;
+}
+
+/** How long a tutor chat request may take before it counts as unreachable. */
+export const HANDOFF_FETCH_TIMEOUT_MS = 30_000;
+
+/**
+ * Run a request with an abort signal that fires after `ms`, and reject at
+ * `ms` even if the request ignores the signal, so a stalled tutor chat
+ * request lands in its caller's "Couldn't reach the tutor" catch instead of
+ * holding every chat control disabled. Both clients use it.
+ */
+export async function withAbortTimeout<T>(
+  run: (signal: AbortSignal) => Promise<T>,
+  ms: number,
+): Promise<T> {
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timedOut = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      controller.abort();
+      reject(new Error("The request timed out"));
+    }, ms);
+  });
+  try {
+    return await Promise.race([run(controller.signal), timedOut]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 /** How far the trigger item's pushed repair rung has got. `unavailable` means
  *  the item had no openable worked step (or serving one failed) — the coach
  *  becomes the offer, never a dead end. */
@@ -217,7 +356,7 @@ export async function requestBreakerEasyFinish<T>(
   return { item, events: [{ type: "easyRequested" }] };
 }
 
-export type BreakerControl = "checkStep" | "coach" | "easyFinish";
+export type BreakerControl = "checkStep" | "coach" | "easyFinish" | "continue";
 
 export interface BreakerControls {
   /** The recommended next move, or null while a card is still loading (or when
@@ -236,7 +375,16 @@ export interface BreakerControls {
 export function breakerControls(
   flow: BreakerFlow,
   freshAvailable = true,
+  entry?: BreakerEntry,
 ): BreakerControls {
+  if (entry === "persistent") {
+    // No easy way out, and no coach button: the tutor opens by itself.
+    if (flow.stage === "repair" && flow.repair === "open") {
+      return { primary: "checkStep", peers: [] };
+    }
+    if (flow.stage === "close") return { primary: "continue", peers: [] };
+    return { primary: null, peers: [] };
+  }
   if (flow.stage === "repair") {
     if (flow.repair === "opening") return { primary: null, peers: ["easyFinish"] };
     if (flow.repair === "unavailable") return { primary: "coach", peers: ["easyFinish"] };
@@ -255,6 +403,14 @@ export function breakerControls(
       ? { primary: null, peers: ["easyFinish"] }
       : { primary: "easyFinish", peers: [] };
   }
+  if (flow.stage === "fresh") {
+    // An item stage: the answer surface owns the screen, and the quiet exit
+    // sits under it until the fresh item is answered right. (The opener has
+    // none: its branch above returns first.)
+    return flow.fresh?.correct
+      ? { primary: null, peers: [] }
+      : { primary: null, peers: ["easyFinish"] };
+  }
   if (flow.stage === "close" && flow.fresh && !flow.fresh.correct && !flow.easy) {
     // A missed fresh item must never loop into another hard one.
     return { primary: "easyFinish", peers: [] };
@@ -268,13 +424,24 @@ export function breakerControlLabel(control: BreakerControl): string {
       return "Check this step";
     case "coach":
       return SPIRAL_COACH_LABEL;
+    case "continue":
+      return PERSISTENT_CONTINUE_LABEL;
     default:
       return SPIRAL_OFFER_SECONDARY;
   }
 }
 
 /** The card's body copy for the current state (null once an item owns the screen). */
-export function breakerBody(flow: BreakerFlow, freshAvailable = true): string | null {
+export function breakerBody(
+  flow: BreakerFlow,
+  freshAvailable = true,
+  entry?: BreakerEntry,
+): string | null {
+  if (entry === "persistent") {
+    if (flow.stage === "repair") return PERSISTENT_OPENER_BODY;
+    if (flow.stage === "coach") return SPIRAL_FRESH_BODY;
+    return null;
+  }
   if (flow.stage === "repair") {
     if (flow.repair === "unavailable") return SPIRAL_REPAIR_NO_STEP_BODY;
     if (flow.repair === "done") {
@@ -430,8 +597,20 @@ export function breakerEasySubmitArgs<T extends string>(args: {
 /** The closing line for a breaker episode. A verified recovery is spoken by the
  *  canonical closure headline instead (shared/closureLines.ts), so this covers
  *  only the honest, warm ends. */
-export function breakerCloseLine(flow: BreakerFlow): string {
+export function breakerCloseLine(flow: BreakerFlow, entry?: BreakerEntry): string {
+  if (entry === "persistent") {
+    // An answer saved offline has no grade yet: say so, claim nothing.
+    if (!flow.fresh) return PERSISTENT_FRESH_QUEUED_CLOSE;
+    return flow.fresh.correct
+      ? PERSISTENT_FRESH_CORRECT_CLOSE
+      : PERSISTENT_FRESH_NOT_YET_CLOSE;
+  }
   return flow.easy === "correct" ? SPIRAL_RECOVERY_WON_CLOSE : SPIRAL_WARM_CLOSE;
+}
+
+/** The tutor's first line for a breaker-owned chat. */
+export function breakerHandoffOpener(entry?: BreakerEntry): string {
+  return entry === "persistent" ? PERSISTENT_HANDOFF_OPENER : SPIRAL_HANDOFF_OPENER;
 }
 
 /** Legacy `recordBreakerOutcome.offer`, kept truthful under the new mechanism:
@@ -952,6 +1131,17 @@ export function comesBackLine(phrase: string): string {
  *  drill session, so a kid sees the same words everywhere. Honesty is the smart
  *  move, never a failure. */
 export const DONT_KNOW_LABEL = "I haven't learned this yet";
+
+/** The two things a scholar can own up to after a CORRECT answer, in the order
+ *  the help row shows them. They are one choice — at most one is lit — and the
+ *  server takes the same `kind` (`practiceSkills.reportHelpUsed`). "That was a
+ *  lucky guess" is a scholar's own wording, from an idea filed in the Workshop. */
+export const SELF_REPORT_KINDS = ["help", "guess"] as const;
+export type SelfReportKind = (typeof SELF_REPORT_KINDS)[number];
+export const SELF_REPORT_LABELS: Record<SelfReportKind, string> = {
+  help: "I did this with help",
+  guess: "That was a lucky guess",
+};
 
 /** The corner-stamp for an honest don't-know — placement's probe and the
  *  "Can you already do this?" framed item. A don't-know is honesty, not a wrong

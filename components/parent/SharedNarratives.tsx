@@ -33,6 +33,7 @@ import { api } from "@/convex/_generated/api";
 import type { Id } from "@/convex/_generated/dataModel";
 import { ParentPortfolioItemGrid } from "@/components/parent/ParentPortfolioCard";
 import type { ParentPortfolioItem } from "@/components/parent/ParentPortfolioViewer";
+import { ReportText } from "@/components/narrative/ReportText";
 
 type NarrativeSection = { key: string; title: string; body: string };
 type SharedNarrative = {
@@ -167,15 +168,7 @@ function NarrativeCard({
                 {s.title}
               </Text>
             )}
-            <Text
-              fontFamily="body"
-              fontSize="sm"
-              color="charcoal.500"
-              lineHeight="1.6"
-              whiteSpace="pre-wrap"
-            >
-              {s.body}
-            </Text>
+            <ReportText body={s.body} />
           </Box>
         ))}
 

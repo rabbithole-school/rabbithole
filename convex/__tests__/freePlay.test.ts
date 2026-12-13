@@ -82,7 +82,7 @@ async function seed(
       title: "Build a pond",
       kind: "vibecode",
       order: 0,
-      editAccess: opts.editAccess ?? "afterCompletion",
+      editAccess: opts.editAccess ?? "always",
       buildContract: opts.buildContract ?? CONTRACT,
     });
     const sessionId = await ctx.db.insert("sessions", {
@@ -194,22 +194,23 @@ describe("free play eligibility", () => {
     ).rejects.toThrow(/playOnly/);
   });
 
-  test("assignment version not complete → not eligible", async () => {
+  test("a saved idea is the scholar's to ask for before they send the app", async () => {
     const t = convexTest(schema, modules);
     const s = await seed(t, { complete: false });
-    expect(await eligible(t, s)).toBe(false);
+    expect(await eligible(t, s)).toBe(true);
     const as = await asUser(t, s.scholarId);
-    await expect(
-      as.mutation(api.sessions.startFreePlay, { sessionId: s.sessionId }),
-    ).rejects.toThrow(/notComplete/);
+    const { sessionId } = await as.mutation(api.sessions.startFreePlay, {
+      sessionId: s.sessionId,
+    });
+    expect(sessionId).toBe(s.sessionId);
   });
 
-  test("complete + parked ideas → eligible (afterCompletion and always)", async () => {
+  test("parked ideas → eligible, sent or not, and under a legacy afterCompletion", async () => {
     const t = convexTest(schema, modules);
     expect(await eligible(t, await seed(t))).toBe(true);
-    expect(await eligible(t, await seed(t, { editAccess: "always" }))).toBe(
-      true,
-    );
+    expect(
+      await eligible(t, await seed(t, { editAccess: "afterCompletion", complete: false })),
+    ).toBe(true);
   });
 
   test("someone else's session → not eligible and Forbidden", async () => {
@@ -535,7 +536,7 @@ describe("Build it now is for app activities only", () => {
     const s = await seedEssay(t, {
       activity: {
         appActivity: true,
-        editAccess: "afterCompletion",
+        editAccess: "always",
         deliverable: { kind: "artifact", prompt: "Build it.", mode: "none", criteria: [] },
       },
     });

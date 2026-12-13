@@ -38,13 +38,9 @@ import {
 import { scheduleWeekdayDayKey } from "../../shared/scheduleWeek";
 import { minuteOfDayFromLocalTime } from "../../shared/deviceActivityContext";
 import { groupsContainingRoster } from "./classLink";
-import { isOpenUntilKind } from "./pushes";
+import { pushOpenUntil } from "./pushes";
 import { isClosedDay, type SchoolClosure } from "../../shared/schoolClosures";
-import {
-  openUntilClosesAt,
-  openUntilDayKey,
-  openUntilWeekdayPhrase,
-} from "../../shared/openUntil";
+import { openUntilDayKey, openUntilWeekdayPhrase } from "../../shared/openUntil";
 
 export type GiveState = "planned" | "live" | "finished";
 export type GivePlace = "class" | "allDay" | "other";
@@ -518,16 +514,7 @@ export async function loadGridGives(
         afterEnd: push.afterEnd,
         carried,
         openUntilLabel: (() => {
-          const closesAt = openUntilClosesAt(
-            {
-              mode: "classFocus",
-              setAt: push.setAt,
-              startsAt: push.startsAt,
-              endsAt: push.endsAt,
-              openUntilKind: isOpenUntilKind(push),
-            },
-            timeZone,
-          );
+          const closesAt = pushOpenUntil(push);
           return closesAt != null ? openUntilWeekdayPhrase(closesAt, timeZone) : null;
         })(),
         assignmentTeacherId: info.assignment?.teacherId ?? null,
@@ -708,16 +695,10 @@ export async function loadGridGives(
   // a cleared, withdrawn or closed give is drawn in its start week only.
   for (const push of open) {
     if (!drawable(push) || push.setAt === undefined) continue;
-    const closesAt = openUntilClosesAt(
-      {
-        mode: "classFocus", setAt: push.setAt, startsAt: push.startsAt, endsAt: push.endsAt,
-        openUntilKind: isOpenUntilKind(push),
-      },
-      timeZone,
-    );
+    const closesAt = pushOpenUntil(push);
     if (closesAt == null) continue;
-    // Started in an earlier week (that week drew it), by the same start
-    // `isOpenUntil` reads, and still open on or after this Monday.
+    // Started in an earlier week (that week drew it), and still open on or
+    // after this Monday.
     if (dayKeyForTimezone(push.setAt, timeZone) >= dayKeys[0]) continue;
     const closeDay = openUntilDayKey(closesAt, timeZone);
     if (closeDay < dayKeys[0]) continue;

@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import schema from "../schema";
 import { api, internal } from "../_generated/api";
 import type { Doc, Id } from "../_generated/dataModel";
+import { TEST_ACCOUNT_IDS } from "../lib/testAccounts";
 import {
   seedOperationsStaff,
   seedScholarInInstitution,
@@ -355,7 +356,6 @@ describe("SEL synthesis read model", () => {
           sessionId,
           concernFlags: ["frustration"],
           summary: longText,
-          suggestedIntervention: longText,
         });
       }
     });
@@ -391,11 +391,19 @@ describe("SEL synthesis read model", () => {
         "note",
         "body",
         "summary",
-        "suggestedIntervention",
       ]) {
         const value = evidence.details[field];
         if (typeof value === "string") expect(value.length).toBe(500);
       }
+    }
+    // The observer's scores are not evidence (retired Dec 2026): an analysis
+    // contributes its concern flags and summary only.
+    for (const evidence of byKind.get("analysis") ?? []) {
+      expect(Object.keys(evidence.details).sort()).toEqual([
+        "concernFlags",
+        "sessionId",
+        "summary",
+      ]);
     }
   });
 
@@ -713,5 +721,44 @@ describe("SEL synthesis batched roster read (forScholarsWeek)", () => {
         weekKey: "2026-08-20",
       }),
     ).rejects.toThrow(/limit is 60/);
+  });
+});
+
+describe("eligibleScholarsForWeek", () => {
+  test("covers enrolled, current scholars only, never the test account", async () => {
+    const t = convexTest(schema, modules);
+    const institutionId = await seedTestInstitution(t);
+    const kept = await seedScholarInInstitution(t, {
+      institutionId,
+      name: "Ala Scholar",
+    });
+    const guest = await seedScholarInInstitution(t, {
+      institutionId,
+      name: "Guest Scholar",
+    });
+    const withdrawn = await seedScholarInInstitution(t, {
+      institutionId,
+      name: "Left Scholar",
+    });
+    const tester = await seedScholarInInstitution(t, {
+      institutionId,
+      name: "Tester Scholar",
+    });
+    await t.run(async (ctx) => {
+      await ctx.db.patch(guest, { enrollmentStanding: "program_guest" });
+      await ctx.db.patch(withdrawn, { withdrawnOn: "2026-11-14" });
+    });
+    // convex-test can't seed a fixed id, so mark this run's account as a test.
+    const testAccounts = TEST_ACCOUNT_IDS as Set<string>;
+    testAccounts.add(tester);
+    try {
+      expect(
+        await t.query(internal.selSyntheses.eligibleScholarsForWeek, {
+          institutionId,
+        }),
+      ).toEqual([kept]);
+    } finally {
+      testAccounts.delete(tester);
+    }
   });
 });

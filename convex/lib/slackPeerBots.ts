@@ -11,12 +11,20 @@
 //     Rabbithole stays out of it.
 //  2. Once Claude has posted in a thread, it owns the thread: Rabbithole answers
 //     there only when someone mentions it directly (Slack's `app_mention`).
+//     The same holds for a thread Rabbithole itself opened by tagging Claude
+//     at the top (rule 4 below): it is Claude's from the first reply.
 //  3. When Rabbithole does answer in such a thread, Claude's messages reach the
 //     model as a separate speaker, never as Rabbithole's own words (a bot
 //     message is otherwise read as the assistant's turn) and never as the
 //     requester's.
 //
-// All three decide from data already on the event or in the thread fetch: the
+//  4. A thread whose first message is Rabbithole's own and tags Claude was
+//     handed to Claude: an automatic job (claudeDispatch.ts) or a question a
+//     person asked Rabbithole to pass on. Replies there
+//     are for Claude, even before Claude has answered, so Rabbithole never
+//     answers a question it has just passed on.
+//
+// All four decide from data already on the event or in the thread fetch: the
 // mention tokens in the text, `bot_id`, and who posted. No table, no lookup.
 
 import type { SlackMessage } from "./slackApi";
@@ -61,6 +69,21 @@ export function mentionsPeerBot(
 /** Has Claude posted in this thread? Then it owns the thread (rule 2). */
 export function claudeHasJoinedThread(thread: readonly SlackMessage[]): boolean {
   return thread.some((m) => m.user === CLAUDE_TAG_SLACK_USER_ID);
+}
+
+/**
+ * Rule 4. Did Rabbithole open this thread by tagging Claude? The first message
+ * of a thread read is its root. Needs our own id: without it a root can't be
+ * told from another bot's, and the other rules still apply.
+ */
+export function handedToClaudeByRabbithole(
+  thread: readonly SlackMessage[],
+  botUserId: string | null,
+): boolean {
+  const root = thread[0];
+  if (!botUserId || !root || root.user !== botUserId) return false;
+  if (root.thread_ts && root.ts && root.thread_ts !== root.ts) return false;
+  return extractMentionedUserIds(root.text ?? "").includes(CLAUDE_TAG_SLACK_USER_ID);
 }
 
 /** Did Claude post in this thread, or does any message mention it? Only then

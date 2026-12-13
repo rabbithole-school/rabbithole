@@ -1406,7 +1406,11 @@ export const getScholarMastery = internalQuery({
 export const getScholarInterests = internalQuery({
   args: {
     scholarId: v.id("users"),
-    audience: v.union(v.literal("teacher"), v.literal("parent")),
+    audience: v.union(
+      v.literal("teacher"),
+      v.literal("parent"),
+      v.literal("self"),
+    ),
   },
   handler: async (ctx, args) =>
     readScholarInterests(ctx, args.scholarId, args.audience),
@@ -1445,11 +1449,14 @@ export const getSessionTranscript = internalQuery({
     scholarId: v.id("users"),
     sessionId: v.optional(v.id("sessions")),
     limit: v.optional(v.number()),
+    // The calling action's clock, for the app's last-7-days time.
+    now: v.optional(v.number()),
   },
   handler: async (ctx, args) =>
     readSessionTranscript(ctx, args.scholarId, {
       sessionId: args.sessionId,
       limit: args.limit,
+      now: args.now,
     }),
 });
 

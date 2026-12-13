@@ -2960,7 +2960,7 @@ describe("notification producers (Phase 3)", () => {
     expect(queued).toHaveLength(0);
   });
 
-  test("flushActivityUpdates replies in today's check-in thread and marks rows sent", async () => {
+  test("flushActivityUpdates replies under today's end-of-day post and marks rows sent", async () => {
     const t = convexTest(schema, modules);
     const institutionId = await seedInstitution(t, "moli");
     const teacherId = await seedUser(t, "teacher");
@@ -3058,7 +3058,7 @@ describe("notification producers (Phase 3)", () => {
     }
   });
 
-  test("flushActivityUpdates keeps rows queued until today's check-in thread exists", async () => {
+  test("flushActivityUpdates keeps today's rows queued while the day has no end-of-day post", async () => {
     const t = convexTest(schema, modules);
     const institutionId = await seedInstitution(t, "moli-no-thread");
     const teacherId = await seedUser(t, "teacher");
@@ -3085,7 +3085,7 @@ describe("notification producers (Phase 3)", () => {
     process.env.SLACK_BOT_TOKEN = "xoxb-test";
     const realFetch = globalThis.fetch;
     globalThis.fetch = (async () => {
-      throw new Error("should not call Slack without a check-in thread");
+      throw new Error("should not call Slack without an end-of-day post");
     }) as typeof fetch;
     try {
       expect(
@@ -3099,6 +3099,330 @@ describe("notification producers (Phase 3)", () => {
     );
     expect(rows).toHaveLength(1);
     expect(rows[0].sent).toBe(false);
+  });
+
+  test("flushActivityUpdates drops a finished day's lines that never got a post, and makes no thread for them", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const monday = Date.parse("2026-07-27T22:00:00.000Z"); // Mon 12:00 PM HST
+    const tuesday = Date.parse("2026-07-28T22:00:00.000Z"); // Tue 12:00 PM HST
+    const realFetch = globalThis.fetch;
+    try {
+      vi.setSystemTime(monday);
+      const t = convexTest(schema, modules);
+      const institutionId = await seedInstitution(t, "moli-past-day");
+      const teacherId = await seedUser(t, "teacher");
+      const scholarId = await seedUser(t, "scholar", {
+        username: "past-day-scholar",
+        institutionId,
+      });
+      const ids = await t.run(async (ctx) => {
+        const groupId = await ctx.db.insert("scholarGroups", {
+          teacherId,
+          institutionId,
+          name: "Geckos",
+          scholarIds: [scholarId],
+          slackChannelId: "C-PAST",
+        });
+        const mondayRow = await ctx.db.insert("slackNotificationQueue", {
+          groupId,
+          channelId: "C-PAST",
+          text: "**Past Day Scholar** completed **A**",
+          sent: false,
+        });
+        return { groupId, mondayRow };
+      });
+      vi.setSystemTime(tuesday);
+      const tuesdayRow = await t.run((ctx) =>
+        ctx.db.insert("slackNotificationQueue", {
+          groupId: ids.groupId,
+          channelId: "C-PAST",
+          text: "**Past Day Scholar** submitted **B**",
+          sent: false,
+        }),
+      );
+
+      process.env.SLACK_BOT_TOKEN = "xoxb-test";
+      globalThis.fetch = (async () => {
+        throw new Error("should not call Slack without an end-of-day post");
+      }) as typeof fetch;
+      expect(
+        await t.action(internal.slackNotifications.flushActivityUpdates, {}),
+      ).toEqual({ postedChannels: 0, skippedChannels: 1 });
+
+      const rows = await t.run(async (ctx) => ({
+        monday: await ctx.db.get(ids.mondayRow),
+        tuesday: await ctx.db.get(tuesdayRow),
+        checkins: await ctx.db.query("eodCheckins").collect(),
+      }));
+      // Monday ended with no post, so its line is dropped unsent.
+      expect(rows.monday?.sent).toBe(true);
+      // Tuesday's post may still come this afternoon.
+      expect(rows.tuesday?.sent).toBe(false);
+      expect(rows.checkins).toEqual([]);
+    } finally {
+      globalThis.fetch = realFetch;
+      vi.useRealTimers();
+    }
+  });
+
+  test("flushActivityUpdates holds a past day's lines while that day's post is still retrying", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const monday = Date.parse("2026-07-27T22:00:00.000Z"); // Mon 12:00 PM HST
+    const tuesday = Date.parse("2026-07-28T22:00:00.000Z"); // Tue 12:00 PM HST
+    const realFetch = globalThis.fetch;
+    try {
+      vi.setSystemTime(monday);
+      const t = convexTest(schema, modules);
+      const institutionId = await seedInstitution(t, "moli-retrying");
+      const teacherId = await seedUser(t, "teacher");
+      const scholarId = await seedUser(t, "scholar", {
+        username: "retrying-scholar",
+        institutionId,
+      });
+      const ids = await t.run(async (ctx) => {
+        const groupId = await ctx.db.insert("scholarGroups", {
+          teacherId,
+          institutionId,
+          name: "Geckos",
+          scholarIds: [scholarId],
+          slackChannelId: "C-RETRY",
+        });
+        const row = await ctx.db.insert("slackNotificationQueue", {
+          groupId,
+          channelId: "C-RETRY",
+          text: "**Retrying Scholar** completed **A**",
+          sent: false,
+        });
+        // Monday's builds post failed once and waits for its retry.
+        const checkinId = await ctx.db.insert("eodCheckins", {
+          channelId: "C-RETRY",
+          dateKey: checkinDayKey(monday),
+          lifecycle: "reply_pending",
+          institutionId,
+          groupIds: [groupId],
+          postedAt: monday,
+          retryAttempts: 1,
+        });
+        return { row, checkinId };
+      });
+
+      process.env.SLACK_BOT_TOKEN = "xoxb-test";
+      vi.setSystemTime(tuesday);
+      globalThis.fetch = (async () => {
+        throw new Error("should not post before Monday's thread exists");
+      }) as typeof fetch;
+      expect(
+        await t.action(internal.slackNotifications.flushActivityUpdates, {}),
+      ).toEqual({ postedChannels: 0, skippedChannels: 1 });
+      expect((await t.run((ctx) => ctx.db.get(ids.row)))?.sent).toBe(false);
+
+      // The retry lands: the line goes under Monday's builds post.
+      await t.run((ctx) =>
+        ctx.db.patch(ids.checkinId, { lifecycle: "completed", threadTs: "300.1" }),
+      );
+      const posts: Array<Record<string, unknown>> = [];
+      globalThis.fetch = (async (url: RequestInfo | URL, init?: RequestInit) => {
+        const json = (body: unknown) =>
+          new Response(JSON.stringify(body), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        if (String(url).includes("conversations.replies")) {
+          return json({ ok: true, messages: [] });
+        }
+        posts.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+        return json({ ok: true, ts: "300.2" });
+      }) as typeof fetch;
+      expect(
+        await t.action(internal.slackNotifications.flushActivityUpdates, {}),
+      ).toEqual({ postedChannels: 1, skippedChannels: 0 });
+      expect(posts).toHaveLength(1);
+      expect(posts[0]).toMatchObject({ channel: "C-RETRY", thread_ts: "300.1" });
+      expect((await t.run((ctx) => ctx.db.get(ids.row)))?.sent).toBe(true);
+    } finally {
+      globalThis.fetch = realFetch;
+      vi.useRealTimers();
+    }
+  });
+
+  test("flushActivityUpdates uses a post that landed even when its row ended failed", async () => {
+    const t = convexTest(schema, modules);
+    const institutionId = await seedInstitution(t, "moli-failed-row");
+    const teacherId = await seedUser(t, "teacher");
+    const scholarId = await seedUser(t, "scholar", {
+      username: "failed-row-scholar",
+      institutionId,
+    });
+    const row = await t.run(async (ctx) => {
+      const groupId = await ctx.db.insert("scholarGroups", {
+        teacherId,
+        institutionId,
+        name: "Geckos",
+        scholarIds: [scholarId],
+        slackChannelId: "C-FAILED",
+      });
+      // Friday's roundup landed; the builds ran out of retries.
+      await ctx.db.insert("eodCheckins", {
+        channelId: "C-FAILED",
+        dateKey: checkinDayKey(Date.now()),
+        threadTs: "400.1",
+        lifecycle: "failed",
+        institutionId,
+        groupIds: [groupId],
+        postedAt: Date.now(),
+        retryAttempts: 5,
+      });
+      return await ctx.db.insert("slackNotificationQueue", {
+        groupId,
+        channelId: "C-FAILED",
+        text: "**Failed Row Scholar** completed **A**",
+        sent: false,
+      });
+    });
+
+    process.env.SLACK_BOT_TOKEN = "xoxb-test";
+    const posts: Array<Record<string, unknown>> = [];
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = (async (url: RequestInfo | URL, init?: RequestInit) => {
+      const json = (body: unknown) =>
+        new Response(JSON.stringify(body), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      if (String(url).includes("conversations.replies")) {
+        return json({ ok: true, messages: [] });
+      }
+      posts.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+      return json({ ok: true, ts: "400.2" });
+    }) as typeof fetch;
+    try {
+      expect(
+        await t.action(internal.slackNotifications.flushActivityUpdates, {}),
+      ).toEqual({ postedChannels: 1, skippedChannels: 0 });
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+    expect(posts).toHaveLength(1);
+    expect(posts[0]).toMatchObject({ channel: "C-FAILED", thread_ts: "400.1" });
+    expect((await t.run((ctx) => ctx.db.get(row)))?.sent).toBe(true);
+  });
+
+  test("flushActivityUpdates drops a day whose thread is gone, and the next day still gets its update", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const monday = Date.parse("2026-07-27T22:00:00.000Z"); // Mon 12:00 PM HST
+    const tuesday = Date.parse("2026-07-28T22:00:00.000Z"); // Tue 12:00 PM HST
+    const realFetch = globalThis.fetch;
+    try {
+      vi.setSystemTime(monday);
+      const t = convexTest(schema, modules);
+      const institutionId = await seedInstitution(t, "moli-gone-thread");
+      const teacherId = await seedUser(t, "teacher");
+      const scholarId = await seedUser(t, "scholar", {
+        username: "gone-thread-scholar",
+        institutionId,
+      });
+      const ids = await t.run(async (ctx) => {
+        const groupId = await ctx.db.insert("scholarGroups", {
+          teacherId,
+          institutionId,
+          name: "Geckos",
+          scholarIds: [scholarId],
+          slackChannelId: "C-GONE",
+        });
+        const mondayRow = await ctx.db.insert("slackNotificationQueue", {
+          groupId,
+          channelId: "C-GONE",
+          text: "**Gone Thread Scholar** completed **A**",
+          sent: false,
+        });
+        // Monday's builds post went out, and someone deleted it since.
+        await ctx.db.insert("eodCheckins", {
+          channelId: "C-GONE",
+          dateKey: checkinDayKey(monday),
+          threadTs: "100.1",
+          lifecycle: "completed",
+          institutionId,
+          groupIds: [groupId],
+          postedAt: monday,
+        });
+        return { groupId, mondayRow };
+      });
+      vi.setSystemTime(tuesday);
+      const tuesdayRow = await t.run(async (ctx) => {
+        const row = await ctx.db.insert("slackNotificationQueue", {
+          groupId: ids.groupId,
+          channelId: "C-GONE",
+          text: "**Gone Thread Scholar** submitted **B**",
+          sent: false,
+        });
+        await ctx.db.insert("eodCheckins", {
+          channelId: "C-GONE",
+          dateKey: checkinDayKey(tuesday),
+          threadTs: "200.1",
+          lifecycle: "completed",
+          institutionId,
+          groupIds: [ids.groupId],
+          postedAt: tuesday,
+        });
+        return row;
+      });
+
+      process.env.SLACK_BOT_TOKEN = "xoxb-test";
+      const json = (body: unknown) =>
+        new Response(JSON.stringify(body), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      const posts: Array<Record<string, unknown>> = [];
+      let mondayThreadError = "ratelimited";
+      globalThis.fetch = (async (url: RequestInfo | URL, init?: RequestInit) => {
+        if (String(url).includes("conversations.replies")) {
+          const ts = new URLSearchParams(String(init?.body)).get("ts");
+          return json(
+            ts === "100.1"
+              ? { ok: false, error: mondayThreadError }
+              : { ok: true, messages: [] },
+          );
+        }
+        posts.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+        return json({ ok: true, ts: "200.2" });
+      }) as typeof fetch;
+
+      // A passing Slack error holds every line for the next hour.
+      expect(
+        await t.action(internal.slackNotifications.flushActivityUpdates, {}),
+      ).toEqual({ postedChannels: 0, skippedChannels: 1 });
+      expect(posts).toHaveLength(0);
+      const held = await t.run(async (ctx) => ({
+        monday: await ctx.db.get(ids.mondayRow),
+        tuesday: await ctx.db.get(tuesdayRow),
+      }));
+      expect(held.monday?.sent).toBe(false);
+      expect(held.tuesday?.sent).toBe(false);
+
+      // An hour later Slack says Monday's thread is gone: its line is
+      // dropped, and Tuesday's goes under Tuesday's post in the same run.
+      mondayThreadError = "thread_not_found";
+      vi.setSystemTime(tuesday + 60 * 60_000);
+      expect(
+        await t.action(internal.slackNotifications.flushActivityUpdates, {}),
+      ).toEqual({ postedChannels: 1, skippedChannels: 0 });
+      expect(posts).toHaveLength(1);
+      expect(posts[0]).toMatchObject({ channel: "C-GONE", thread_ts: "200.1" });
+      expect(String(posts[0].markdown_text)).toContain("submitted **B**");
+      expect(String(posts[0].markdown_text)).not.toContain("completed **A**");
+      const after = await t.run(async (ctx) => ({
+        monday: await ctx.db.get(ids.mondayRow),
+        tuesday: await ctx.db.get(tuesdayRow),
+        checkins: await ctx.db.query("eodCheckins").collect(),
+      }));
+      expect(after.monday?.sent).toBe(true);
+      expect(after.tuesday?.sent).toBe(true);
+      expect(after.checkins.every((checkin) => !checkin.activityUpdate)).toBe(true);
+    } finally {
+      globalThis.fetch = realFetch;
+      vi.useRealTimers();
+    }
   });
 
   test("flushActivityUpdates reconciles an ambiguous post without duplicating it", async () => {

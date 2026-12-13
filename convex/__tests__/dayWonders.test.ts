@@ -1,4 +1,4 @@
-// The day's wonders (TRA-680): after the end-of-day check-in, one Slack
+// The day's wonders (TRA-680): after the end-of-day posts, one Slack
 // message per wonder in each linked class's channel, each its own thread
 // mapped to that kid and that wonder. Pins what goes out and what stays out
 // (a flagged kid, an unanswered wonder, another school's kid, a mixed-school
@@ -12,6 +12,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import schema from "../schema";
 import { internal } from "../_generated/api";
 import { threadFlavor } from "../lib/scholarThreadAccess";
+import { TEST_ACCOUNT_IDS } from "../lib/testAccounts";
 import type { Doc, Id } from "../_generated/dataModel";
 
 const modules = (
@@ -496,6 +497,28 @@ describe("the day's wonders", { timeout: 60_000 }, () => {
     const slack = fakeSlack();
 
     await runDay(t);
+
+    expect(firstLines(slack.posted)).toEqual(["*Quinn asked:* Why do cats purr?"]);
+    expect((await mappings(t)).map((row) => row.scholarId)).toEqual([w.quinn]);
+  });
+
+  test("a withdrawn kid and the test account stay out", async () => {
+    const t = convexTest(schema, modules);
+    const w = await seedWorld(t);
+    await insertWonder(t, w.quinn, "Why do cats purr?", "Nobody is quite sure.");
+    await insertWonder(t, w.remy, "Why is the sea salty?", "Rivers carry salt in.");
+    await insertWonder(t, w.ivy, "Why do owls hoot?", "To call to other owls.");
+    await t.run((ctx) => ctx.db.patch(w.remy, { withdrawnOn: "2026-07-20" }));
+    vi.advanceTimersByTime(MINUTE);
+    const slack = fakeSlack();
+    // convex-test can't seed a fixed id, so mark this run's account as a test.
+    const testAccounts = TEST_ACCOUNT_IDS as Set<string>;
+    testAccounts.add(w.ivy);
+    try {
+      await runDay(t);
+    } finally {
+      testAccounts.delete(w.ivy);
+    }
 
     expect(firstLines(slack.posted)).toEqual(["*Quinn asked:* Why do cats purr?"]);
     expect((await mappings(t)).map((row) => row.scholarId)).toEqual([w.quinn]);

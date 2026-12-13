@@ -8,7 +8,7 @@
  * Redaction (this is a SCHOLAR read): it touches ONLY practiceMastery (and only
  * its non-sensitive fields — skillKey, source, and the transition stamps) plus
  * nodeReveals and knowledgeNodes labels. It never reads or returns
- * practiceErrorEvents, practiceTuneups, activity completions, misconception
+ * practiceTuneups, activity completions, misconception
  * fields, mastery levels, or the FIRe implicit-credit fields
  * (lastImplicitAt/implicitCount). See
  * .claude/rules/rabbithole-prompt-design.md + FAUX_RESEARCH §5.

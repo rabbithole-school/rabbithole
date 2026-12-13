@@ -324,6 +324,17 @@ describe("deriveQuestState (pure)", () => {
     ).toBe("offered");
   });
 
+  test("offered when a rebuild Quest is approved but not begun; a session or completion still wins", () => {
+    expect(deriveQuestState({ ...ALL_FALSE, awaitingStart: true }).state).toBe("offered");
+    expect(
+      deriveQuestState({ ...ALL_FALSE, awaitingStart: true, hasLiveSession: true }).state,
+    ).toBe("active");
+    expect(
+      deriveQuestState({ ...ALL_FALSE, awaitingStart: true, allActivitiesComplete: true })
+        .state,
+    ).toBe("finished");
+  });
+
   test("dormant when active but no offer, no session, no completion, no badge", () => {
     expect(deriveQuestState(ALL_FALSE).state).toBe("dormant");
   });

@@ -115,6 +115,7 @@ export function useSessionDeliverable({
       shouldCheck,
       mode,
       appArtifactId,
+      sentNotice,
     }: {
       artifactId: Id<"artifacts">;
       shouldCheck: boolean;
@@ -123,6 +124,9 @@ export function useSessionDeliverable({
       mode?: "edit" | "play";
       /** The app open in the builder, so the check's turn reads that app. */
       appArtifactId?: Id<"artifacts">;
+      /** Shown as a toast once a send-only hand-in lands, so the scholar
+       *  knows it reached the teacher. The caller owns the words. */
+      sentNotice?: { title: string; description: string };
     }): Promise<PreparedRubricCheck | null> => {
       if (!activity) return null;
       try {
@@ -143,7 +147,10 @@ export function useSessionDeliverable({
           artifactId,
           intent: shouldCheck ? "check" : "send",
         });
-        if (!shouldCheck) return null;
+        if (!shouldCheck) {
+          if (sentNotice) toaster.success(sentNotice);
+          return null;
+        }
         return await startRubricCheck({
           sessionId,
           ...(mode ? { mode } : {}),

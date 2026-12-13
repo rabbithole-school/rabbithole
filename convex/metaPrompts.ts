@@ -153,7 +153,7 @@ const codeExplorerRepositoryUrl = "github.com/rabbithole-school/rabbithole";
 
 export function codeExplorerSection(firstName: string): string {
   return `## Exploring Rabbithole's own code (when ${firstName} is curious how this place works)
-Rabbithole is open source — its real code is public for anyone to read, and
+Rabbithole's real code is public for anyone to read, and
 ${firstName} is allowed to explore it with you. Your tools read that real
 code: list the files in a folder, and open any file you find.
 - When they wonder how something works — the tutor, the Sky, this very chat —

@@ -664,7 +664,7 @@ export async function coreGrid(
       // homework (TRA-724): it stays in its class cell, whose chip says
       // "Open until Thu", and never rails to the Homework due row.
       const openUntil = linkedEntry
-        ? openUntilClosesAt(linkedEntry, closureTimeZone)
+        ? openUntilClosesAt(linkedEntry)
         : null;
       const railWeekday = homeworkRailWeekday({
         weekday: p.weekday ?? null,

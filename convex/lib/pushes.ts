@@ -97,25 +97,16 @@ export function isOpenUntilKind(push: { timing: Pick<PushTiming, "kind"> }): boo
 
 /**
  * When an "Open until a date" give's window closes, or null for any other
- * push (shared/openUntil.ts `isOpenUntil`: the stored `openUntil` kind, else
- * the date guess). The scholar's Now tab files such a give under "Open from
- * class" with the unit activities given the same way, never under the class
- * section.
+ * push (shared/openUntil.ts `isOpenUntil`: the stored `openUntil` kind). The
+ * scholar's Now tab files such a give under "Open from class" with the unit
+ * activities given the same way, never under the class section.
  */
-export function pushOpenUntil(
-  push: PushEndInput & Pick<PushDoc, "setAt" | "startsAt">,
-  timeZone: string,
-): number | null {
-  return openUntilClosesAt(
-    {
-      mode: pushLane(push),
-      setAt: push.setAt,
-      startsAt: push.startsAt,
-      endsAt: explicitFocusEnd(push),
-      openUntilKind: isOpenUntilKind(push),
-    },
-    timeZone,
-  );
+export function pushOpenUntil(push: PushEndInput): number | null {
+  return openUntilClosesAt({
+    mode: pushLane(push),
+    endsAt: explicitFocusEnd(push),
+    openUntilKind: isOpenUntilKind(push),
+  });
 }
 
 /** A homework push's due date; null for focus or undated homework. */
@@ -352,12 +343,11 @@ export type ScheduleEntry = {
    *  meeting at its start. Write-side only: readers get it as `classId`. */
   homeworkClassId?: Id<"classes">;
   /** A timed class focus only: the teacher's finish. `true` = "Open until"
-   *  a later day, stored as the `openUntil` timing kind; `false` = "In that
+   *  a day, stored as the `openUntil` timing kind; `false` = "In that
    *  class", stored as `focus` (TRA-726). Read back from the stored kind, so
    *  a copy of an entry keeps the teacher's answer through a move, an
-   *  activation or more time. Absent = a writer that didn't say (a seed, a
-   *  dev tool, an older client's raw mode/endsAt): the schedule store then
-   *  decides by the dates and logs it (scheduleStore.ts `storedKind`). */
+   *  activation or more time. Every writer of a timed focus says: the
+   *  schedule store refuses an entry without it. */
   openUntilKind?: boolean;
 };
 
@@ -434,9 +424,8 @@ export function pushFieldsFromScheduleEntry(
       ? { timing: { kind: "homework" as const }, endsAt: entry.dueAt, afterEnd: "late" as const }
       : entry.endsAt !== undefined
         ? {
-            // The teacher's finish (TRA-726). An entry that doesn't say is
-            // written as `focus` here; the store may still store it as
-            // `openUntil` by its dates (scheduleStore.ts `storedKind`).
+            // The teacher's finish (TRA-726). The store refuses a timed focus
+            // that doesn't say (scheduleStore.ts `planScheduleWrite`).
             timing: { kind: entry.openUntilKind === true ? "openUntil" as const : "focus" as const },
             endsAt: entry.endsAt,
             afterEnd: "fade" as const,

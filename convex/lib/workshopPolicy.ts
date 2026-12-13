@@ -22,9 +22,11 @@ import { isTeacherRole } from "./roles";
 import { isAppActivity } from "../../shared/appSurface";
 import {
   defaultWorkshopMode,
+  editAccessOf,
   effectiveWorkshopMode,
   threadForMode,
   type EditAccess,
+  type StoredEditAccess,
   type EffectiveEditAccess,
   type WorkshopMode,
   type WorkshopThread,
@@ -43,21 +45,15 @@ export const EDIT_ACCESS_DEFAULT: EditAccess = "always";
  *  - `always` (and an activity without the field, or a session without an
  *    activity) → `allowed` — today's behavior.
  *  - `never` → `hidden`: Play is the only state, no control rendered.
- *  - `afterCompletion` → `allowed` once the scholar's completion row exists,
- *    `locked` before it.
+ *  - A stored LEGACY `afterCompletion` reads as `always` (`editAccessOf`):
+ *    sending the app to the teacher changes no rules (2026-11-23).
  */
 export function effectiveEditAccessFor(args: {
-  editAccess: EditAccess | null | undefined;
+  editAccess: StoredEditAccess | null | undefined;
   callerRole: string | null | undefined;
-  hasCompletion: boolean;
 }): EffectiveEditAccess {
   if (isTeacherRole(args.callerRole as Doc<"users">["role"])) return "allowed";
-  const policy = args.editAccess ?? EDIT_ACCESS_DEFAULT;
-  if (policy === "never") return "hidden";
-  if (policy === "afterCompletion") {
-    return args.hasCompletion ? "allowed" : "locked";
-  }
-  return "allowed";
+  return editAccessOf(args.editAccess) === "never" ? "hidden" : "allowed";
 }
 
 /**
@@ -102,7 +98,7 @@ export async function scholarHasCompletedActivity(
 }
 
 export type WorkshopPolicy = {
-  /** The activity's stored policy (`always` when absent). */
+  /** The activity's policy, read through `editAccessOf` (`always` when absent). */
   editAccess: EditAccess;
   /** The verdict for this caller on this session. */
   effectiveEditAccess: EffectiveEditAccess;
@@ -110,8 +106,7 @@ export type WorkshopPolicy = {
 
 /**
  * Gather the inputs and derive the verdict for `caller` viewing `session`.
- * Cheap: one activity read + one indexed completion scan, and the scan is
- * skipped unless the policy actually depends on it.
+ * Cheap: at most one activity read.
  */
 export async function resolveWorkshopPolicy(
   ctx: Pick<QueryCtx | MutationCtx, "db">,
@@ -141,25 +136,13 @@ export async function resolveWorkshopPolicy(
   const editAccess: EditAccess = args.session.sourceCustomAppId != null
     ? "never"
     : isAppActivity(activity)
-      ? (activity?.editAccess ?? EDIT_ACCESS_DEFAULT)
+      ? editAccessOf(activity?.editAccess)
       : EDIT_ACCESS_DEFAULT;
-  const needsCompletion =
-    editAccess === "afterCompletion" &&
-    activity != null &&
-    !isTeacherRole(args.caller.role);
-  const hasCompletion = needsCompletion
-    ? await scholarHasCompletedActivity(ctx, {
-        scholarId: args.session.userId,
-        activityId: activity._id,
-        assignmentId: args.session.assignmentId ?? null,
-      })
-    : false;
   return {
     editAccess,
     effectiveEditAccess: effectiveEditAccessFor({
       editAccess,
       callerRole: args.caller.role,
-      hasCompletion,
     }),
   };
 }
@@ -196,7 +179,7 @@ export type WorkshopOpening = {
  *
  *  - A teacher REHEARSING an app scholars only play (the session opened on an
  *    existing starter, `vibecodeStarterUsedAt`, and the activity's
- *    `editAccess` is `never` or `afterCompletion`) opens in Play, because
+ *    `editAccess` is `never`) opens in Play, because
  *    Play is what a scholar sees first. Edit stays available to the teacher
  *    (they may need to fix the app); it is just not the default, and the
  *    rehearsal is not a build hand-off, so no auto-kickoff fires.

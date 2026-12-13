@@ -10,6 +10,7 @@ import {
   DIMENSION_TOOL_DESCRIPTIONS,
 } from "./curriculumDimensions";
 import { PRIMARY_INSTITUTION_PROMPT_PROFILE } from "./primaryInstitutionPromptProfile";
+import { LABELED_TOOL_IDS } from "./toolLabels";
 import type {
   SimActivity,
   SimProfile,
@@ -213,28 +214,88 @@ function markerFor(tool: string): string {
   }
 }
 
-const KNOWN_TOOLS = [
-  "generate_image",
-  "create_code",
-  "edit_document",
-  "update_rubric_score",
-  "update_process_step",
-  "set_activity_angle",
-  "update_dossier",
-  "web_search",
-  "web_fetch",
-];
+/**
+ * Tools whose calls a scholar never sees in production: the tutor's private
+ * notes about the scholar. The judge gets a marker for them; the sim kid gets
+ * nothing at all (scholarVisibleTutorText).
+ */
+const PRIVATE_TOOLS = ["update_dossier"];
+const PRIVATE_MARKERS = PRIVATE_TOOLS.map(markerFor);
 
+/**
+ * Real tool names: every tool with a progress label (lib/toolLabels), plus
+ * the private ones. Only these count as a call, so code a tutor writes in a
+ * coding activity (`make_dict({"a": 1})`) stays prose.
+ */
+const TUTOR_TOOL_NAMES = new Set([...LABELED_TOOL_IDS, ...PRIVATE_TOOLS]);
+
+/**
+ * Replace every `known_tool({ … })` call (optionally `functions.known_tool`)
+ * with its marker. Brace-balanced (strings respected), so a note containing
+ * "})" doesn't end the match early; a call that never closes runs to the end
+ * of the text, since everything after it is still tool input.
+ */
+function replaceJsonStyleCalls(text: string): string {
+  const start = /\b(?:functions\.)?([a-z][a-z0-9]*(?:_[a-z0-9]+)+)\s*\(\s*\{/g;
+  let out = "";
+  let last = 0;
+  let m: RegExpExecArray | null;
+  while ((m = start.exec(text))) {
+    const tool = m[1];
+    if (!TUTOR_TOOL_NAMES.has(tool)) continue;
+    let depth = 0;
+    let quote: string | null = null;
+    let end = text.length;
+    for (let i = start.lastIndex - 1; i < text.length; i++) {
+      const c = text[i];
+      if (quote) {
+        if (c === "\\") i++;
+        else if (c === quote) quote = null;
+      } else if (c === '"' || c === "`") {
+        quote = c;
+      } else if (c === "{") {
+        depth++;
+      } else if (c === "}" && --depth === 0) {
+        const close = /^\s*\)/.exec(text.slice(i + 1));
+        end = i + 1 + (close ? close[0].length : 0);
+        break;
+      }
+    }
+    out += text.slice(last, m.index) + markerFor(tool);
+    last = end;
+    start.lastIndex = end;
+  }
+  return out + text.slice(last);
+}
+
+/**
+ * Turn tool-call text the tutor wrote as prose (the sims bind no tools) into
+ * neutral markers, leaving none of the call's input behind: no XML, no JSON,
+ * no image prompt, no dossier note. Before this, an unclosed call or one
+ * written as stray <parameter> blocks left its body in the transcript, so a
+ * sim kid read the tutor's private notes about it and "saw" a picture from
+ * its prompt (spikes 1 and 5, 2026-11-26).
+ */
 export function sanitizeToolText(content: string): string {
   let out = content;
+  // XML invokes. One with no closer (the model stopped mid-call) runs to the
+  // end of its function_calls block, or of the text.
   out = out.replace(
-    /<(?:antml:)?invoke\s+name="([^"]+)"[\s\S]*?<\/(?:antml:)?invoke>/g,
+    /<(?:antml:)?invoke\s+name="([^"]+)"[^>]*>[\s\S]*?(?:<\/(?:antml:)?invoke>|(?=<\/(?:antml:)?function_calls>)|$)/g,
     (_match, name: string) => markerFor(name),
   );
-  for (const tool of KNOWN_TOOLS) {
-    const re = new RegExp(`${tool}\\s*\\(\\s*\\{[\\s\\S]*?\\}\\s*\\)`, "g");
-    out = out.replace(re, markerFor(tool));
-  }
+  // Stray named parameter blocks outside an invoke are tool input, body and
+  // all, and so are made-up tool results.
+  out = out
+    .replace(
+      /<(?:antml:)?parameter\s+name="[^"]*"[^>]*>[\s\S]*?(?:<\/(?:antml:)?parameter>|$)/g,
+      "",
+    )
+    .replace(
+      /<(?:antml:)?function_results>[\s\S]*?(?:<\/(?:antml:)?function_results>|$)/g,
+      "",
+    );
+  out = replaceJsonStyleCalls(out);
   out = out
     .replace(/<\/?(?:antml:)?function_calls>/g, "")
     .replace(/<\/?(?:antml:)?invoke[^>]*>/g, "")
@@ -245,8 +306,21 @@ export function sanitizeToolText(content: string): string {
   );
   return out
     .replace(/(\[The tutor[^\]]*\])(\s*\1)+/g, "$1")
+    // Lookbehind keeps this linear on a long run of spaces.
+    .replace(/(?<![ \t])[ \t]+\n/g, "\n")
     .replace(/\n{3,}/g, "\n\n")
     .trim();
+}
+
+/**
+ * The tutor's turn as a scholar would see it on screen: sanitizeToolText, then
+ * the private-note markers removed too (a scholar never sees a dossier update).
+ * Used for the sim kid's view only; the judge keeps the markers.
+ */
+export function scholarVisibleTutorText(content: string): string {
+  let out = sanitizeToolText(content);
+  for (const marker of PRIVATE_MARKERS) out = out.split(marker).join("");
+  return out.replace(/\n{3,}/g, "\n\n").trim();
 }
 
 export function sanitizeTurns<T extends { content: string }>(turns: T[]): T[] {

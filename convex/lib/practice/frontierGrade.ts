@@ -155,13 +155,22 @@ export function fluentSkillLabelsNewestFirst(
   labelByKey: ReadonlyMap<string, string | undefined>,
   limit?: number,
 ): string[] {
-  const labels = rows
+  return fluentSkillsNewestFirst(rows, labelByKey, limit).map((s) => s.label);
+}
+
+/** {@link fluentSkillLabelsNewestFirst} with each skill's key beside its label. */
+export function fluentSkillsNewestFirst(
+  rows: readonly MasteryRowForGrade[],
+  labelByKey: ReadonlyMap<string, string | undefined>,
+  limit?: number,
+): { nodeKey: string; label: string }[] {
+  const skills = rows
     .filter((r) => isFluent(r))
-    .map((r) => ({ at: r.becameFluentAt ?? 0, label: labelByKey.get(r.skillKey)?.trim() ?? "" }))
+    .map((r) => ({ at: r.becameFluentAt ?? 0, nodeKey: r.skillKey, label: labelByKey.get(r.skillKey)?.trim() ?? "" }))
     .filter((s) => s.label.length > 0)
     .sort((a, b) => b.at - a.at)
-    .map((s) => s.label);
-  return limit === undefined ? labels : labels.slice(0, limit);
+    .map(({ nodeKey, label }) => ({ nodeKey, label }));
+  return limit === undefined ? skills : skills.slice(0, limit);
 }
 
 /** The compact grade label ("Grade K", "Grade 5") for a rank, or null. */
@@ -363,7 +372,8 @@ export interface LearnedPace {
   knownMonths: number;
   learnedSkills: number;
   knownSkills: number;
-  /** Calendar months from the window's start to its end. */
+  /** School months in the window: class days when the caller supplies them
+   *  (shared/schoolMonths.ts), else calendar months. */
   schoolMonths: number;
   /** learnedMonths / schoolMonths; 1 is the standard pace. Null before
    *  {@link MIN_SCHOOL_MONTHS_FOR_PACE} of school. */
@@ -433,6 +443,9 @@ export function learnedPace(
   learned: ReadonlySet<string>,
   startMs: number,
   endMs: number,
+  /** School months in the window on the class-day clock
+   *  (shared/schoolMonths.ts). Omitted, calendar months stand in. */
+  schoolMonthsInWindow?: number,
 ): LearnedPace {
   const totalByRank = new Map<number, number>();
   for (const grade of gradeByKey.values()) {
@@ -454,7 +467,7 @@ export function learnedPace(
       knownSkills++;
     }
   }
-  const schoolMonths = Math.max(0, endMs - startMs) / AVG_MONTH_MS;
+  const schoolMonths = schoolMonthsInWindow ?? Math.max(0, endMs - startMs) / AVG_MONTH_MS;
   const learnedMonths = learnedGrades * SCHOOL_MONTHS_PER_GRADE;
   return {
     learnedMonths,

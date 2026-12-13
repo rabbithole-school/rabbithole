@@ -540,7 +540,7 @@ export function computeFrontier(
 // across them without starving depth. See review/practice/practice-engine-
 // roadmap.html §2 ("How nextPractice picks across many open frontiers").
 
-export type NextPracticeReason = "review" | "new" | "remediation" | "challenge";
+export type NextPracticeReason = "review" | "new" | "challenge";
 
 export type NextPracticeItem = {
   key: string;
@@ -602,6 +602,15 @@ export type NextPracticeOptions = {
    */
   excludedStrands?: readonly string[];
   /**
+   * Single skills that must not be served in this call, in any lane (due
+   * reviews, frontier, calibration, the challenge tail) — the
+   * same hard filter as `excludedStrands`, one node at a time. Like an
+   * excluded strand, an excluded skill still satisfies prereq gating. Used for
+   * a skill resting for the rest of the sitting (lib/practice/restedSkills.ts).
+   * Absent/empty excludes nothing.
+   */
+  excludedSkillKeys?: ReadonlySet<string>;
+  /**
    * Focus-mode strand allowlist for NEW frontier work only. Due reviews remain
    * cross-strand so locking a strand never abandons retention work already
    * started there. Challenge, calibration, and inferred-confirmation picks use
@@ -647,19 +656,9 @@ export type NextPracticeOptions = {
    */
   compressFrontierReviews?: boolean;
   /**
-   * Auto-remediation (§5). The pinpointed prerequisite of a flagged node to
-   * serve automatically. When set (and it's a real, non-excluded skill not
-   * already in the due list), it is appended to the reviews channel — AFTER
-   * real due reviews and any compression sort — with reason `"remediation"`.
-   * It is injected regardless of retention (the target is usually below the
-   * frontier and not itself "due"). The caller passes this only when NO teacher
-   * pin is set (a pin fully disables remediation). Default undefined.
-   */
-  remediationSkillKey?: string;
-  /**
    * Grade-band helper for frontier NEW work. A missing/unparseable grade is
-   * band-exempt (served exactly as before). Reviews, confirmation, and
-   * remediation never consult this.
+   * band-exempt (served exactly as before). Reviews and confirmation never
+   * consult this.
    */
   gradeOf?: (key: string) => string | undefined;
   /**
@@ -824,11 +823,11 @@ export function nextPractice(
     focusSkillKey,
     maxActiveStrands = DEFAULT_MAX_ACTIVE_STRANDS,
     excludedStrands,
+    excludedSkillKeys,
     frontierAllowedStrands,
     applyMixFloor = false,
     compressReviews = false,
     compressFrontierReviews = compressReviews,
-    remediationSkillKey,
     gradeOf,
     scholarBandCeiling,
     bandCeilingOf,
@@ -849,7 +848,8 @@ export function nextPractice(
   // both due reviews and new frontier work below (excluded skills still count
   // for prereq gating in computeFrontier — they're only dropped from output).
   const excludedSet = new Set(excludedStrands ?? []);
-  const isExcludedKey = (key: string): boolean => excludedSet.has(strandFor(key));
+  const isExcludedKey = (key: string): boolean =>
+    excludedSet.has(strandFor(key)) || (excludedSkillKeys?.has(key) ?? false);
   const frontierAllowedSet =
     frontierAllowedStrands === undefined
       ? undefined
@@ -897,27 +897,6 @@ export function nextPractice(
       const byCover = (coverCount.get(b.key) ?? 0) - (coverCount.get(a.key) ?? 0);
       if (byCover !== 0) return byCover;
       return retention(stateOf(a.key), now) - retention(stateOf(b.key), now);
-    });
-  }
-
-  // ── Auto-remediation (§5): a pinpointed prerequisite of a flagged node,
-  //    appended to the reviews channel AFTER real due reviews (and any
-  //    compression sort). It flows like a review from here on (subject to the
-  //    same review budget), but is injected regardless of retention — the
-  //    target is usually below the frontier and not itself due. Never a
-  //    duplicate of an already-due skill, never an excluded strand, and only a
-  //    skill that actually exists in this graph. ──
-  if (
-    remediationSkillKey !== undefined &&
-    skillKeys.includes(remediationSkillKey) &&
-    !isExcludedKey(remediationSkillKey) &&
-    isFrontierAllowedKey(remediationSkillKey) &&
-    !reviews.some((r) => r.key === remediationSkillKey)
-  ) {
-    reviews.push({
-      key: remediationSkillKey,
-      reason: "remediation",
-      strand: strandFor(remediationSkillKey),
     });
   }
 
@@ -1177,9 +1156,7 @@ export function nextPractice(
   //    (placement/accel/reprobe credit never genuinely attempted). Demonstrated
   //    reviews keep today's priority; the inferred lane is METERED so a
   //    freshly-placed scholar isn't flooded with easy review of skills they just
-  //    placed out of — frontier gets the freed slots. Only `reason: "review"`
-  //    rows are ever metered: a remediation row is a teacher-driven prereq, not
-  //    inferred placement credit, so it stays in the priority lane. Absent the
+  //    placed out of — frontier gets the freed slots. Absent the
   //    `inferredDueCredit` classifier → nothing is metered (identical to the
   //    prior reviews-first behavior). ──
   const isConfirmationItem = (item: NextPracticeItem): boolean =>
@@ -1196,8 +1173,8 @@ export function nextPractice(
   //    confirmation lane sprinkled in. Dedupe; cap at `limit`.
   //    When `applyMixFloor` is set (plan §8), reserve a frontier floor —
   //    `ceil(limit / 4)` slots — so a session is never 100% review, without
-  //    ever dropping below that floor OR exceeding `limit`. Priority (demonstrated
-  //    + remediation) reviews win absolute priority for the review budget
+  //    ever dropping below that floor OR exceeding `limit`. Priority (demonstrated)
+  //    reviews win absolute priority for the review budget
   //    (most-decayed-first); a review that doesn't fit spills to the next
   //    session unchanged. ──
   const floor = applyMixFloor && newLane.length > 0 ? Math.ceil(limit / 4) : 0;
@@ -1207,7 +1184,7 @@ export function nextPractice(
   const seen = new Set<string>();
   const out: NextPracticeItem[] = [];
 
-  // 1. Priority (demonstrated + remediation) reviews — most-decayed-first.
+  // 1. Priority (demonstrated) reviews — most-decayed-first.
   for (const item of priorityReviews) {
     if (out.length >= reviewBudget) break;
     if (seen.has(item.key)) continue;

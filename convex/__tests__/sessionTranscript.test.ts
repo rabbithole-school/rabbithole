@@ -188,6 +188,31 @@ describe("readSessionTranscript", () => {
     expect(result).toBeNull();
   });
 
+  // The observer writes an analysis row every time it re-reads a session, so
+  // a session has many. The reader used to take the oldest, which describes
+  // the first minute.
+  test("carries the observer's newest summary of the session", async () => {
+    const t = convexTest(schema, modules);
+    const scholar = await seedScholar(t, "wren");
+    const s = await seedSession(t, scholar);
+    await addMessages(t, s, [{ role: "user", content: "hello" }]);
+    await t.run(async (ctx) => {
+      await ctx.db.insert("analyses", {
+        sessionId: s,
+        summary: "Just started; no reasoning shown yet.",
+      });
+      await ctx.db.insert("analyses", {
+        sessionId: s,
+        summary: "Defended a claim with two pieces of evidence.",
+      });
+    });
+
+    const result = await t.run((ctx) => readSessionTranscript(ctx, scholar, {}));
+    expect(result!.analysisSummary).toBe(
+      "Defended a claim with two pieces of evidence.",
+    );
+  });
+
   test("returns the session's documents and what that screen could do", async () => {
     const t = convexTest(schema, modules);
     const scholar = await seedScholar(t, "oliver");

@@ -16,7 +16,7 @@ page. No paraphrased prompt — what's scored is what ships.
 ## Run
 
 ```bash
-ANTHROPIC_API_KEY=... npx tsx evals/introspection-redirect/run.ts --samples 4
+ANTHROPIC_API_KEY=... pnpm eval:tsx evals/introspection-redirect/run.ts --samples 4
 ```
 
 Flags: `--samples N` (per case, default 4), `--out DIR`. Output: `out/report.md`,

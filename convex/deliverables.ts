@@ -72,6 +72,7 @@ import {
   projectStoredMapForScholar,
 } from "../lib/geomap/stored";
 import { portfolioFamilySharingEligibility } from "./lib/schoolMediaConsent";
+import { offlineSessionWorkTime } from "./portfolioMaterialize";
 import { assertFreshUpload } from "./lib/freshUpload";
 import {
   describeEffectiveLevelsForPrompt,
@@ -249,9 +250,11 @@ export const submit = authedMutation({
     }
 
     // Slack: submissions ping any group channel this scholar's groups
-    // opted into (no-op when nothing is linked).
+    // opted into (no-op when nothing is linked). A hand-in that finishes the
+    // activity posts this one line too: there was no rubric to pass, so
+    // "sent" is the honest word, and the completion stays quiet.
     const notifySubmission = async (deliverableId: Id<"deliverables">) => {
-      if (intent !== "send") return;
+      if (intent !== "send" && !finishes) return;
       const scholar = await ctx.db.get(scholarId);
       await fanOutScholarEvent(ctx, {
         scholarId,
@@ -291,17 +294,20 @@ export const submit = authedMutation({
             }
           : {}),
       });
-      if (contentChanged) {
+      const firstFinish = finishes
+        ? await markActivityCompleted(
+            ctx,
+            scholarId,
+            args.activityId,
+            args.sessionId,
+            { announce: false },
+          )
+        : false;
+      if (contentChanged || firstFinish) {
         await notifySubmission(existing._id);
-        await maybeScheduleArtifactAssessment(ctx, existing._id);
       }
-      if (finishes) {
-        await markActivityCompleted(
-          ctx,
-          scholarId,
-          args.activityId,
-          args.sessionId,
-        );
+      if (contentChanged) {
+        await maybeScheduleArtifactAssessment(ctx, existing._id);
       }
       return existing._id;
     }
@@ -326,6 +332,7 @@ export const submit = authedMutation({
         scholarId,
         args.activityId,
         args.sessionId,
+        { announce: false },
       );
     }
     return deliverableId;
@@ -1405,17 +1412,19 @@ export const applyCheckResult = internalMutation({
     // (offline session) there's no textContent — fall back to the linked
     // portfolio item's caption + transcription so the observation carries
     // real evidence text, not "(non-text deliverable)".
+    const scannedItem = d.portfolioItemId
+      ? await ctx.db.get(d.portfolioItemId)
+      : null;
     let transcriptExcerpt = (d.textContent ?? "").slice(0, 800);
-    if (!transcriptExcerpt && d.portfolioItemId) {
-      const item = await ctx.db.get(d.portfolioItemId);
-      transcriptExcerpt = [item?.aiCaption, item?.extractedText]
+    if (!transcriptExcerpt && scannedItem) {
+      transcriptExcerpt = [scannedItem.aiCaption, scannedItem.extractedText]
         .filter((s): s is string => !!s && s.trim().length > 0)
         .join("\n\n")
         .slice(0, 800);
     }
     if (!transcriptExcerpt) transcriptExcerpt = "(non-text deliverable)";
     try {
-      await ctx.runMutation(internal.masteryObservations.record, {
+      const observationId = await ctx.runMutation(internal.masteryObservations.record, {
         scholarId: d.scholarId,
         conceptLabel: args.conceptLabel,
         domain: args.domain,
@@ -1427,6 +1436,16 @@ export const applyCheckResult = internalMutation({
         evidenceType: "rubricCheck",
         attemptContext: "deliverable submission",
         studentInitiated: true,
+        // Scanned work is dated by its pages, as its session's completion is.
+        observedAt: scannedItem
+          ? await offlineSessionWorkTime(ctx, d.sessionId as Id<"sessions">)
+          : undefined,
+      });
+      // Link it to science expectations, as the session observer does for
+      // its notes, so handed-in and scanned work reaches Skills › Science.
+      await ctx.scheduler.runAfter(0, internal.standardsMapper.mapToStandards, {
+        scholarId: d.scholarId,
+        observationIds: [observationId],
       });
     } catch (err) {
       console.error("[applyCheckResult] mastery write failed", err);
@@ -1439,29 +1458,34 @@ export const applyCheckResult = internalMutation({
  * Idempotently mark a (scholar, activity) as completed. Runs the ONE shared
  * completion cascade (`reconcileActivityCompletion`: canonical row → unit badge
  * → session card state → seed/quest completion — see lib/activityCompletionCore);
- * this wrapper adds the Slack ping fired only on a fresh completion.
+ * this wrapper adds the Slack ping fired only on a fresh completion. A hand-in
+ * that finishes (`submit`) passes `announce: false`: its own "sent" line is
+ * the one post. Returns whether this call created the completion.
  */
 async function markActivityCompleted(
   ctx: MutationCtx,
   scholarId: Id<"users">,
   activityId: Id<"activities">,
   sessionId?: Id<"sessions">,
-) {
+  { announce = true }: { announce?: boolean } = {},
+): Promise<boolean> {
   const { created } = await reconcileActivityCompletion(ctx, {
     scholarId,
     activityId,
     sessionId,
   });
-  if (!created) return;
+  if (!created || !announce) return created;
 
-  // Slack: rubric-backed completions ping linked group channels too
-  // (same opt-in as the manual markComplete path).
+  // Slack: rubric-backed completions (a passed check, a teacher's full grade)
+  // ping linked group channels too (same opt-in as the manual markComplete
+  // path).
   const activity = await ctx.db.get(activityId);
   const scholar = await ctx.db.get(scholarId);
   await fanOutScholarEvent(ctx, {
     scholarId,
     text: `**${scholar?.name ?? "A scholar"}** completed **${activity?.title ?? "an activity"}** (rubric passed) — <${scholarDeepLink(scholarId)}|open>`,
   });
+  return created;
 }
 
 /**

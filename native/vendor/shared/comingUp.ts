@@ -33,6 +33,33 @@ export type ComingUpDayGroup = {
   entries: ComingUpEntry[];
 };
 
+const MINUTE_MS = 60_000;
+
+/**
+ * The `now` a Coming up card should send to `comingUpForSelf` at wall-clock
+ * `t`, given the `now` it is sending (`current`) and the `rollsAt` from the
+ * last answer. The answer only changes when the institution-local day does,
+ * so the card keeps `current` until `rollsAt` passes, then moves to the
+ * current minute, which makes the query run again for the new day.
+ *
+ * `rollsAt` is undefined before the first answer and from a server that
+ * predates the field. The card then moves every minute, as it always did.
+ *
+ * Cards check this on a one-minute timer rather than one long timeout. A
+ * sleeping device pauses timers, and a timeout due at midnight could fire
+ * hours late in the morning; a minute timer catches up within a minute of
+ * waking. A check that keeps `current` costs nothing, because React skips
+ * a state update to the same value and the query args don't change.
+ */
+export function comingUpClock(
+  current: number,
+  rollsAt: number | undefined,
+  t: number,
+): number {
+  if (rollsAt !== undefined && t < rollsAt) return current;
+  return Math.floor(t / MINUTE_MS) * MINUTE_MS;
+}
+
 /**
  * The wall-clock start of a PLANNED (not-yet-live) placement — e.g. "10:30 AM".
  * Planned rows have no deadline, so this is what fills their status slot. The

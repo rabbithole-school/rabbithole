@@ -73,9 +73,7 @@ export interface RoundsWeekPractice {
 export interface RoundsWeekPulse {
   latestSummary: string | null;
   latestSummaryAt: number | null;
-  latestIntervention: string | null;
   analyzedSessions: number;
-  sampleCount: number;
 }
 
 export interface RoundsEvidenceInput {
@@ -426,9 +424,9 @@ export function buildRoundsEvidence(
  * way every time so the board reads consistently and a quiet week is never
  * dressed up as a busy one.
  *
- * The order is deliberate: a human's flagged-major note first, then the
- * observer asking for action, then real academic movement, then the shape of
- * the week's practice, then whatever the observer summarised. A week that
+ * The order is deliberate: a human's flagged-major note first, then real
+ * academic movement, then the shape of the week's practice, then whatever the
+ * observer summarised. A week that
  * produced nothing at all says so, in muted ink — the geometry of the row is
  * identical to every other, so "quiet" reads as "less to say", never as a
  * lower standing.
@@ -459,12 +457,7 @@ export function roundsHeadline(input: RoundsEvidenceInput): RoundsHeadline {
   const major = observations.find((o) => isMajorObservation(o) && o.note.trim());
   if (major) return { text: major.note.trim(), quiet: false };
 
-  // 2 · An observer concern — a suggested intervention is the observer asking
-  //     the room to act.
-  const intervention = input.pulse?.latestIntervention?.trim();
-  if (intervention) return { text: intervention, quiet: false };
-
-  // 3 · The first real academic movement, in the same Bloom vocabulary the
+  // 2 · The first real academic movement, in the same Bloom vocabulary the
   //     evidence list uses.
   const mastery = masteryLine(input.mastery);
   if (mastery?.rung) {
@@ -475,22 +468,22 @@ export function roundsHeadline(input: RoundsEvidenceInput): RoundsHeadline {
     return { text, quiet: false };
   }
 
-  // 4 · The shape of the week's practice.
+  // 3 · The shape of the week's practice.
   if (input.practice.attempts > 0) {
     const line = practiceLine(input.practice);
     if (line.body) return { text: line.body, quiet: false };
   }
 
-  // 5 · Whatever the observer summarised.
+  // 4 · Whatever the observer summarised.
   const summary = input.pulse?.latestSummary?.trim();
   if (summary) return { text: summary, quiet: false };
 
-  // 6 · A minor teacher observation still beats an empty line — it is a human's
+  // 5 · A minor teacher observation still beats an empty line — it is a human's
   //     words about this child.
   const anyObservation = observations.find((o) => o.note.trim());
   if (anyObservation) return { text: anyObservation.note.trim(), quiet: false };
 
-  // 7 · Sessions were analysed but nothing was written — thin, but not nothing,
+  // 6 · Sessions were analysed but nothing was written — thin, but not nothing,
   //     so it is not rendered as an absence.
   if ((input.pulse?.analyzedSessions ?? 0) > 0) {
     return {

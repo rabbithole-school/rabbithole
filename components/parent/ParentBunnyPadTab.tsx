@@ -23,7 +23,8 @@ export function ParentBunnyPadTab({
   childName: string;
 }) {
   const bedtime = useQuery(api.scholarBedtimes.forParent, { scholarId });
-  // The freeze card reads the same query; Convex shares the subscription.
+  // Only whether a BunnyPad is paired; the freeze card reads its own copy
+  // with a clock arg, for school hours.
   const freeze = useQuery(api.scheduledFreezes.forParentCard, { scholarId });
   const name = childName || "Your child";
 

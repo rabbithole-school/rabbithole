@@ -18,17 +18,13 @@ import {
   filterToAccessibleScholars,
 } from "./lib/access";
 import {
-  decideEstimateWrite,
   isValidReadingLevel,
   legacyPreReaderSplit,
-  MIN_TYPED_WORDS_FOR_ESTIMATE,
-  normalizeReadingLevel,
   readLevelOf,
   readLevelValidator,
   talkLevelOf,
   writeModeOf,
   writeModeValidator,
-  type EstimateWriteDecision,
   type ReadLevel,
   type WriteMode,
 } from "./lib/readingLevels";
@@ -40,15 +36,17 @@ import {
   scholarIdsInLens,
 } from "./lib/institutionLens";
 import {
-  computeRosterPulse,
-  type RosterAnalysisRow,
-  type ScholarPulse,
+  latestObserverReads,
+  type ObserverRead,
+  type ObserverReadRow,
 } from "./lib/rosterPulse";
 import { timeZoneForInstitution } from "./lib/institutionTime";
 import { dayStartForTimezone } from "../shared/institutionDay";
 import type { Doc, Id } from "./_generated/dataModel";
 import type { MutationCtx, QueryCtx } from "./_generated/server";
 import { hasScholarMembership } from "./lib/scholarEnrollment";
+import { dropPendingScholarLines } from "./slackNotifications";
+import { applyEnrollmentStanding } from "./users";
 import { isIsoCalendarDate } from "../shared/scholarWithdrawal";
 
 /**
@@ -209,17 +207,6 @@ export const getProfile = authedQuery({
         // sensitivity as the talk level, so the same redaction.
         readLevel: redactReadingLevel ? null : readLevelOf(scholar),
         writeMode: redactReadingLevel ? null : writeModeOf(scholar),
-        readingLevelSuggestion: redactReadingLevel
-          ? null
-          : scholar.readingLevelSuggestion ?? null,
-        // When the estimate was computed, and how many typed words it was drawn
-        // from — the profile's Write row states both.
-        readingLevelSuggestionAt: redactReadingLevel
-          ? null
-          : scholar.readingLevelSuggestionAt ?? null,
-        readingLevelSuggestionWords: redactReadingLevel
-          ? null
-          : scholar.readingLevelSuggestionWords ?? null,
         ttsEnabled: scholar.ttsEnabled ?? true,
         sttEnabled: scholar.sttEnabled ?? true,
         createdAt: scholar._creationTime,
@@ -410,6 +397,9 @@ async function setWithdrawalCore(
     throw new Error("Withdrawal date must be a date like 2026-11-14.");
   }
   await ctx.db.patch(scholarId, { withdrawnOn: withdrawnOn ?? undefined });
+  // A withdrawn scholar leaves staff roundups; drop lines already queued
+  // about them so a pending activity update doesn't still name them.
+  if (withdrawnOn !== null) await dropPendingScholarLines(ctx, scholarId);
   return { scholarId, withdrawnOn };
 }
 
@@ -451,6 +441,7 @@ export const setWithdrawalInternal = internalMutation({
  *
  * Extended Education boundaries key off this field, so legacy scholars must be
  * explicitly marked before enrolled-only rosters and agents can exclude them.
+ * "visitor" marks a child visiting, not enrolled (lib/enrollmentStanding.ts).
  */
 export const setEnrollmentStandingInternal = internalMutation({
   args: {
@@ -458,6 +449,7 @@ export const setEnrollmentStandingInternal = internalMutation({
     enrollmentStanding: v.union(
       v.literal("enrolled"),
       v.literal("program_guest"),
+      v.literal("visitor"),
     ),
   },
   handler: async (ctx, args) => {
@@ -465,9 +457,8 @@ export const setEnrollmentStandingInternal = internalMutation({
     if (!scholar || !(await hasScholarMembership(ctx, args.scholarId))) {
       throw new Error("Scholar not found");
     }
-    await ctx.db.patch(args.scholarId, {
-      enrollmentStanding: args.enrollmentStanding,
-    });
+    // Same checks and side effects as the admin control (users.ts).
+    await applyEnrollmentStanding(ctx, scholar, args.enrollmentStanding);
     return {
       scholarId: args.scholarId,
       enrollmentStanding: args.enrollmentStanding,
@@ -509,87 +500,6 @@ export interface LevelSignalRow {
 }
 
 /**
- * Record a **writing-derived** grade-level estimate for a scholar.
- *
- * ⚠️ This is the single writer for `users.readingLevelSuggestion`. It is named
- * for the stored field, but what it stores is an estimate produced entirely from
- * the scholar's own TYPED tutor-chat writing (both the observer and the
- * teacher-run analysis; handwriting is not read). Nothing in its evidence chain observes what the scholar
- * can READ. It is not a Lexile measure, not a normed assessment, not a screener
- * result. See `convex/lib/readingLevels.ts` for the full record of what the two
- * reading-level values are and are not.
- *
- * It is INFO-ONLY (TRA-513): shown under the Write row of the profile, never
- * promoted into the talk level (`users.readingLevel`), which this function never
- * touches. It is the single choke point that VALIDATES the estimate — both the
- * observer and the teacher-run analysis arrive here with model output — and
- * refuses one drawn from fewer than `MIN_TYPED_WORDS_FOR_ESTIMATE` typed words.
- *
- * The write decision is the pure `decideEstimateWrite`; this is only the
- * database half. Returns what it did, so callers can log or test it.
- */
-async function recordWritingDerivedEstimate(
-  ctx: { db: MutationCtx["db"] },
-  args: {
-    scholarId: Id<"users">;
-    /** The model's answer, any spelling of a grade ("7", "7.0", "Grade 7"). */
-    estimate: string;
-    /** Typed words the estimate was drawn from. */
-    typedWords: number;
-    now: number;
-    /** Skip the freshness guard — for explicit, teacher-initiated analysis. */
-    force?: boolean;
-  },
-): Promise<EstimateWriteDecision["action"] | "not_found" | "invalid" | "too_few_words"> {
-  const level = normalizeReadingLevel(args.estimate);
-  if (!level) return "invalid";
-  if (args.typedWords < MIN_TYPED_WORDS_FOR_ESTIMATE) return "too_few_words";
-
-  const scholar = await ctx.db.get(args.scholarId);
-  if (!scholar || !(await hasScholarMembership(ctx, args.scholarId))) {
-    return "not_found";
-  }
-
-  const decision = decideEstimateWrite({
-    pending: scholar.readingLevelSuggestion ?? null,
-    pendingAt: scholar.readingLevelSuggestionAt ?? null,
-    estimate: level,
-    now: args.now,
-    force: args.force,
-  });
-  if (decision.action === "skipped") return "skipped";
-
-  await ctx.db.patch(args.scholarId, {
-    readingLevelSuggestion: level,
-    readingLevelSuggestionAt: args.now,
-    readingLevelSuggestionWords: args.typedWords,
-  });
-  return decision.action;
-}
-
-/**
- * Internal: record the observer's writing-derived grade-level estimate.
- *
- * Called on the tutor-session hot path. Bounded by `ESTIMATE_REFRESH_MS` so
- * repeated sessions do not thrash the doc.
- */
-export const setReadingLevelSuggestion = internalMutation({
-  args: {
-    scholarId: v.id("users"),
-    suggestion: v.string(),
-    typedWords: v.number(),
-  },
-  handler: async (ctx, args) => {
-    return await recordWritingDerivedEstimate(ctx, {
-      scholarId: args.scholarId,
-      estimate: args.suggestion,
-      typedWords: args.typedWords,
-      now: Date.now(),
-    });
-  },
-});
-
-/**
  * Get the scholar's CONFIRMED reading-level history (teachers only).
  *
  * Every row here is a human-ratified transition — a teacher setting the level
@@ -628,10 +538,6 @@ function isTalkHistoryRow(row: Doc<"readingLevelHistory">): boolean {
  * the tutor to voice-first delivery. A teacher owns both. `setAt` is when a
  * human last ratified it (from `readingLevelHistory`), NOT when anything was
  * measured.
- *
- * The writing-derived estimate is deliberately NOT here (TRA-513): it is
- * info-only on the scholar profile's Write row, and nothing on the Rounds board
- * can act on it.
  *
  * Deliberately NOT returned:
  *  • Any reading-COMPREHENSION claim. No reception evidence exists anywhere in
@@ -704,33 +610,6 @@ export const levelSignalsForScholars = teacherQuery({
 });
 
 /**
- * Public wrapper so the teacher-triggered analysis action can record its
- * writing-derived estimate. `force`d past the observer's freshness guard: this
- * path is an explicit human action, not a hot path, and the teacher who just
- * pressed the button must see a fresh timestamp.
- *
- * The observer uses the internal version (`setReadingLevelSuggestion`); both go
- * through the same validating writer.
- */
-export const setReadingLevelSuggestionFromAnalysis = teacherMutation({
-  args: {
-    scholarId: v.id("users"),
-    suggestion: v.string(),
-    typedWords: v.number(),
-  },
-  handler: async (ctx, args) => {
-    await requireActiveScholarAccess(ctx, ctx.user, args.scholarId);
-    return await recordWritingDerivedEstimate(ctx, {
-      scholarId: args.scholarId,
-      estimate: args.suggestion,
-      typedWords: args.typedWords,
-      now: Date.now(),
-      force: true,
-    });
-  },
-});
-
-/**
  * Toggle TTS or STT for a scholar (teachers only).
  */
 export const updateAudioSettings = teacherMutation({
@@ -754,46 +633,40 @@ export const updateAudioSettings = teacherMutation({
   },
 });
 
-// How far back the roster's "Lately" lens reads observer signals. A scholar's
-// engagement sparkline is the most recent readings WITHIN this window; the
-// trend + recurring-concern aggregates are computed over it too. Three weeks is
-// long enough to show a real slope, recent enough to stay actionable.
-export const ROSTER_PULSE_WINDOW_DAYS = 21;
-const DAY_MS = 24 * 60 * 60 * 1000;
-
 /**
- * Indexed collector shared by the Scholars roster and the Today inbox. The
- * pure attention model remains `computeRosterPulse`; this only gathers the
- * same in-scope analysis rows without widening the reactive dependency set.
+ * The observer's latest read of each scholar in `scholarIds`, from the
+ * analyses written in `[since, until)`. Shared by Today's "Needs a look" lane
+ * and the Rounds board; the fold itself is the pure `latestObserverReads`.
+ * Walks each scholar's own sessions by index, so an unrelated scholar's
+ * observer write never invalidates a caller's subscription.
  */
-export async function rosterPulseForScholarIds(
+export async function observerReadsForScholarIds(
   ctx: QueryCtx,
   scholarIds: Iterable<Id<"users">>,
   since: number,
-  // Exclusive upper bound. The roster's "Lately" pulse wants everything since a
-  // cutoff, so it leaves this open. Rounds reads a FIXED past week, where an
-  // open end would fold every later analysis into the week being discussed —
-  // a week the room is asked to treat as settled would keep changing, and a
-  // genuinely quiet week would look busy.
+  // Exclusive upper bound. Today wants everything since a cutoff, so it leaves
+  // this open. Rounds reads a FIXED past week, where an open end would fold
+  // every later analysis into the week being discussed — a week the room is
+  // asked to treat as settled would keep changing, and a genuinely quiet week
+  // would look busy.
   until: number = Number.POSITIVE_INFINITY,
-): Promise<ScholarPulse[]> {
-  const rows: RosterAnalysisRow[] = [];
+): Promise<ObserverRead[]> {
+  const rows: ObserverReadRow[] = [];
   // The window as index bounds, keeping exactly the analyses the in-memory test
   // `!(t < since) && !(t >= until)` keeps for every number: a NaN or -Infinity
-  // `since`, or a NaN or +Infinity `until`, is no bound at all (scholarPulse's
-  // `windowDays` is a client-supplied `v.number()`, which admits NaN), and a
-  // window that holds no time reads nothing.
+  // `since`, or a NaN or +Infinity `until`, is no bound at all, and a window
+  // that holds no time reads nothing.
   const lower = Number.isFinite(since) ? since : null;
   const upper = Number.isFinite(until) ? until : null;
   const emptyWindow =
     since === Number.POSITIVE_INFINITY ||
     until === Number.NEGATIVE_INFINITY ||
     (lower !== null && upper !== null && lower >= upper);
-  if (emptyWindow) return Object.values(computeRosterPulse(rows).byScholar);
+  if (emptyWindow) return [];
 
   for (const uid of scholarIds) {
     // Same exclusions as the Today lane's stalled-quest session lookup:
-    // archived/offline work shouldn't narrate a scholar's "Lately" pulse.
+    // archived, rehearsal and offline work doesn't narrate a scholar.
     // Archived sessions are left out by the index (`isArchived` is required),
     // so their rows are never read.
     const sessions = await ctx.db
@@ -806,9 +679,8 @@ export async function rosterPulseForScholarIds(
       if (session.isTestDrive || session.isOffline) continue;
       // Only the analyses inside the window: the range is on the index's
       // implicit `_creationTime`, so a session's older observer runs are never
-      // read. This runs for every scholar on a roster, and a session gains an
-      // analysis on each observer run, so reading them all and filtering here
-      // grew with every school day.
+      // read. A session gains an analysis on each observer run, so reading
+      // them all and filtering here grew with every school day.
       const analyses = await ctx.db
         .query("analyses")
         .withIndex("by_session", (q) => {
@@ -827,30 +699,26 @@ export async function rosterPulseForScholarIds(
           scholarId: String(uid),
           sessionId: String(session._id),
           createdAt: analysis._creationTime,
-          engagement: analysis.engagementScore ?? null,
-          onTask: analysis.onTaskScore ?? null,
-          concernFlags: analysis.concernFlags ?? [],
           summary: analysis.summary ?? null,
-          suggestedIntervention: analysis.suggestedIntervention ?? null,
         });
       }
     }
   }
 
-  return Object.values(computeRosterPulse(rows).byScholar);
+  return latestObserverReads(rows);
 }
 
 /**
- * Which scholars in `scholarIds` practised TODAY — the presence signal folded
- * into the roster read (spec §3.2), adopted from the retired cohort frontier
+ * Which scholars in `scholarIds` practised TODAY — the presence signal on the
+ * group page's roster (spec §3.2), adopted from the retired cohort frontier
  * table so the group page keeps a "who hasn't done their reps today" glance
  * without a per-row subscription. Returns the set of scholarIds with any
  * `practiceMastery` row updated since their INSTITUTION-LOCAL midnight (the same
  * day boundary scholar practice + dailyRecap use — not UTC midnight; see
  * FIX_WAVE_PLAN.md T5). The timezone is resolved once per institution.
  *
- * Trivially removable: one field on the roster read, one dot on the row (§3.2's
- * strike option) — nothing else depends on it.
+ * Trivially removable: one query (`practicedToday`), one dot on the row
+ * (§3.2's strike option) — nothing else depends on it.
  */
 export async function practicedTodayScholarIds(
   ctx: QueryCtx,
@@ -887,51 +755,27 @@ export async function practicedTodayScholarIds(
 }
 
 /**
- * Per-scholar "Lately" pulse for the Scholars roster board — the low-hanging
- * fruit from review/observer-assessment-redesign.md (§"Teacher roster view"):
- * an engagement sparkline, a recent-vs-earlier trend, recurring concern flags,
- * and an attention score/level, all trended off the observer's EXISTING
- * `analyses` rows. No observer redesign, no new writes.
+ * The practiced-today dots on the group page's roster: which in-lens scholars
+ * practised since their institution-local midnight.
  *
- * The "Now" half (live pulse, current activity, lastMessageAt) already rides
- * `users.listScholars`; this query is the companion "Lately" half, keyed by
- * scholarId so the board can merge them client-side.
- *
- * Scope mirrors `listScholars`: the caller's institution lens (`institutionScope`
- * — a pretty slug, "all", or ""/"primary" for the home school). REGISTRARS get
- * nothing — this is learning data, which they must not see (parity with the
- * operations staff stripping in `users.listScholars`; see registrarGates.test.ts).
- *
- * This is a live `useQuery` subscription mounted on the persistently-visible
- * Scholars tab, so its reactive dependency set matters: rather than
- * `.collect()`ing the whole `analyses` table (which would re-run for every
- * teacher on every observer write, anywhere), we walk each in-lens scholar's own
- * sessions via `by_user` → `by_session` — the same indexed walk `scholarPulse`
- * makes — so an unrelated scholar's write can't invalidate the subscription.
+ * Scope mirrors `users.listScholars`: the caller's institution lens
+ * (`institutionScope` — a pretty slug, "all", or ""/"primary" for the home
+ * school). Operations staff get nothing, because this is learning data
+ * (parity with the operations-staff stripping in `users.listScholars`).
  */
-export const rosterPulse = scholarAdminQuery({
+export const practicedToday = scholarAdminQuery({
   args: {
     institutionScope: v.optional(v.string()),
-    /** Override the "Lately" lookback (days). Defaults to 21. */
-    windowDays: v.optional(v.number()),
     /** Client-passed minute-rounded clock (T11). An intentional reactive
      *  dependency so the live subscription re-runs across institution-local
-     *  midnight — driving both the "Lately" lookback and the practiced-today
-     *  day boundary. Defaults to `Date.now()` for a caller that omits it. */
+     *  midnight. Defaults to `Date.now()` for a caller that omits it. */
     now: v.optional(v.number()),
   },
-  handler: async (ctx, args) => {
-    const windowDays = args.windowDays ?? ROSTER_PULSE_WINDOW_DAYS;
+  handler: async (ctx, args): Promise<string[]> => {
     const nowMs = args.now ?? Date.now();
 
-    // Registrars administer accounts but must never see learning data.
-    if (isNonTeachingOperationsRole(ctx.user.role)) {
-      return {
-        windowDays,
-        scholars: [] as ScholarPulse[],
-        practicedToday: [] as string[],
-      };
-    }
+    // Operations staff administer accounts but must never see learning data.
+    if (isNonTeachingOperationsRole(ctx.user.role)) return [];
 
     const lens = await resolveInstitutionLens(
       ctx,
@@ -939,52 +783,6 @@ export const rosterPulse = scholarAdminQuery({
       args.institutionScope ?? "",
     );
     const scholarIds = await scholarIdsInLens(ctx, lens);
-
-    const since = nowMs - windowDays * DAY_MS;
-
-    return {
-      windowDays,
-      scholars: await rosterPulseForScholarIds(ctx, scholarIds, since),
-      // The practiced-today presence dots (spec §3.2) — one cohort read folded
-      // into the same batched subscription, never a per-row query.
-      practicedToday: await practicedTodayScholarIds(ctx, scholarIds, nowMs),
-    };
-  },
-});
-
-/**
- * The engagement pulse for a SINGLE scholar — the detail-page version of
- * `rosterPulse`. Powers the "Engagement" tile on the scholar Feed: the same
- * canonical sparkline the roster shows, computed for just this scholar.
- *
- * Like `rosterPulse`, this walks only the scholar's own sessions via the
- * `by_user` / `by_session` indexes (rosterPulse just does it for every scholar
- * in the lens); running it for a single scholar is cheap enough to mount on a
- * detail page without the roster. Access is gated the same way `sessions.list`
- * gates a teacher reading another user's work (`requireActiveScholarAccess`);
- * operations staff get nothing.
- */
-export const scholarPulse = scholarAdminQuery({
-  args: {
-    scholarId: v.id("users"),
-    /** Override the "Lately" lookback (days). Defaults to 21. */
-    windowDays: v.optional(v.number()),
-  },
-  handler: async (ctx, args) => {
-    const windowDays = args.windowDays ?? ROSTER_PULSE_WINDOW_DAYS;
-
-    // Registrars administer accounts but must never see learning data.
-    if (isNonTeachingOperationsRole(ctx.user.role)) {
-      return { windowDays, pulse: null as ScholarPulse | null };
-    }
-    await requireActiveScholarAccess(ctx, ctx.user, args.scholarId);
-
-    const since = Date.now() - windowDays * DAY_MS;
-
-    const pulses = await rosterPulseForScholarIds(ctx, [args.scholarId], since);
-    return {
-      windowDays,
-      pulse: pulses[0] ?? null,
-    };
+    return await practicedTodayScholarIds(ctx, scholarIds, nowMs);
   },
 });

@@ -20,6 +20,7 @@ import {
   GEMINI_IMAGE_MODEL,
   GEMINI_IMAGE_QUOTA_FALLBACK_MODEL,
   OPENAI_IMAGE_MODEL,
+  OPENAI_ART_IMAGE_MODEL,
   openaiImageUsageKey,
   CHARM_MODEL_WRITER,
 } from "./models";
@@ -155,6 +156,20 @@ export const PRICING: Record<string, ModelRate> = {
     output: 0,
     imagePerImage: 0.0147,
   },
+  // The art room's painter (lib/openaiImage.ts → openaiPaintImage), priced
+  // by TOKENS rather than per image, because the booth's input grows with
+  // every arrival photo it sends. OpenAI's pricing page (checked 2026-11-23):
+  // $8/1M image input, $5/1M text input, $30/1M image output. The ledger has
+  // one input rate, and the prompt is a few hundred text tokens beside
+  // thousands of image tokens, so all input is charged at the image rate (a
+  // slight overcount on cards, which send no images).
+  [OPENAI_ART_IMAGE_MODEL]: {
+    label: "GPT-Image-2.6 Sunburst",
+    input: 8,
+    cacheWrite: 0,
+    cacheRead: 0,
+    output: 30,
+  },
 };
 
 /** A human label for a model id (falls back to the raw id when unpriced). */
@@ -220,6 +235,8 @@ const SOURCE_BUCKET: Record<string, UsageBucket> = {
   tutor: "tutor",
   observer: "observer",
   "meta-observer": "observer",
+  // The practice-chat welfare check (convex/practiceSafety.ts).
+  "practice-safety": "observer",
   // Curriculum authoring / staff generation → teachers.
   "curriculum-bot": "teachers",
   "curriculum-sim": "teachers",

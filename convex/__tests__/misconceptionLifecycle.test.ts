@@ -196,6 +196,11 @@ describe("flagMisconception", () => {
     expect(row?.studentInitiated).toBe(false);
     // Anchored to a real session (required FK) — the scholar's most recent one.
     expect(row?.sessionId).toBe(latestSessionId);
+    // Queued for the science tagger, like any other note.
+    const scheduled = await t.run((ctx) => ctx.db.system.query("_scheduled_functions").collect());
+    expect(scheduled.filter((job) => job.name.includes("standardsMapper")).map((job) => job.args[0])).toEqual([
+      { scholarId, observationIds: [obsId] },
+    ]);
   });
 
   test("trims the concept label and rejects a blank one", async () => {

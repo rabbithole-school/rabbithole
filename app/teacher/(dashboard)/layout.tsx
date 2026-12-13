@@ -13,6 +13,11 @@ import {
   teacherNavKeysForRole,
   type TeacherNavKey,
 } from "@/components/TeacherNavTabs";
+import {
+  skillsSubjectFromPathname,
+  skillsSubjectHref,
+  skillsSubjectsForRole,
+} from "@/components/skills/skillsSubjects";
 import { StaffShell } from "@/components/StaffShell";
 import { teacherHomeHref } from "@/lib/teacherHome";
 import { isClientStaffRole, useSchoolOperationsAccess } from "@/hooks/useSchoolOperationsAccess";
@@ -125,7 +130,13 @@ function TeacherDashboardLayoutInner({
   const activeKey = activeTeacherNavKeyFromPathname(pathname);
   // (While a staffer's mentor grant is still loading, Messages isn't in
   // `validTabs` yet, so a mentor sees the spinner — never a bounce, see below.)
-  const onForbiddenTab = !!activeKey && !validTabs.includes(activeKey);
+  // A Skills subject page the role can't open (Reading & writing for a
+  // curriculum designer) lights an allowed tab, so check the subject too.
+  const skillsSubject = skillsSubjectFromPathname(pathname);
+  const onForbiddenSubject =
+    !!skillsSubject && !skillsSubjectsForRole(user?.role).includes(skillsSubject);
+  const onForbiddenTab =
+    (!!activeKey && !validTabs.includes(activeKey)) || onForbiddenSubject;
   useEffect(() => {
     if (isLoading || !user || !isClientStaffRole(user.role)) return;
     if (hasSchoolOperationsAccess === undefined) return;
@@ -133,9 +144,11 @@ function TeacherDashboardLayoutInner({
     if (needsScholarMessaging && scholarMessaging === undefined) return;
     if (activeKey && !validTabs.includes(activeKey)) {
       router.replace(homeHref);
+    } else if (onForbiddenSubject) {
+      router.replace(skillsSubjectHref("math", window.location.search));
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps -- validTabs/homeHref derive from user.role
-  }, [activeKey, isLoading, user, router, inst, hasSchoolOperationsAccess, scholarMessaging]);
+  }, [activeKey, onForbiddenSubject, isLoading, user, router, inst, hasSchoolOperationsAccess, scholarMessaging]);
 
   if (isLoading || !user || !isClientStaffRole(user.role)) {
     return <TeacherDashboardLoading />;

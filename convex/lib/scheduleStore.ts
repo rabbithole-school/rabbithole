@@ -25,9 +25,7 @@ import {
   loadClassLinkData, type ClassLinkReadCache,
 } from "./classLink";
 import { GiveQuestionError } from "./giveQuestionError";
-import { isOpenUntilByDate } from "../../shared/openUntil";
 import {
-  isOpenUntilKind,
   isScheduleRow,
   isWithdrawnHomeworkEntry,
   assertPushAllowed,
@@ -273,47 +271,28 @@ function canonical(value: unknown): string {
   );
 }
 
-function rowMatches(existing: Doc<"pushes">, want: DesiredRow, kindUnsaid: boolean): boolean {
-  return (Object.keys(want) as Array<keyof DesiredRow>).every((k) =>
-    k === "timing" && kindUnsaid && want.timing.kind === "focus" && isOpenUntilKind(existing)
-      // A writer that didn't say leaves an `openUntil` row's kind alone.
-      ? true
-      : canonical(existing[k]) === canonical(want[k]),
+function rowMatches(existing: Doc<"pushes">, want: DesiredRow): boolean {
+  return (Object.keys(want) as Array<keyof DesiredRow>).every(
+    (k) => canonical(existing[k]) === canonical(want[k]),
   );
 }
 
 /**
- * Is this the timed focus of an entry that didn't give the teacher's finish
- * (`openUntilKind` absent: a seed, a dev tool, an older client's raw
- * mode/endsAt)? Every give path says (TRA-726 step 2).
+ * A timed class focus must say which finish it is (`openUntilKind`): "Open
+ * until" a day is stored as the `openUntil` kind, "In that class" as `focus`
+ * (TRA-726). Nothing reads the dates to guess, so an entry that doesn't say
+ * is a writer bug, refused before anything is stored.
  */
-function kindUnsaidFor(entry: ScheduleEntry): boolean {
-  return entry.mode === "classFocus" && entry.endsAt !== undefined &&
-    entry.openUntilKind === undefined;
-}
-
-/**
- * The timing kind a row is stored with. The entry's own answer when it gave
- * one. When it didn't, the dates decide, as every reader did before the kind
- * existed: a focus ending on a later school day than it starts is stored as
- * `openUntil`, and the store logs it so a writer that still doesn't say shows
- * up in the logs (TRA-726; retired with the date guess in step 3).
- */
-export function storedKind(
-  want: Pick<DesiredRow, "timing" | "setAt" | "startsAt"> & { endsAt?: number },
-  kindUnsaid: boolean,
-  timeZone: string,
-): DesiredRow["timing"]["kind"] {
-  if (!kindUnsaid || want.timing.kind !== "focus") return want.timing.kind;
-  const byDate = isOpenUntilByDate(
-    { mode: "classFocus", setAt: want.setAt, startsAt: want.startsAt, endsAt: want.endsAt },
-    timeZone,
-  );
-  if (!byDate) return "focus";
-  console.warn(
-    "[TRA-726] a schedule write gave no finish for a focus that ends on a later day; stored as openUntil by its dates",
-  );
-  return "openUntil";
+function assertFinishSaid(entry: ScheduleEntry): void {
+  if (
+    entry.mode === "classFocus" &&
+    entry.endsAt !== undefined &&
+    entry.openUntilKind === undefined
+  ) {
+    throw new Error(
+      `A timed class focus for activity ${entry.activityId} doesn't say whether it is open until a day or in that class (openUntilKind).`,
+    );
+  }
 }
 
 function rowKey(push: Doc<"pushes">): string | null {
@@ -325,8 +304,8 @@ function rowKey(push: Doc<"pushes">): string | null {
 }
 
 export type ScheduleRowOp =
-  | { kind: "create"; want: DesiredRow; kindUnsaid: boolean }
-  | { kind: "update"; push: Doc<"pushes">; want: DesiredRow; kindUnsaid: boolean }
+  | { kind: "create"; want: DesiredRow }
+  | { kind: "update"; push: Doc<"pushes">; want: DesiredRow }
   | { kind: "close"; push: Doc<"pushes"> }
   | { kind: "retire"; push: Doc<"pushes"> };
 
@@ -397,12 +376,12 @@ export function planScheduleWrites(
   }
 
   for (const [key, entry] of wanted) {
+    assertFinishSaid(entry);
     const want = desiredRow(a, entry);
-    const kindUnsaid = kindUnsaidFor(entry);
     const existing = existingByKey.get(key);
-    if (!existing) ops.push({ kind: "create", want, kindUnsaid });
-    else if (!rowMatches(existing, want, kindUnsaid)) {
-      ops.push({ kind: "update", push: existing, want, kindUnsaid });
+    if (!existing) ops.push({ kind: "create", want });
+    else if (!rowMatches(existing, want)) {
+      ops.push({ kind: "update", push: existing, want });
     }
   }
   return { ops, duplicateEntries };
@@ -467,20 +446,7 @@ async function applyPlan(
       counts.cleared += 1;
     } else if (op.kind === "update") {
       const linkChanged = classLinkInputsChanged(op.push, op.want);
-      // The stored kind: the entry's answer, or for an entry that didn't say,
-      // the row's own `openUntil` while its end stays put, else the dates
-      // (`storedKind`, TRA-726).
-      const timing: DesiredRow["timing"] =
-        !op.kindUnsaid || op.want.timing.kind !== "focus"
-          ? op.want.timing
-          : isOpenUntilKind(op.push) && op.push.endsAt === op.want.endsAt
-            ? { kind: "openUntil" }
-            : {
-                kind: storedKind(
-                  op.want, true,
-                  (await loadClassLinkData(ctx, op.push.institutionId, classLinkCache)).timeZone,
-                ),
-              };
+      const timing = op.want.timing;
       // Kind + end (`timing` holds only the kind). An untimed focus's end
       // follows its start, so a moved start is a change.
       const endChanged = op.push.timing.kind !== timing.kind ||
@@ -569,7 +535,6 @@ async function applyPlan(
       await ctx.db.insert("pushes", {
         institutionId,
         ...op.want,
-        timing: { kind: storedKind(op.want, op.kindUnsaid, timeZone) },
         ...endFieldsForPush(
           op.want.timing.kind, op.want.endsAt, op.want.setAt, op.want.startsAt,
           timeZone,

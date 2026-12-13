@@ -7,8 +7,10 @@
  * `link_channel_to_group` tool). No link → no posts; the general
  * teaching channel never gets unsolicited messages.
  *
- * Delivery: default is a calm HOURLY UPDATE in the day's end-of-day check-in
- * thread; a group can opt into "immediate" mode.
+ * Delivery: default is a calm HOURLY UPDATE in the thread of that day's
+ * end-of-day post (convex/eodCheckin.ts: the builds post, or on a Friday the
+ * screen-time roundup). A day with neither drops its updates once the day is
+ * over. A group can opt into "immediate" mode.
  * Event producers (activityCompletions, deliverables) call
  * `notifyScholarEvent` after their writes; everything downstream of that
  * call is fire-and-forget and must never break the producing mutation.
@@ -23,6 +25,7 @@ import type { MutationCtx, QueryCtx } from "./_generated/server";
 import { internal } from "./_generated/api";
 import type { Id, Doc } from "./_generated/dataModel";
 import { isTeacherRole } from "./lib/roles";
+import { countsInStaffRoundup } from "./lib/enrollmentStanding";
 import {
   fetchConversationHistory,
   fetchConversationReplies,
@@ -201,7 +204,7 @@ export const linkChannelToGroup = internalMutation({
         : "";
     return {
       ok: true,
-      message: `Linked "${group.name}" to this channel.${displacedMessage} Activity notifications (completions, deliverable submissions) will collect into hourly updates on the day's check-in thread. Say "switch ${group.name} to immediate notifications" to change the cadence.`,
+      message: `Linked "${group.name}" to this channel.${displacedMessage} Activity notifications (completions, deliverable submissions) will collect into hourly updates in the thread of the day's builds post, on days there is one. Say "switch ${group.name} to immediate notifications" to change the cadence.`,
     };
   },
 });
@@ -227,7 +230,7 @@ export const setNotifyMode = internalMutation({
     await ctx.db.patch(match._id, { slackNotifyMode: args.mode });
     return {
       ok: true,
-      message: `"${match.name}" notifications set to ${args.mode === "immediate" ? "immediate" : "hourly check-in thread updates"}.`,
+      message: `"${match.name}" notifications set to ${args.mode === "immediate" ? "immediate" : "hourly updates in the day's builds thread"}.`,
     };
   },
 });
@@ -235,8 +238,32 @@ export const setNotifyMode = internalMutation({
 // ── Event intake (called by producers after their writes) ───────────────
 
 /**
+ * Drop a scholar's pending activity-update lines. A line is checked against
+ * `countsInStaffRoundup` when it is queued, so a scholar who stops counting
+ * afterwards (withdrawn, or marked a visitor) would otherwise still be named
+ * when the queue flushes into the day's thread. Marks the rows sent, the
+ * queue's existing "done with this line" state. Lines queued before rows
+ * carried `scholarId` can't be matched and are left alone.
+ */
+export async function dropPendingScholarLines(
+  ctx: MutationCtx,
+  scholarId: Id<"users">,
+): Promise<void> {
+  const pending = await ctx.db
+    .query("slackNotificationQueue")
+    .withIndex("by_sent", (q) => q.eq("sent", false))
+    .collect();
+  for (const row of pending) {
+    if (row.scholarId === scholarId) {
+      await ctx.db.patch(row._id, { sent: true });
+    }
+  }
+}
+
+/**
  * Route a scholar event to its owning group's linked channel. Digest mode
- * queues; immediate mode posts right away. Never
+ * queues; immediate mode posts right away. A scholar a staff roundup may not
+ * name (`countsInStaffRoundup`) posts nothing. Never
  * throws — a Slack hiccup must not break the producing mutation. Plain
  * function so producers (activityCompletions, deliverables) call it
  * in-transaction without a sub-mutation.
@@ -251,6 +278,7 @@ export async function fanOutScholarEvent(
   },
 ): Promise<void> {
   try {
+    if (!countsInStaffRoundup(await ctx.db.get(args.scholarId))) return;
     const groups = await ctx.db.query("scholarGroups").collect();
     const group = owningGroupForScholar(
       groups,
@@ -281,6 +309,7 @@ export async function fanOutScholarEvent(
         await ctx.db.patch(pending._id, {
           channelId: group.slackChannelId,
           text: args.text,
+          scholarId: args.scholarId,
         });
         return;
       }
@@ -289,6 +318,7 @@ export async function fanOutScholarEvent(
         channelId: group.slackChannelId,
         text: args.text,
         dedupeKey: args.dedupeKey,
+        scholarId: args.scholarId,
         sent: false,
       });
     }
@@ -508,7 +538,7 @@ export const scholarDeliveryAllowed = internalQuery({
     (await scholarInstitutionId(ctx, args.scholarId)) === args.institutionId,
 });
 
-// ── Hourly check-in thread updates (cron) ──────────────────────────────
+// ── Hourly updates in the day's end-of-day thread (cron) ───────────────
 
 export const pendingDigest = internalQuery({
   args: { ids: v.optional(v.array(v.id("slackNotificationQueue"))) },
@@ -590,27 +620,66 @@ export const claimActivityUpdate = internalMutation({
     const institution = await ctx.db.get(institutionId);
     if (!institution || institution.disabledAt !== undefined) return null;
 
-    const dateKey = checkinDayKey(
-      Date.now(),
-      effectiveInstitutionTimeZone(institution.timeZone),
-    );
-    const checkins = await ctx.db
-      .query("eodCheckins")
-      .withIndex("by_channel_date", (q) =>
-        q.eq("channelId", args.channelId).eq("dateKey", dateKey),
-      )
-      .collect();
-    const checkin = checkins.find(
-      (candidate) =>
-        candidate.threadTs !== undefined &&
-        (candidate.lifecycle === "completed" ||
-          candidate.lifecycle === undefined) &&
-        candidate.institutionId === institutionId,
-    );
-    if (!checkin?.threadTs) return null;
-
-    const eligibleIds = new Set(eligible.map((row) => String(row._id)));
+    // A line goes only into the thread of its own day's end-of-day post
+    // (builds, or a Friday's screen-time roundup). Once its day is over with
+    // no such thread and none still on its way, the line is dropped: no
+    // thread is ever made just for updates. A thread Slack says is gone
+    // drops its day too (dropUnreachableDay).
+    const timeZone = effectiveInstitutionTimeZone(institution.timeZone);
     const now = Date.now();
+    const today = checkinDayKey(now, timeZone);
+    const rowsByDay = new Map<string, typeof eligible>();
+    for (const row of eligible) {
+      const day = checkinDayKey(row._creationTime, timeZone);
+      rowsByDay.set(day, [...(rowsByDay.get(day) ?? []), row]);
+    }
+    const dropped = new Set<string>();
+    let target: {
+      checkin: Doc<"eodCheckins"> & { threadTs: string };
+      rows: typeof eligible;
+    } | null = null;
+    for (const [day, rows] of [...rowsByDay].sort(([a], [b]) =>
+      a.localeCompare(b),
+    )) {
+      const checkins = (
+        await ctx.db
+          .query("eodCheckins")
+          .withIndex("by_channel_date", (q) =>
+            q.eq("channelId", args.channelId).eq("dateKey", day),
+          )
+          .collect()
+      ).filter((candidate) => candidate.institutionId === institutionId);
+      // Any post that landed is the day's thread, even on a row that ended
+      // `failed` because a later part ran out of retries.
+      const thread = checkins.find(
+        (candidate) => candidate.threadTs !== undefined,
+      );
+      if (thread?.threadTs) {
+        target ??= { checkin: { ...thread, threadTs: thread.threadTs }, rows };
+        continue;
+      }
+      const postStillComing =
+        day >= today ||
+        checkins.some(
+          (candidate) =>
+            candidate.lifecycle !== undefined &&
+            candidate.lifecycle !== "completed" &&
+            candidate.lifecycle !== "failed",
+        );
+      if (postStillComing) continue;
+      for (const row of rows) {
+        await ctx.db.patch(row._id, { sent: true });
+        dropped.add(String(row._id));
+      }
+    }
+    if (!target) return null;
+    const checkin = target.checkin;
+
+    const eligibleIds = new Set(
+      eligible
+        .map((row) => String(row._id))
+        .filter((id) => !dropped.has(id)),
+    );
     if (checkin.activityUpdate) {
       if (checkin.activityUpdate.leaseUntil > now) return null;
       const activityUpdate = {
@@ -629,7 +698,7 @@ export const claimActivityUpdate = internalMutation({
       };
     }
 
-    const batch = eligible
+    const batch = [...target.rows]
       .sort((a, b) => a._creationTime - b._creationTime)
       .slice(0, ACTIVITY_UPDATE_LIMIT);
     const deliveryId = `activity:${checkin._id}:${batch
@@ -652,6 +721,55 @@ export const claimActivityUpdate = internalMutation({
       canPost: true,
       ...activityUpdate,
     };
+  },
+});
+
+// What Slack answers for a thread that will never be reachable again: a
+// deleted end-of-day post, a deleted or archived channel, or a bot removed
+// from it. Anything else (a rate limit, a 500) is tried again next hour.
+const UNREACHABLE_THREAD_ERRORS = new Set([
+  "thread_not_found",
+  "message_not_found",
+  "channel_not_found",
+  "not_in_channel",
+  "is_archived",
+]);
+
+/**
+ * The day's end-of-day post can no longer be reached. Its queued lines are
+ * dropped and its update released, so the channel's later days go on.
+ */
+export const dropUnreachableDay = internalMutation({
+  args: {
+    checkinId: v.id("eodCheckins"),
+    deliveryId: v.string(),
+    ids: v.array(v.id("slackNotificationQueue")),
+  },
+  handler: async (ctx, args) => {
+    const checkin = await ctx.db.get(args.checkinId);
+    if (!checkin || checkin.activityUpdate?.deliveryId !== args.deliveryId) {
+      return 0;
+    }
+    const institution = checkin.institutionId
+      ? await ctx.db.get(checkin.institutionId)
+      : null;
+    const timeZone = effectiveInstitutionTimeZone(institution?.timeZone);
+    let dropped = 0;
+    for (const id of args.ids) {
+      const row = await ctx.db.get(id);
+      if (
+        !row ||
+        row.sent ||
+        row.channelId !== checkin.channelId ||
+        checkinDayKey(row._creationTime, timeZone) !== checkin.dateKey
+      ) {
+        continue;
+      }
+      await ctx.db.patch(id, { sent: true });
+      dropped += 1;
+    }
+    await ctx.db.patch(checkin._id, { activityUpdate: undefined });
+    return dropped;
   },
 });
 
@@ -736,6 +854,29 @@ export const flushActivityUpdates = internalAction({
         continue;
       }
 
+      const reclaim = () =>
+        ctx.runMutation(internal.slackNotifications.claimActivityUpdate, {
+          channelId,
+          ids: channelRows.map((row) => row._id),
+        });
+      // A thread that is gone for good drops its day, so one deleted post
+      // can't hold up the channel's later days. Anything else waits an hour.
+      const dropIfUnreachable = async (
+        current: NonNullable<typeof update>,
+        error: string | undefined,
+      ): Promise<boolean> => {
+        if (!error || !UNREACHABLE_THREAD_ERRORS.has(error)) return false;
+        console.warn(
+          `[ActivityUpdates] ${current.channelId} thread ${current.threadTs} is unreachable (${error}); dropping that day's lines`,
+        );
+        await ctx.runMutation(internal.slackNotifications.dropUnreachableDay, {
+          checkinId: current.checkinId,
+          deliveryId: current.deliveryId,
+          ids: channelRows.map((row) => row._id),
+        });
+        return true;
+      };
+
       let completed = false;
       for (let attempt = 0; attempt < 2 && update; attempt += 1) {
         const replies = await fetchConversationReplies(
@@ -743,7 +884,11 @@ export const flushActivityUpdates = internalAction({
           update.channelId,
           update.threadTs,
         );
-        if (!replies.ok) break;
+        if (!replies.ok) {
+          if (!(await dropIfUnreachable(update, replies.error))) break;
+          update = await reclaim();
+          continue;
+        }
 
         const delivered = messageWithDeliveryMetadata(
           replies.messages,
@@ -758,13 +903,7 @@ export const flushActivityUpdates = internalAction({
               deliveryId: update.deliveryId,
             },
           );
-          update = await ctx.runMutation(
-            internal.slackNotifications.claimActivityUpdate,
-            {
-              channelId,
-              ids: channelRows.map((row) => row._id),
-            },
-          );
+          update = await reclaim();
           continue;
         }
         if (!delivered) {
@@ -775,7 +914,11 @@ export const flushActivityUpdates = internalAction({
             markdown: true,
             metadata: activityUpdateMetadata(update.deliveryId),
           });
-          if (!res.ok) break;
+          if (!res.ok) {
+            if (!(await dropIfUnreachable(update, res.error))) break;
+            update = await reclaim();
+            continue;
+          }
         }
 
         await ctx.runMutation(

@@ -29,7 +29,7 @@ import {
  * Framing is a portrait, not a report card: grade bands are shown as "how far
  * you've come", growth is only ever UP (the frontier is monotonic), and there is
  * no learner↔learner comparison anywhere. The grade band is a teacher/parent-
- * literacy label (consistent with workingLevel.ts) — both mounts are adult.
+ * literacy label — both mounts are adult.
  */
 
 export interface MathSkillsPortraitProps {
@@ -46,7 +46,7 @@ export interface MathSkillsPortraitProps {
 /** The skills matrix legend's words, so both teacher screens band a level alike. */
 const BAND_LABEL: Record<GradeRelativeBand, string> = {
   behind: "Behind",
-  onPace: "On pace",
+  onPace: "On grade",
   ahead: "Ahead",
   farAhead: "Far ahead",
 };

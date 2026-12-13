@@ -1,7 +1,7 @@
 "use client";
 
 /**
- * The staff top-nav (Schedule · Scholars · Units · Math · Quests · Apps ·
+ * The staff top-nav (Schedule · Scholars · Units · Skills · Quests · Apps ·
  * Reports · School · Messages) — the SINGLE source of truth for the
  * nav's items, per-role key filtering, and styling.
  *
@@ -45,16 +45,18 @@ import { api } from "@/convex/_generated/api";
 import { isTeacherRole, ROLES, type Role } from "@/convex/lib/roles";
 import { withInstitutionScope } from "@/lib/institutionLinks";
 import { TopNavTabs } from "@/components/ui/TopNavTabs";
+import { SKILLS_SUBJECTS } from "@/components/skills/skillsSubjects";
 import { useCurrentUser } from "@/hooks/useCurrentUser";
 
 export const TEACHER_NAV = [
   { key: "schedule", label: "Schedule", icon: CalendarBlank },
   { key: "scholars", label: "Scholars", icon: Users },
   { key: "curriculum", label: "Units", icon: Book },
-  // The studio currently covers only math; the key/route stay `math-skills`
-  // even though the label is now just "Math". Adding other subjects later
-  // would need a route rename.
-  { key: "math-skills", label: "Math", icon: TreeStructure },
+  // Skills holds one page per subject (Math at `/teacher/math-skills`,
+  // Reading & writing at `/teacher/reading-writing`), switched from each
+  // page's header (`components/skills/skillsSubjects.ts`). The routes stay as
+  // they are; the key stays `math-skills` so existing links and guards hold.
+  { key: "math-skills", label: "Skills", icon: TreeStructure },
   { key: "quests", label: "Quests", icon: RocketLaunch },
   { key: "apps", label: "Apps", icon: AppWindow },
   { key: "report", label: "Reports", icon: NotePencil },
@@ -153,12 +155,22 @@ export function teacherNavHref(key: TeacherNavKey): string {
   return `/teacher/${key}`;
 }
 
+/** Routes that live under another section's tab: the Whole Child report sits
+ *  under Reports, and every Skills subject page lights Skills. */
+const NAV_KEY_ALIASES: Readonly<Record<string, TeacherNavKey>> = {
+  "whole-child": "report",
+  ...Object.fromEntries(
+    SKILLS_SUBJECTS.map((subject) => [subject.segment, "math-skills" as const]),
+  ),
+};
+
 /** Derive the active staff section from a `/teacher/<section>/…` pathname. */
 export function activeTeacherNavKeyFromPathname(
   pathname: string,
 ): TeacherNavKey | undefined {
   const segment = pathname.split("/")[2];
-  if (segment === "whole-child") return "report";
+  const alias = NAV_KEY_ALIASES[segment];
+  if (alias) return alias;
   return TEACHER_NAV.some(
     (item) =>
       item.key === segment &&

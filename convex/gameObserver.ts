@@ -375,6 +375,7 @@ export const applyGameObservations = internalMutation({
     const candidateSet = new Set(args.candidateNodeKeys);
 
     let written = 0;
+    const newIds: Id<"masteryObservations">[] = [];
     for (const obs of args.observations.slice(0, MAX_GAME_OBSERVATIONS)) {
       const conceptLabel = capLabel(obs.conceptLabel);
       if (!conceptLabel) continue;
@@ -414,6 +415,7 @@ export const applyGameObservations = internalMutation({
         isSuperseded: false,
       });
       written++;
+      newIds.push(newId);
 
       // Reuse the shared near-duplicate supersession backstop (a prod-incident
       // structural floor). We insert directly rather than through
@@ -426,6 +428,14 @@ export const applyGameObservations = internalMutation({
         newId,
         conceptLabel,
         evidenceType,
+      });
+    }
+    // Link the notes to science expectations, as the session observer does
+    // for its notes, so game play can show on Skills › Science.
+    if (newIds.length > 0) {
+      await ctx.scheduler.runAfter(0, internal.standardsMapper.mapToStandards, {
+        scholarId: session.scholarId,
+        observationIds: newIds,
       });
     }
     return { written };

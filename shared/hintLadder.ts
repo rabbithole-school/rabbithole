@@ -187,3 +187,80 @@ export function completedHintLadderText(
   const filled = rung.prompt.replace(/\?\s*$/, rung.expected);
   return filled === rung.prompt ? `${rung.prompt} ${rung.expected}` : filled;
 }
+
+/** The operator keys a worked step's answer can need beyond the digit pad. */
+export type StepOperatorKey = "+" | "-" | "×" | "÷" | "(" | ")";
+
+/**
+ * The operator keys THIS step's own answer contains, so its field can offer
+ * them and nothing more. Only an `expression` answer has any ("40 + 9"); a
+ * leading minus is a sign, which the pad already has. `*` reads as `×` and
+ * `−` as `-`, the forms the grader treats as the same
+ * (`gradeHintLadderCompletion`). `/` is left out: every expression pad has it.
+ * Web (keyboard allowlist) and native (an operator key row) both use it.
+ */
+export function stepOperatorKeys(rung: {
+  answerType: HintLadderAnswerType;
+  expected: string;
+}): StepOperatorKey[] {
+  if (rung.answerType !== "expression") return [];
+  const body = rung.expected.trim().replace(/^[-−]/, "");
+  const keys: StepOperatorKey[] = [];
+  if (body.includes("+")) keys.push("+");
+  if (/[-−]/.test(body)) keys.push("-");
+  if (/[×*]/.test(body)) keys.push("×");
+  if (body.includes("÷")) keys.push("÷");
+  if (body.includes("(")) keys.push("(");
+  if (body.includes(")")) keys.push(")");
+  return keys;
+}
+
+/**
+ * One operator key into a step's answer: a binary operator lands spaced
+ * ("40 + "), a bracket bare, and a minus on an empty field is a sign.
+ */
+export function applyStepOperatorKey(prev: string, key: StepOperatorKey): string {
+  if (key === "(" || key === ")") return prev + key;
+  if (key === "-" && prev.trim() === "") return "-";
+  return `${prev.trimEnd()} ${key} `;
+}
+
+/**
+ * One key into a worked step's answer, given the operators the step offers:
+ * an offered operator lands via `applyStepOperatorKey` (so "-" after a number
+ * is a binary minus), anything else via the pad's own `applyKey` (so "-" on an
+ * empty field, or in a step that offers no "-", is the sign toggle).
+ */
+export function applyStepKey(
+  prev: string,
+  key: string,
+  operators: readonly StepOperatorKey[],
+  applyKey: (prev: string, key: string) => string,
+): string {
+  const operator = operators.find((op) => op === key);
+  if (operator && !(operator === "-" && prev.trim() === "")) {
+    return applyStepOperatorKey(prev, operator);
+  }
+  return applyKey(prev, key);
+}
+
+/**
+ * One hardware-keyboard edit of a worked step's field (iPad `onChangeText`,
+ * which hands over the whole new text). A single offered operator typed at
+ * the end lands the way its on-screen key does (`applyStepOperatorKey`: "-"
+ * after a number is a spaced binary minus, `*` is `×`); anything else goes
+ * through the field's own sanitizer, which must keep the offered operators.
+ */
+export function applyStepFieldEdit(
+  prev: string,
+  raw: string,
+  operators: readonly StepOperatorKey[],
+  sanitize: (raw: string) => string,
+): string {
+  if (operators.length > 0 && raw.length === prev.length + 1 && raw.startsWith(prev)) {
+    const typed = raw.slice(-1);
+    const op = operators.find((key) => key === typed || (key === "×" && typed === "*"));
+    if (op && !(op === "-" && prev.trim() === "")) return applyStepOperatorKey(prev, op);
+  }
+  return sanitize(raw);
+}

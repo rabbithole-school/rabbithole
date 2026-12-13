@@ -67,6 +67,7 @@ describe("dispatchActivity (Q1 ad-hoc dispatch)", () => {
       title: "Copenhagen taxation exploration",
       mode: "classFocus",
       endsAt,
+      openUntilKind: false,
     });
 
     const a = (await getAssignment(t, assignmentId)) as Doc<"assignments">;
@@ -103,6 +104,7 @@ describe("dispatchActivity (Q1 ad-hoc dispatch)", () => {
       startsAt,
       mode: "classFocus",
       endsAt,
+      openUntilKind: false,
     });
     const entry = (await scheduleOf(t, assignmentId))[0];
     expect(entry.setAt).toBeUndefined(); // planned, not live

@@ -1105,15 +1105,82 @@ export const offerCodeItQuestForUser = internalMutation({
   },
 });
 
-/** Where an earlier Code it offer stands, as the aide reports it.
- *  "unlocked_started": no teacher offered it; the mission unlocked on its own
- *  and the scholar started it (startUnlockedCodeIt). */
-export type CodeItOfferState =
+/** The idea key of an offer the staff aide makes: one per (scholar, Quest name),
+ *  however the name is cased or spaced. */
+function aideOfferIdeaKey(title: string): string {
+  return `aide:${oneLine(title).toLowerCase()}`;
+}
+
+/**
+ * The staff aide's entry for a teacher's offer (lib/questOfferTools.ts,
+ * `offer_scholar_quest`): a teacher asks the bot to offer one of their scholars
+ * a Quest. It runs the same core as every other offer, so the same check
+ * decides who may offer. The Quest's name is its idea key, so a retried call,
+ * or the same name offered again, returns the first offer and changes nothing;
+ * `state` says where that offer stands, so the bot can tell the teacher.
+ */
+export const offerAideQuestForUser = internalMutation({
+  args: {
+    offererId: v.id("users"),
+    scholarId: v.id("users"),
+    kind: questProposalKindValidator,
+    title: v.string(),
+    mission: v.string(),
+  },
+  handler: async (
+    ctx,
+    { offererId, ...args },
+  ): Promise<
+    OfferOutcome & {
+      title: string;
+      mission: string;
+      kind: QuestProposalKind;
+      state: QuestOfferState;
+    }
+  > => {
+    // The name is the idea key, so an offer from the aide always has one.
+    if (!oneLine(args.title)) {
+      throw new ConvexError("A Quest offer needs a name.");
+    }
+    const offerer = await ctx.db.get(offererId);
+    if (!offerer) throw new Error("Forbidden: you can't offer this scholar a Quest");
+    const outcome = await offerQuestAs(ctx, offerer, {
+      ...args,
+      ideaKey: aideOfferIdeaKey(args.title),
+    });
+    const unit = await ctx.db.get(outcome.unitId);
+    if (!unit) throw new Error("Forbidden: you can't offer this scholar a Quest");
+    return {
+      ...outcome,
+      title: unit.title,
+      mission: unit.mission?.text ?? "",
+      kind: unit.questApproval?.kind ?? args.kind,
+      state: questOfferState(unit),
+    };
+  },
+});
+
+/** Where a teacher's earlier offer stands, as the aide reports it (the Code it
+ *  tool and `offer_scholar_quest`). "unlocked_started": no teacher offered it;
+ *  a Code it mission unlocked on its own and the scholar started it
+ *  (startUnlockedCodeIt). */
+export type QuestOfferState =
   | "waiting"
   | "set_aside"
   | "started"
   | "unlocked_started"
   | "other";
+
+function questOfferState(unit: Doc<"units">): QuestOfferState {
+  const approval = unit.questApproval;
+  if (approval?.state === "approved") {
+    return isUnlockedQuest(approval) ? "unlocked_started" : "started";
+  }
+  if (approval?.state === "offered") {
+    return unit.isActive ? "waiting" : "set_aside";
+  }
+  return "other";
+}
 
 /**
  * The Code it missions this scholar already has, at the school they are at
@@ -1129,7 +1196,7 @@ export const codeItOffersForScholarInternal = internalQuery({
   handler: async (
     ctx,
     { scholarId },
-  ): Promise<Array<{ skillKey: string; state: CodeItOfferState }>> => {
+  ): Promise<Array<{ skillKey: string; state: QuestOfferState }>> => {
     const scholar = await ctx.db.get(scholarId);
     if (!scholar || scholar.role !== ROLES.SCHOLAR) return [];
     const currentSchoolId = await aboutThreadInstitutionId(ctx, scholar);
@@ -1141,24 +1208,14 @@ export const codeItOffersForScholarInternal = internalQuery({
       .query("units")
       .withIndex("by_authorScholar", (q) => q.eq("authorScholarId", scholar._id))
       .collect();
-    const offers: Array<{ skillKey: string; state: CodeItOfferState }> = [];
+    const offers: Array<{ skillKey: string; state: QuestOfferState }> = [];
     for (const unit of owned) {
       const approval = unit.questApproval;
       if (approval?.ideaKey === undefined) continue;
       if (unit.institutionId !== currentSchoolId) continue;
       const skillKey = skillByIdeaKey.get(approval.ideaKey);
       if (!skillKey) continue;
-      const state: CodeItOfferState =
-        approval.state === "approved"
-          ? isUnlockedQuest(approval)
-            ? "unlocked_started"
-            : "started"
-          : approval.state === "offered"
-            ? unit.isActive
-              ? "waiting"
-              : "set_aside"
-            : "other";
-      offers.push({ skillKey, state });
+      offers.push({ skillKey, state: questOfferState(unit) });
     }
     return offers;
   },
@@ -1620,7 +1677,8 @@ function ideaBlock(
 
 /** The builder brief of an approved app Quest: the scholar's words (quoted),
  *  the build-first rule, and the mission it steers by. */
-function appBrief(
+// Exported for its second caller, evals/quest-idea-in-world (the approved builder's brief).
+export function appBrief(
   scholarWords: string | undefined,
   mission: string,
   origin: QuestOrigin,

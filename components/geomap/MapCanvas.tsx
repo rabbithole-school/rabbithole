@@ -57,6 +57,7 @@ import { buildPaintLayers } from "./paintPresets";
 function resolveStyle(
   historicalBasemap: string | undefined,
   base: GeoBase,
+  bare?: boolean,
 ): {
   key: string;
   url: string;
@@ -86,6 +87,18 @@ function resolveStyle(
       isHostedEra: true,
       isEraCleaned: false,
       era,
+    };
+  }
+  // `bareBase` (SPIKE): the era's cleaned base variant with no era to dress
+  // it — the reconcile pass strips labels/admin/roads and, with no `era`,
+  // injects nothing.
+  const bareVariant = bare ? eraBaseStyle(base) : undefined;
+  if (bareVariant) {
+    return {
+      key: `bare:${base}`,
+      url: bareVariant.styleUrl,
+      isHostedEra: false,
+      isEraCleaned: true,
     };
   }
   return {
@@ -276,7 +289,7 @@ export default function MapCanvas({
   // applied, with NO fresh style.load to re-apply them. That was the
   // initial-load race this renderer exists to kill.
   const appliedStyleKeyRef = useRef<string>(
-    resolveStyle(spec.historicalBasemap, spec.base).key,
+    resolveStyle(spec.historicalBasemap, spec.base, spec.bareBase).key,
   );
   // Per-overlay-source change detection (paint/tint signature + data identity)
   // so a repeated reconcile is a genuine no-op instead of a wipe-and-re-add.
@@ -571,7 +584,7 @@ export default function MapCanvas({
       //   transit) — the era's borders/labels are injected separately below.
       // · curated base       → the pre-era behavior (hideSymbols for
       //   politicalUnlabeled; hideBaseBoundaries on request).
-      const resolved = resolveStyle(s.historicalBasemap, b);
+      const resolved = resolveStyle(s.historicalBasemap, b, s.bareBase);
 
       const hideAllBaseSymbols =
         !resolved.isHostedEra && (resolved.isEraCleaned || baseStyle(b).hideSymbols);
@@ -742,7 +755,11 @@ export default function MapCanvas({
     if (!containerRef.current) return;
     mapboxgl.accessToken = token;
     const cam = specRef.current.camera;
-    const initialStyle = resolveStyle(specRef.current.historicalBasemap, baseRef.current);
+    const initialStyle = resolveStyle(
+      specRef.current.historicalBasemap,
+      baseRef.current,
+      specRef.current.bareBase,
+    );
     const map = new mapboxgl.Map({
       container: containerRef.current,
       style: initialStyle.url,
@@ -829,12 +846,12 @@ export default function MapCanvas({
   useEffect(() => {
     const map = mapRef.current;
     if (!map || !ready) return;
-    const resolved = resolveStyle(spec.historicalBasemap, base);
+    const resolved = resolveStyle(spec.historicalBasemap, base, spec.bareBase);
     if (appliedStyleKeyRef.current === resolved.key) return;
     appliedStyleKeyRef.current = resolved.key;
     overlayStateRef.current = {}; // setStyle drops custom sources; forget them.
     map.setStyle(resolved.url);
-  }, [base, ready, spec.historicalBasemap]);
+  }, [base, ready, spec.historicalBasemap, spec.bareBase]);
 
   // Spec changed (data/terrain/globe/layers) without a base switch → reconcile
   // live and in place (never re-create the map or steal camera focus).

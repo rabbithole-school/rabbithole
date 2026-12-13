@@ -7,6 +7,7 @@ import { useQuery } from "convex/react";
 import { GooglePickerButton } from "@/components/GooglePickerButton";
 import type { ScholarAddAction } from "@/components/ScholarProfile";
 import { EXTENDED_EDUCATION_LABEL } from "@/components/ScholarParticipationFilter";
+import { VISITOR_LABEL } from "@/shared/scholarGroupRouting";
 import { api } from "@/convex/_generated/api";
 import type { Id } from "@/convex/_generated/dataModel";
 import { ScholarFocusHeader } from "./ScholarFocusHeader";
@@ -92,7 +93,11 @@ export function ScholarIdHead({
   const active = scholar?.lastActive ? `active ${timeAgo(scholar.lastActive)}` : "no activity yet";
   const detail = [
     identity?.username ? `@${identity.username}` : null,
-    identity?.enrollmentStanding === "program_guest" ? EXTENDED_EDUCATION_LABEL : null,
+    identity?.enrollmentStanding === "program_guest"
+      ? EXTENDED_EDUCATION_LABEL
+      : identity?.enrollmentStanding === "visitor"
+        ? VISITOR_LABEL
+        : null,
     active,
     reading,
   ]

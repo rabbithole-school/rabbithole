@@ -298,8 +298,12 @@ export function jsCrashReport(
   error: unknown,
   now: number,
   componentStack?: string,
+  { contained = false }: { contained?: boolean } = {},
 ): PendingHealthReport {
   const { name, message, stack } = errorParts(error);
+  // A contained render crash keeps the same opening lines, so the server files
+  // it under the same signature as the abort it replaced; the extra line after
+  // "Crashed:" (outside what the signature reads) says the app stayed open.
   const lines = [
     componentStack
       ? "Rabbithole crashed: a screen threw while rendering."
@@ -308,6 +312,9 @@ export function jsCrashReport(
     `${name}: ${message}`,
     "",
     `Crashed: ${formatHst(now)}`,
+    ...(contained
+      ? ["Contained: the app stayed open and offered Try again."]
+      : []),
     ...contextLines(journal),
   ];
   if (componentStack) {
@@ -317,7 +324,10 @@ export function jsCrashReport(
     lines.push("", "Stack:", stack.slice(0, MAX_STACK_CHARS));
   }
   return {
-    id: `${journal.launchId}:js_crash`,
+    // A contained crash gets its own id. The server keeps one report per id
+    // and user, so sharing the fatal's id would drop a real crash later in
+    // the same launch as a duplicate. Grouping goes by signature, not by id.
+    id: `${journal.launchId}:${contained ? "js_crash_contained" : "js_crash"}`,
     trigger: "js_crash",
     createdAt: now,
     route: journal.route,

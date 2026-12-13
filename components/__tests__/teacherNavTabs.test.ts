@@ -1,5 +1,10 @@
 import { describe, expect, test } from "vitest";
-import { TEACHER_NAV, teacherNavKeysForRole } from "../TeacherNavTabs";
+import {
+  TEACHER_NAV,
+  activeTeacherNavKeyFromPathname,
+  teacherNavHref,
+  teacherNavKeysForRole,
+} from "../TeacherNavTabs";
 
 // The staff strip is the one place where a destination either exists or does
 // not, for every staff shell that renders it. Two properties are asserted here
@@ -130,5 +135,29 @@ describe("the staff nav strip", () => {
         expect(known).toContain(key);
       }
     }
+  });
+
+  test("one Skills tab covers every subject page", () => {
+    const skills = TEACHER_NAV.filter((t) => t.key === "math-skills");
+    expect(skills.map((t) => t.label)).toEqual(["Skills"]);
+    expect(TEACHER_NAV.map((t) => t.key)).not.toContain("reading-writing");
+    expect(teacherNavHref("math-skills")).toBe("/teacher/math-skills");
+    for (const path of [
+      "/teacher/math-skills",
+      "/teacher/math-skills?domain=fractions",
+      "/teacher/reading-writing",
+      "/teacher/reading-writing/anything",
+    ]) {
+      expect(activeTeacherNavKeyFromPathname(path.split("?")[0])).toBe("math-skills");
+    }
+    expect(activeTeacherNavKeyFromPathname("/teacher/whole-child")).toBe("report");
+    expect(activeTeacherNavKeyFromPathname("/teacher/nowhere")).toBeUndefined();
+  });
+
+  test("the Skills tab keeps the old Math tab's roles", () => {
+    for (const role of ["teacher", "school_admin", "platform_admin", "curriculum_designer"]) {
+      expect(teacherNavKeysForRole(role)).toContain("math-skills");
+    }
+    expect(teacherNavKeysForRole("staff", true, true, true)).not.toContain("math-skills");
   });
 });

@@ -15,13 +15,15 @@ notes.
 
 ## What it checks
 
-Four fixtures under `fixtures/`, each hand-engineered to clearly exercise
+Only session signals carry the tag now. The observer stopped tagging mastery
+observations and cross-domain connections in Dec 2026 because nothing read
+those tags, and the core and connections fixtures (11, 12) went with them.
+
+Two fixtures under `fixtures/`, each hand-engineered to clearly exercise
 exactly ONE PCM dimension (per the tagging guidance in `convex/prompts.ts`):
 
 | Fixture | Dimension | Why |
 |---|---|---|
-| `11-pcm-core-demonstration` | `core` | unprompted, straight demonstration of essential knowledge (photosynthesis) — no cross-domain link, no revision, no identity framing |
-| `12-pcm-connections-unprompted` | `connections` | an unprompted interdisciplinary link (Fibonacci across biology/math/art) |
 | `13-pcm-practice-revised-hypothesis` | `practice` | designed an investigation, revised the conclusion when the data disagreed, cited a source |
 | `14-pcm-identity-harder-path` | `identity` | chose the harder path, named the kind of thinker they want to be |
 
@@ -32,10 +34,10 @@ It runs the PRODUCTION observer via `evals/observer/lib/runObserver.ts` — the
 real `OBSERVER_SYSTEM_PROMPT`, `OBSERVER_TOOL` schema, and
 `parseObserverResponse`, so this gate cannot drift from what actually ships —
 `RUNS` times per fixture, and checks whether the expected `pcmDimension` shows
-up on ANY observation / sessionSignal / crossDomainConnection the observer
-emits that run. Before making any API calls, `assertSchemaInSync()` fails
-loudly if `convex/lib/pcm.ts`'s `PCM_DIMENSIONS` ever drifts from the
-`pcmDimension` enum baked into `OBSERVER_TOOL`.
+up on ANY sessionSignal the observer emits that run. Before making any API
+calls, `assertSchemaInSync()` fails loudly if `convex/lib/pcm.ts`'s
+`PCM_DIMENSIONS` ever drifts from the signals' `pcmDimension` enum in
+`OBSERVER_TOOL`.
 
 ## Run it
 

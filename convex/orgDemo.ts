@@ -44,7 +44,6 @@ import { v } from "convex/values";
 import type { Doc, Id } from "./_generated/dataModel";
 import type { MutationCtx } from "./_generated/server";
 import { internalMutation, internalQuery } from "./_generated/server";
-import { internal } from "./_generated/api";
 import { getInstitutionBySlug } from "./institutions";
 import { ensureMembership } from "./memberships";
 import { coreAssignWork, applyPushActivity } from "./assignments";
@@ -406,7 +405,6 @@ export const setupPartnerOrg = internalMutation({
           createdBy: actor._id,
         });
         await seedDefaultAppsForScholar(ctx, userId, actor._id);
-        await ctx.scheduler.runAfter(0, internal.onboarding.enrollScholar, { scholarId: userId });
       }
       scholarReport.push({ username, userId, created: true });
     }

@@ -109,17 +109,15 @@ function summarize(obs: ProposedObs[]): ReDeriveStats {
 }
 
 // Deterministic simulation of the write-path dedup net (masteryObservations
-// autoConsolidateDuplicates): per domain, keep newest among lexical near-dups.
+// autoConsolidateDuplicates): per domain and evidence class (misconception or
+// not), keep newest among lexical near-dups.
 function simulateNet(proposed: ProposedObs[]): ProposedObs[] {
   const kept: ProposedObs[] = [];
   for (const o of proposed) {
-    if (o.evidenceType === "misconception_signal") {
-      kept.push(o); // misconceptions are exempt from the net
-      continue;
-    }
+    const isMisconception = o.evidenceType === "misconception_signal";
     const dupIdx = kept.findIndex(
       (k) =>
-        k.evidenceType !== "misconception_signal" &&
+        (k.evidenceType === "misconception_signal") === isMisconception &&
         k.domain === o.domain &&
         conceptLabelsNearDuplicate(k.conceptLabel, o.conceptLabel, AUTO_MERGE_THRESHOLD),
     );
@@ -295,7 +293,6 @@ export const run = internalAction({
                 evidenceType: o.evidenceType || "direct_demonstration",
                 attemptContext: o.attemptContext || "conversation",
                 studentInitiated: o.studentInitiated ?? false,
-                standardNotations: o.standardNotations ?? undefined,
                 // Clean rebuild — no carried-over supersede pointers; the
                 // write-path dedup net handles cross-session duplicates.
                 supersedesObservationId: undefined,

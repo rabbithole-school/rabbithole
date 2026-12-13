@@ -14,6 +14,11 @@ import schema from "../schema";
 import { api, internal } from "../_generated/api";
 import type { Doc, Id } from "../_generated/dataModel";
 import { canonicalItemIdentity } from "../lib/practice/session";
+import { STORED_FETCH_LIMIT } from "../lib/practice/serve";
+import {
+  MANIPULATIVE_ANSWER_TYPE,
+  MANIPULATIVE_VERIFIER_KIND,
+} from "../../lib/manipulative/practiceContract";
 
 const modules = (
   import.meta as ImportMeta & {
@@ -439,6 +444,154 @@ describe("practiceSession — stored items rotate across reviews", () => {
 
     const served = await serveStored(asScholar, userId, 7);
     expect(served.map((it) => it.itemId)).toEqual([only]);
+  });
+
+  // A manipulative row for the rotation tests below.
+  async function seedManipulative(
+    t: TestConvex<typeof schema>,
+    n: number,
+    workedSteps?: { text: string; blankText: string }[],
+  ): Promise<string> {
+    return t.run(async (ctx) => {
+      const spec = {
+        kind: "areaPerimeter",
+        id: `rotation-manip-${n}`,
+        concept: "Area with fixed perimeter",
+        prompt: `Fence in exactly ${16 + n} square units.`,
+        perimeter: 16,
+        startWidth: 1,
+        goal: { type: "areaEquals", value: 16 },
+      };
+      const id = await ctx.db.insert("practiceItems", {
+        skillKey: STORED_SKILL,
+        domain: DOMAIN,
+        stem: spec.prompt,
+        answerType: MANIPULATIVE_ANSWER_TYPE,
+        answerCanonical: "",
+        verifierKind: MANIPULATIVE_VERIFIER_KIND,
+        manipulativeSpec: JSON.stringify(spec),
+        ...(workedSteps ? { workedSteps } : {}),
+        source: "generated",
+        verifiedAt: Date.now(),
+      });
+      return `gen#${id}`;
+    });
+  }
+
+  test("a just-missed manipulative does not repeat when another sits past the sampled rows", async () => {
+    const t = await freshSeeded();
+    const { userId, asScholar } = await seedScholar(t);
+    // Pool order: M1, seven word problems, then M2 beyond the eight-row sample.
+    const m1 = await seedManipulative(t, 1);
+    await seedPool(t, STORED_FETCH_LIMIT - 1);
+    const m2 = await seedManipulative(t, 2);
+    await seedDueReview(t, userId);
+    await recordAttempt(t, userId, m1, false, LONG_AGO, "review");
+
+    const served = await serveStored(asScholar, userId, 41);
+    const ids = served.map((it) => it.itemId);
+    expect(ids).not.toContain(m1);
+    expect(ids).toContain(m2);
+  });
+
+  test("rotating boards keeps the sample's board count", async () => {
+    const t = await freshSeeded();
+    const { userId, asScholar } = await seedScholar(t);
+    // Pool order: M1, seven word problems, then M2 and M3 past the sample.
+    const m1 = await seedManipulative(t, 1);
+    await seedPool(t, STORED_FETCH_LIMIT - 1);
+    const m2 = await seedManipulative(t, 2);
+    const m3 = await seedManipulative(t, 3);
+    await seedDueReview(t, userId);
+    await recordAttempt(t, userId, m1, false, LONG_AGO, "review");
+
+    const served = await serveStored(asScholar, userId, 43);
+    const boards = served.filter((it) => [m1, m2, m3].includes(it.itemId));
+    expect(boards).toHaveLength(1);
+    expect(boards[0]!.itemId).not.toBe(m1);
+  });
+
+  test("a rotated board keeps its worked steps for a cold skill", async () => {
+    const t = await freshSeeded();
+    const { userId, asScholar } = await seedScholar(t);
+    const steps = [
+      { text: "The fence is 16 units around.", blankText: "The fence is ___ units around." },
+      { text: "A 4 by 4 square uses all 16.", blankText: "A 4 by 4 square uses all ___." },
+      { text: "Its area is 16 square units.", blankText: "Its area is ___ square units." },
+    ];
+    const m1 = await seedManipulative(t, 1, steps);
+    const [wp] = await seedPool(t, 1);
+    const m2 = await seedManipulative(t, 2, steps);
+    await seedDueReview(t, userId);
+    await recordAttempt(t, userId, m1, true, LONG_AGO, "review");
+    // The miss that arms teach-before-re-serve: recent, no teaching since.
+    await recordAttempt(t, userId, wp, false, Date.now() - 60_000, "review");
+
+    const served = await serveStored(asScholar, userId, 47);
+    const board = served.find((it) => it.itemId === m2);
+    expect(board).toBeDefined();
+    expect(board!.workedSteps?.revealed.length ?? 0).toBeGreaterThan(0);
+  });
+
+  test("a stretch attempt after a core miss still keeps that core item out of the next run", async () => {
+    const t = await freshSeeded();
+    const { userId, asScholar } = await seedScholar(t);
+    const [a, b] = await seedPool(t, 2);
+    const stretch = await t.run(async (ctx) =>
+      ctx.db.insert("practiceItems", {
+        skillKey: STORED_SKILL,
+        domain: DOMAIN,
+        stem: "Stretch: a pizza is cut into 12 equal slices. What fraction is 3 slices?",
+        answerType: "fraction",
+        answerCanonical: "1/4",
+        verifierKind: "arithmetic",
+        tier: "stretch",
+        source: "generated",
+        verifiedAt: Date.now(),
+      }),
+    );
+    await seedDueReview(t, userId);
+    await recordAttempt(t, userId, b, true, LONG_AGO - 60_000, "review");
+    await recordAttempt(t, userId, a, false, LONG_AGO, "review");
+    await recordAttempt(t, userId, `gen#${stretch}`, true, LONG_AGO + 60_000, "review");
+
+    const served = await serveStored(asScholar, userId, 51);
+    expect(served.map((it) => it.itemId)).toEqual([b]);
+  });
+
+  test("a cold skill keeps its worked-step row first even when that row was seen recently", async () => {
+    const t = await freshSeeded();
+    const { userId, asScholar } = await seedScholar(t);
+    const steps = [
+      { text: "Count the equal parts: 4.", blankText: "Count the equal parts: ___" },
+      { text: "Each part is one fourth.", blankText: "Each part is one ___" },
+      { text: "So the shape has 4 fourths.", blankText: "So the shape has ___ fourths" },
+    ];
+    const [stepped] = await t.run(async (ctx) => {
+      const ids: string[] = [];
+      for (const [i, withSteps] of [true, false].entries()) {
+        const id = await ctx.db.insert("practiceItems", {
+          skillKey: STORED_SKILL,
+          domain: DOMAIN,
+          stem: `Cold problem ${i}: how many fourths make a whole?`,
+          answerType: "integer",
+          answerCanonical: "4",
+          verifierKind: "arithmetic",
+          ...(withSteps ? { workedSteps: steps } : {}),
+          source: "generated",
+          verifiedAt: Date.now(),
+        });
+        ids.push(`gen#${id}`);
+      }
+      return ids;
+    });
+    // Frontier work (no mastery row): a recent miss on the stepped row, no
+    // teaching since, so the node is cold and its row is recently seen.
+    await recordAttempt(t, userId, stepped, false, Date.now() - 60_000);
+
+    const served = await serveStored(asScholar, userId, 61);
+    expect(served[0]?.itemId).toBe(stepped);
+    expect(served[0]?.workedSteps?.revealed.length ?? 0).toBeGreaterThan(0);
   });
 
   test("frontier work is unchanged: an old attempt does not reorder a frontier skill's pool", async () => {

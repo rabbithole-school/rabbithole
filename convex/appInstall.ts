@@ -97,13 +97,7 @@ const installAppArgs = v.object({
   buildContract: v.optional(buildContractValidator),
   allowSilence: v.optional(v.boolean()),
   // A finished app is Play-only by default.
-  editAccess: v.optional(
-    v.union(
-      v.literal("always"),
-      v.literal("never"),
-      v.literal("afterCompletion"),
-    ),
-  ),
+  editAccess: v.optional(v.union(v.literal("always"), v.literal("never"))),
   scholarDescription: v.optional(v.string()),
   // Teacher-facing description of what the activity is for.
   description: v.optional(v.string()),

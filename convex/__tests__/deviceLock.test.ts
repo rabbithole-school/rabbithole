@@ -1738,37 +1738,37 @@ describe("Guardian freeze", () => {
 
   test("a family freeze can run until the next school day starts", async () => {
     vi.useFakeTimers();
-    vi.setSystemTime(new Date("2026-11-16T19:58:00.000Z")); // Mon 9:58am HST
+    vi.setSystemTime(new Date("2026-11-17T01:58:00.000Z")); // Mon 3:58pm HST, after school
     const t = convexTest(schema, modules);
     const { institutionId, scholarId, pairedDeviceId, parentId } = await seedFamily(t);
     await seedBellSchedule(t, institutionId);
 
-    // 12 hours from mid-morning ends overnight, well before Tuesday 8:30am.
+    // 12 hours from late afternoon ends overnight, before Tuesday 8:30am.
     expect(await guardianFreeze(t, parentId, scholarId, true, 720)).toMatchObject({
       ok: true,
     });
-    // Tuesday 8:30am HST is 1352 minutes away; one more runs into school.
-    expect((await guardianFreeze(t, parentId, scholarId, true, 1352)).ok).toBe(true);
+    // Tuesday 8:30am HST is 992 minutes away; one more runs into school.
+    expect((await guardianFreeze(t, parentId, scholarId, true, 992)).ok).toBe(true);
     expect(await t.run((ctx) => ctx.db.get(pairedDeviceId))).toMatchObject({
       freezeUntil: Date.parse("2026-11-17T18:30:00.000Z"),
     });
     // The aide's clock is minute-truncated: 40 seconds later, "until 8:30am"
-    // is still 1352 minutes, and the end is clamped to the first bell.
+    // is still 992 minutes, and the end is clamped to the first bell.
     await guardianFreeze(t, parentId, scholarId, false);
-    vi.setSystemTime(new Date("2026-11-16T19:58:40.000Z"));
-    expect((await guardianFreeze(t, parentId, scholarId, true, 1352)).ok).toBe(true);
+    vi.setSystemTime(new Date("2026-11-17T01:58:40.000Z"));
+    expect((await guardianFreeze(t, parentId, scholarId, true, 992)).ok).toBe(true);
     expect(await t.run((ctx) => ctx.db.get(pairedDeviceId))).toMatchObject({
       freezeUntil: Date.parse("2026-11-17T18:30:00.000Z"),
     });
-    vi.setSystemTime(new Date("2026-11-16T19:58:00.000Z"));
-    expect(await guardianFreeze(t, parentId, scholarId, true, 1353)).toEqual({
+    vi.setSystemTime(new Date("2026-11-17T01:58:00.000Z"));
+    expect(await guardianFreeze(t, parentId, scholarId, true, 993)).toEqual({
       ok: false,
       message:
-        "A family freeze lasts at least 5 minutes, and right now it can run until Tue, Nov 17, 8:30 AM HST at the latest (1352 minutes from now).",
+        "A family freeze lasts at least 5 minutes, and right now it can run until Tue, Nov 17, 8:30 AM HST at the latest (992 minutes from now).",
     });
   });
 
-  test("a weekend or closure extends the family window; an early-morning freeze keeps 8 hours", async () => {
+  test("a weekend or closure extends the family window; an early-morning freeze ends at the first bell", async () => {
     vi.useFakeTimers();
     const t = convexTest(schema, modules);
     const { institutionId, scholarId, parentId } = await seedFamily(t);
@@ -1782,15 +1782,15 @@ describe("Guardian freeze", () => {
     expect((await guardianFreeze(t, parentId, scholarId, true, 3750)).ok).toBe(true);
     expect((await guardianFreeze(t, parentId, scholarId, true, 3751)).ok).toBe(false);
 
-    // Monday 10am HST, Tuesday closed → Wednesday 8:30am is 2790 minutes.
-    vi.setSystemTime(new Date("2026-11-16T20:00:00.000Z"));
-    expect((await guardianFreeze(t, parentId, scholarId, true, 2790)).ok).toBe(true);
-    expect((await guardianFreeze(t, parentId, scholarId, true, 2791)).ok).toBe(false);
+    // Monday 4pm HST, Tuesday closed → Wednesday 8:30am is 2430 minutes.
+    vi.setSystemTime(new Date("2026-11-17T02:00:00.000Z"));
+    expect((await guardianFreeze(t, parentId, scholarId, true, 2430)).ok).toBe(true);
+    expect((await guardianFreeze(t, parentId, scholarId, true, 2431)).ok).toBe(false);
 
-    // Wednesday 6am HST: school starts in 150 minutes, but 8 hours stays allowed.
+    // Wednesday 6am HST: school starts in 150 minutes, and the freeze ends then.
     vi.setSystemTime(new Date("2026-11-18T16:00:00.000Z"));
-    expect((await guardianFreeze(t, parentId, scholarId, true, 480)).ok).toBe(true);
-    expect((await guardianFreeze(t, parentId, scholarId, true, 481)).ok).toBe(false);
+    expect((await guardianFreeze(t, parentId, scholarId, true, 150)).ok).toBe(true);
+    expect((await guardianFreeze(t, parentId, scholarId, true, 151)).ok).toBe(false);
   });
 
   // TRA-559: accepted for the Parent Freeze pilot (2026-11-01). A guardian

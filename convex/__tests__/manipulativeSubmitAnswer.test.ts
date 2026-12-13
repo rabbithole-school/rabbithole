@@ -10,6 +10,7 @@ import {
 import { FUNCTION_GRAPH_EXAMPLES } from "../../lib/manipulative/functionGraphExamples";
 import type {
   AreaPerimeterSpec,
+  DiceSpec,
   DistributeSpec,
   DistributorSpec,
   ManipulativeSpec,
@@ -270,6 +271,65 @@ describe("practiceSkills.submitAnswer manipulative anti-offloading", () => {
     expect(res.steps?.revealed.map((s) => s.text)).toEqual(["6 × 10 = 60", "6 × 3 = 18"]);
     expect(res.steps?.faded).toHaveLength(1);
     expect(res.hint).toBe("60 + 18 = ?");
+  });
+
+  test("a dice prediction's teaching moment reveals its one answer, in simplest form", async () => {
+    // A dice prediction has exactly one answer, yet the reveal returned none, so
+    // a scholar who misread "at least 2" as "more than 2" could tap "I haven't
+    // learned this yet" every day and never see 5/6.
+    const t = convexTest(schema, modules);
+    const scholar = await seedScholar(t);
+    const asScholar = await asUser(t, scholar);
+    const reveal = async (diceSpec: DiceSpec, skillKey: string) => {
+      const { itemId } = await seedManipulativeItem(t, diceSpec, skillKey);
+      const before = await asScholar.query(api.practiceSkills.teachingStep, {
+        scholarId: scholar,
+        itemId,
+      });
+      // Unearned: nothing, same as every item.
+      expect(before.answer).toBeNull();
+      await asScholar.mutation(api.practiceSkills.submitAnswer, {
+        scholarId: scholar,
+        itemId,
+        answer: "",
+        record: true,
+        dontKnow: true,
+      });
+      return asScholar.query(api.practiceSkills.teachingStep, { scholarId: scholar, itemId });
+    };
+    const die = (prediction: DiceSpec["prediction"], id: string): DiceSpec => ({
+      kind: "dice",
+      id,
+      concept: "Likelihood",
+      prompt: "Roll, then commit.",
+      diceType: "d6",
+      prediction,
+    });
+
+    const atLeast2 = await reveal(
+      die({ type: "probability", event: { type: "atLeast", value: 2 } }, "dice-at-least-2"),
+      "likelihood_scale",
+    );
+    expect(atLeast2.answer).toBe("5/6");
+    expect(atLeast2.answerType).toBe("fraction");
+    expect(atLeast2.steps).toBeNull();
+
+    const even = await reveal(
+      die({ type: "probability", event: { type: "even" } }, "dice-even"),
+      "probability_as_fraction",
+    );
+    expect(even.answer).toBe("1/2");
+
+    const count = await reveal(
+      die({ type: "favorableCount", event: { type: "greaterThan", value: 4 } }, "dice-count"),
+      "sample_space",
+    );
+    expect(count.answer).toBe("2");
+    expect(count.answerType).toBe("integer");
+
+    // A sandbox die asks nothing, so it reveals nothing.
+    const sandbox = await reveal(die(undefined, "dice-sandbox"), "dice_sandbox");
+    expect(sandbox.answer).toBeNull();
   });
 
   test("a plain manipulative (no derived question) still reveals nothing in the teaching moment", async () => {

@@ -69,10 +69,6 @@ async function collectScholarRows(
       .withIndex("by_scholar_domain", (q) => q.eq("scholarId", scholarId))
       .collect(),
     practiceAttempts,
-    practiceErrorEvents: await ctx.db
-      .query("practiceErrorEvents")
-      .withIndex("by_scholar", (q) => q.eq("scholarId", scholarId))
-      .collect(),
     practiceChoiceEvents: await ctx.db
       .query("practiceChoiceEvents")
       .withIndex("by_scholar_createdAt", (q) => q.eq("scholarId", scholarId))
@@ -155,7 +151,6 @@ function rowCounts(rows: ScholarRows): Record<keyof ScholarRows, number> {
     practiceMastery: rows.practiceMastery.length,
     practicePlacements: rows.practicePlacements.length,
     practiceAttempts: rows.practiceAttempts.length,
-    practiceErrorEvents: rows.practiceErrorEvents.length,
     practiceChoiceEvents: rows.practiceChoiceEvents.length,
     practiceTuneups: rows.practiceTuneups.length,
     practicePredictions: rows.practicePredictions.length,
@@ -351,12 +346,6 @@ export const cloneScholar = internalMutation({
         scholarId: targetUserId,
         breakerEligible:
           row.breakerEligible ?? isBreakerCountedAttempt(row),
-      });
-    }
-    for (const row of sourceRows.practiceErrorEvents) {
-      await ctx.db.insert("practiceErrorEvents", {
-        ...withoutSystemFields(row),
-        scholarId: targetUserId,
       });
     }
     for (const row of sourceRows.practiceChoiceEvents) {
@@ -690,6 +679,8 @@ export const purgeCloneScholar = internalMutation({
       practiceWorkImages,
       graphemeInventories,
       graphemeHistory,
+      scholarNewWords,
+      scholarNewWordsIngest,
     ] = await Promise.all([
       ctx.db
         .query("factFluency")
@@ -721,6 +712,14 @@ export const purgeCloneScholar = internalMutation({
         .collect(),
       ctx.db
         .query("graphemeHistory")
+        .withIndex("by_scholar", (q) => q.eq("scholarId", args.userId))
+        .collect(),
+      ctx.db
+        .query("scholarNewWords")
+        .withIndex("by_scholar_word", (q) => q.eq("scholarId", args.userId))
+        .collect(),
+      ctx.db
+        .query("scholarNewWordsIngest")
         .withIndex("by_scholar", (q) => q.eq("scholarId", args.userId))
         .collect(),
     ]);
@@ -817,6 +816,8 @@ export const purgeCloneScholar = internalMutation({
     await deleteRows(ctx, "practiceWorkImages", practiceWorkImages, counts);
     await deleteRows(ctx, "graphemeInventories", graphemeInventories, counts);
     await deleteRows(ctx, "graphemeHistory", graphemeHistory, counts);
+    await deleteRows(ctx, "scholarNewWords", scholarNewWords, counts);
+    await deleteRows(ctx, "scholarNewWordsIngest", scholarNewWordsIngest, counts);
 
     for (const run of simulatorRuns) {
       const chunks = await ctx.db
@@ -889,10 +890,15 @@ export const purgeCloneScholar = internalMutation({
       counts,
     );
     await deleteRows(ctx, "practiceAttempts", rows.practiceAttempts, counts);
+    // LEGACY table: it takes no new rows, but a clone made before the
+    // error-pattern flags were deleted may still hold some.
     await deleteRows(
       ctx,
       "practiceErrorEvents",
-      rows.practiceErrorEvents,
+      await ctx.db
+        .query("practiceErrorEvents")
+        .withIndex("by_scholar", (q) => q.eq("scholarId", args.userId))
+        .collect(),
       counts,
     );
     await deleteRows(

@@ -18,6 +18,7 @@ import {
 import type { ActionCtx, QueryCtx } from "../_generated/server";
 import type { Id } from "../_generated/dataModel";
 import { internal } from "../_generated/api";
+import { dayStartForDayKey, shiftDayKey } from "../../shared/institutionDay";
 
 const EXPECTED_NAMES = [
   "list_scholars",
@@ -28,9 +29,11 @@ const EXPECTED_NAMES = [
   "get_scholar_seeds",
   "get_scholar_observations",
   "get_scholar_sessions",
+  "get_scholar_recent_days",
   "get_session_transcript",
   "get_scholar_web_activity",
   "get_scholar_practice",
+  "get_scholar_reading_writing",
   "get_scholar_math_checkin",
   "get_scholar_documents",
   "get_scholar_work_samples",
@@ -129,6 +132,85 @@ describe("makeScholarReadTools", () => {
       internal.academicCalendar.getInstitutionCalendar,
       { institutionId },
     );
+  });
+
+  // TRA-724's split reaches the parent aide: open-until classwork comes back
+  // as openFromClass, never in the homework list, and only while its window is
+  // still open (the portal's Homework tab draws the same split).
+  test("a parent's calendar keeps open-from-class work out of the homework plan", async () => {
+    const timeZone = "Pacific/Honolulu";
+    const endOf = (dayKey: string) =>
+      dayStartForDayKey(shiftDayKey(dayKey, 1), timeZone) - 1;
+    vi.useFakeTimers();
+    vi.setSystemTime(dayStartForDayKey("2026-11-23", timeZone) + 12 * 3_600_000);
+    try {
+      const item = (
+        title: string,
+        over: { dueAt?: number; openUntil?: number },
+        status: string,
+      ) => ({
+        key: title,
+        title,
+        subject: "Science",
+        teacherName: "Lehua Torres",
+        dueAt: over.dueAt ?? null,
+        openUntil: over.openUntil ?? null,
+        awayFromBunnyPad: false,
+        emoji: null,
+        status,
+      });
+      const runQuery = vi
+        .fn()
+        .mockResolvedValueOnce(SCHOLARS) // listScholarsInternal (resolveScholar)
+        .mockResolvedValueOnce({
+          schoolName: "Moli School",
+          schoolSlug: "moli",
+          timeZone,
+          today: "2026-11-23",
+          upcoming: [],
+        }) // getScholarCalendar
+        .mockResolvedValueOnce({
+          timeZone,
+          items: [
+            item("Moon journal", { dueAt: endOf("2026-11-25") }, "not finished"),
+            item("Leaf rubbings", { dueAt: endOf("2026-11-20") }, "overdue"),
+            item("Follow the tide", { openUntil: endOf("2026-11-24") }, "not finished"),
+            item("Shell sorting", { openUntil: endOf("2026-11-20") }, "not finished"),
+          ],
+        }); // getChildHomeworkPlan
+      const tools = await makeScholarReadTools(
+        stubCtx(runQuery),
+        () => {},
+        "parent",
+        new Set(["u_kai" as Id<"users">]),
+      );
+      const calendar = tools.find(
+        (tool) => tool.name === "get_school_calendar",
+      )! as unknown as { run: (input: { scholarName: string }) => Promise<string> };
+      const result = JSON.parse(await calendar.run({ scholarName: "kai" })) as {
+        homeworkPlan: Array<Record<string, unknown>>;
+        openFromClass: Array<Record<string, unknown>>;
+      };
+
+      expect(result.homeworkPlan.map((row) => [row.title, row.week, row.status])).toEqual([
+        ["Moon journal", "this week", "not finished"],
+        ["Leaf rubbings", "last week", "overdue"],
+      ]);
+      expect(result.homeworkPlan.every((row) => !("openUntil" in row))).toBe(true);
+      // The closed window ("Shell sorting", Fri) is gone, as on the portal.
+      expect(result.openFromClass).toEqual([
+        {
+          title: "Follow the tide",
+          subject: "Science",
+          teacher: "Lehua Torres",
+          awayFromBunnyPad: false,
+          status: "not finished",
+          openUntil: "Tue, Nov 24",
+        },
+      ]);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   test("get_scholar_dossier includes source documents when the dossier is empty", async () => {
@@ -299,6 +381,7 @@ describe("makeScholarReadTools — role filtering (ACL-scoped aide)", () => {
       "get_scholar_signals",
       "get_scholar_seeds",
       "get_scholar_practice",
+      "get_scholar_reading_writing",
       "get_school_calendar",
     ]);
   });
@@ -619,46 +702,132 @@ describe("readScholarMastery (misconception tier boundary)", () => {
 });
 
 describe("readScholarInterests", () => {
-  test("parent projection drops menu rows and teacher-only provenance", async () => {
-    const scholarId = "u_kai" as unknown as Id<"users">;
-    const rows = [
-      {
-        label: "rainbows",
-        how: "said",
-        dates: [Date.UTC(2026, 8, 3)],
-        sessionIds: ["session-a"],
-        words: "I always see rainbows",
-        state: "active",
-        changedBy: "observer",
-      },
-      {
-        label: "tardigrades",
-        how: "menu",
-        dates: [Date.UTC(2026, 8, 3)],
-        sessionIds: ["session-a"],
-        state: "active",
-        changedBy: "observer",
-      },
-    ];
-    const ctx = {
-      db: {
-        query: () => ({
-          withIndex: () => ({ first: async () => ({ interests: rows }) }),
-        }),
-      },
-    } as unknown as QueryCtx;
+  const scholarId = "u_kai" as unknown as Id<"users">;
+  const rows = [
+    {
+      label: "rainbows",
+      how: "said",
+      dates: [Date.UTC(2026, 8, 3)],
+      sessionIds: ["session-a"],
+      words: "I always see rainbows",
+      state: "active",
+      changedBy: "observer",
+    },
+    {
+      label: "Japanese",
+      how: "picked",
+      dates: [Date.UTC(2026, 8, 3)],
+      sessionIds: ["session-a"],
+      state: "active",
+      changedBy: "observer",
+    },
+    {
+      label: "tardigrades",
+      how: "menu",
+      dates: [Date.UTC(2026, 8, 3)],
+      sessionIds: ["session-a"],
+      state: "active",
+      changedBy: "observer",
+    },
+    {
+      label: "volcanoes",
+      how: "teacher",
+      dates: [Date.UTC(2026, 8, 4)],
+      sessionIds: ["session-a"],
+      words: "a child sentence copied onto a teacher row",
+      state: "active",
+      changedBy: "teacher",
+    },
+    {
+      label: "kites",
+      how: "teacher",
+      dates: [Date.UTC(2026, 8, 4)],
+      sessionIds: [],
+      state: "past",
+      changedBy: "teacher",
+    },
+  ];
+  const ctx = {
+    db: {
+      query: () => ({
+        withIndex: () => ({ first: async () => ({ interests: rows }) }),
+      }),
+    },
+  } as unknown as QueryCtx;
 
+  test("parent gets only active teacher-added labels and never the child's words", async () => {
     const result = await readScholarInterests(ctx, scholarId, "parent");
+    expect(result.interests).toEqual([{ label: "volcanoes" }]);
+    const everything = JSON.stringify(result);
+    for (const hidden of [
+      "rainbows",
+      "I always see rainbows",
+      "Japanese",
+      "tardigrades",
+      "kites",
+      "child sentence",
+      "dates",
+      "sessionIds",
+    ]) {
+      expect(everything).not.toContain(hidden);
+    }
+    expect(result.rendered).toContain("- volcanoes");
+  });
+
+  test("a scholar reading their own interests keeps the said/picked view", async () => {
+    const result = await readScholarInterests(ctx, scholarId, "self");
     expect(result.interests).toEqual([
+      { label: "rainbows", how: "said", words: "I always see rainbows" },
+      { label: "Japanese", how: "picked" },
       {
-        label: "rainbows",
-        how: "said",
-        words: "I always see rainbows",
+        label: "volcanoes",
+        how: "teacher",
+        words: "a child sentence copied onto a teacher row",
       },
     ]);
-    expect(JSON.stringify(result.interests)).not.toContain("dates");
-    expect(JSON.stringify(result.interests)).not.toContain("sessionIds");
     expect(result.rendered).not.toContain("tardigrades");
+  });
+
+  test("teacher view is unchanged: every row with full provenance", async () => {
+    const result = await readScholarInterests(ctx, scholarId, "teacher");
+    expect(result.interests).toEqual(rows);
+    expect(result.rendered).toContain("I always see rainbows");
+    expect(result.rendered).toContain("tardigrades");
+  });
+});
+
+describe("get_scholar_interests audience by role", () => {
+  async function audienceFor(role: "parent" | "scholar" | "teacher") {
+    const runQuery = vi
+      .fn()
+      .mockResolvedValueOnce(SCHOLARS)
+      .mockResolvedValueOnce({ legend: "", interests: [], rendered: "" });
+    const tools = await makeScholarReadTools(
+      stubCtx(runQuery),
+      vi.fn(),
+      role,
+      new Set(["u_kai"]) as Set<never>,
+    );
+    const tool = tools.find((t) => t.name === "get_scholar_interests")!;
+    await tool.run({ scholarName: "kai" });
+    return {
+      audience: runQuery.mock.calls[1][1].audience,
+      description: (tool as unknown as { description: string }).description,
+    };
+  }
+
+  test("parent → parent view, and the description says teachers choose what to share", async () => {
+    const { audience, description } = await audienceFor("parent");
+    expect(audience).toBe("parent");
+    expect(description).toContain("teacher has chosen to share");
+  });
+
+  test("scholar → self view", async () => {
+    expect((await audienceFor("scholar")).audience).toBe("self");
+  });
+
+  test("teacher → teacher view", async () => {
+    expect((await audienceFor("teacher")).audience).toBe("teacher");
   });
 });
 

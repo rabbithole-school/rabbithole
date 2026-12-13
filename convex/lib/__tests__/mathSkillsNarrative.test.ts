@@ -22,15 +22,12 @@ const cohorts: PracticeCohortDigestRow[] = [
         skillsAdvanced: 0,
         frontierLabels: ["Long division", "Rounding", "Exponents"],
         dueReviews: 0,
-        misconceptionFlags: 1,
         priorityTopics: [
           {
             domain: "whole-number-arithmetic",
             nodeKey: "grouping",
             label: "Order of operations",
             tier: "persistent",
-            pattern: "REVERSED_OPERANDS",
-            patternDescription: "Order of the operation isn't yet anchored.",
             attemptCount: 6,
             missCount: 4,
             correctCount: 2,

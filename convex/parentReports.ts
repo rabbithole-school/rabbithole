@@ -1,4 +1,5 @@
 import { ConvexError, v } from "convex/values";
+import { portfolioWorkTime } from "./lib/scanWorkDate";
 import { internalMutation, internalQuery, type DatabaseReader, type MutationCtx } from "./_generated/server";
 import { internal } from "./_generated/api";
 import type { Doc, Id } from "./_generated/dataModel";
@@ -23,24 +24,33 @@ import {
   type ScholarTermReports,
   isBlankStaffUnit,
 } from "./courseNarratives";
-import { unitSubjectFitsClass } from "./lib/classResolver";
+import { subjectDisciplines, unitSubjectFitsClass } from "./lib/classResolver";
 import { PRACTICE_DOMAIN_LABELS } from "../shared/practiceDomainLabels";
-import { learnedSkillKeys, loadMathCatalog } from "./mathPortrait";
+import { gatherMathPortrait, learnedSkillKeys, loadMathCatalog } from "./mathPortrait";
+import { competencyRowsForReport } from "./competencyScores";
+import { gradeEquivalentFromTag } from "../shared/gradeEquivalent";
 import {
-  fluentCount,
-  frontierGradeValue,
-  learnedPace,
-  mathLevel,
-  paceWindowStart,
-  skillsFluentInWindow,
-} from "./lib/practice/frontierGrade";
+  isReadingWritingReport,
+  MATH_SKILLS_LABEL,
+  MAX_SKILLS_LINE_CHARS,
+  mathSkillsLines,
+  READING_WRITING_SKILLS_LABEL,
+  readingWritingSkillsLines,
+} from "./lib/parentReportSkills";
+import { learnedPace, paceWindowStart, skillsFluentInWindow } from "./lib/practice/frontierGrade";
 import { gradeRank } from "../shared/gradeRange";
 import { dayKeyForTimezone } from "../shared/institutionDay";
 import { timeZoneForInstitution } from "./lib/institutionTime";
 import { familyPortfolioItems } from "./portfolio";
-import { withoutWonders } from "./lib/seeds";
 import { INTERIM_RATINGS, INTERIM_SECTIONS } from "./lib/interimCheckinTemplate";
-import { capUnitAsked, type ReadingSession, type ReadingTurn, type UnitReadingInput } from "./lib/parentReportReading";
+import {
+  capUnitAsked,
+  MAX_ELSEWHERE_CANDIDATES,
+  type ElsewhereCandidate,
+  type ReadingSession,
+  type ReadingTurn,
+  type UnitReadingInput,
+} from "./lib/parentReportReading";
 import {
   classForReportSubject,
   ENRICHMENT_SUBJECT,
@@ -56,7 +66,6 @@ import {
   NOT_REPORTED_SUBJECT,
   legacySectionNotes,
   datedEvidenceLine,
-  areaLevelEvidence,
   fluentSkillItem,
   overallMathEvidence,
   termFluencyLine,
@@ -66,13 +75,17 @@ import {
   reportBucketForUnit,
   REPORT_SECTION_KEY,
   REPORT_SECTION_TITLE,
+  SEL_NOT_SEEN_GROUP,
+  SEL_RATINGS_GROUP,
   SEL_SUBJECT,
   subjectKey,
-  type AreaLevelInput,
   type EvidenceCandidate,
   type EvidenceGroup,
   type ParentReportEvidence,
 } from "./lib/parentReport";
+import { hasSelScore, selRatingLines, type SelRatingEntry } from "../shared/selRubric";
+import { PaceClock } from "./lib/paceWindow";
+import { scholarInstitutionId } from "./lib/scholarEnrollment";
 
 /**
  * Parent reports — the gatherer + the teacher-facing drafting entry points.
@@ -89,9 +102,6 @@ import {
 
 const MAX_ITEMS_PER_GROUP = 25;
 const MAX_ITEM_CHARS = 320;
-// A math area's level line carries the level, the reach, both sources and the
-// term's split in one sentence group; at most eight areas, so the room is small.
-const MAX_AREA_LINE_CHARS = 480;
 
 function clip(text: string, max = MAX_ITEM_CHARS): string {
   const t = text.replace(/\s+/g, " ").trim();
@@ -167,6 +177,9 @@ const MAX_DELIVERABLES = 250; // + an activity and a lesson read each = 750
 // about 3,050 skills, so a scholar's rows fit.
 const MAX_PRACTICE_ROWS = 3200;
 const MAX_PAPER_ITEMS = 80; // each page: 3 lookups + 2 attributions + 10 observations
+const MAX_GOAL_PAGES = 80; // pages read for a written goal (SEL report only), as paperWork
+/** One rating line carries the rubric's words for its level and the teacher's moment. */
+const MAX_SEL_RATING_CHARS = 1200; // the longest line today is under 900; the moment sits at its end
 // Sessions outside the term's read that in-term evidence points at (begun
 // before the term): each costs a session and a unit read.
 const MAX_EXTRA_SESSIONS = 200;
@@ -505,7 +518,7 @@ export async function gatherParentReportEvidence(
   let slotBlock: string | null = null;
   let paper: PaperItem[] = [];
   if (isSel) {
-    await gatherSel(db, { scholarId, period, inWindow, observations, push });
+    await gatherSel(db, { scholarId, period, observations, push, selRatings: narrative.selRatings ?? [], firstName });
     if (narrative.status !== "shared") slotBlock = slotRefusal(narrative, await loadReportSlots(db, scholarId, period));
   } else {
     const record = preloaded ?? (await loadTermRecord(db, scholarId, period));
@@ -531,11 +544,17 @@ export async function gatherParentReportEvidence(
   ).filter((g) => g.status === "active" || g.status === "achieved");
   const goalItems: string[] = [];
   for (const g of goals) {
-    const checkins = await db
-      .query("goalCheckins")
-      .withIndex("by_goal", (q) => q.eq("goalId", g._id))
-      .order("desc")
-      .take(2);
+    // SEL takes only a teacher's check-ins: a scholar's or the observer's are
+    // written from sessions with the tutor (see gatherSel).
+    const checkins = (
+      await db
+        .query("goalCheckins")
+        .withIndex("by_goal", (q) => q.eq("goalId", g._id))
+        .order("desc")
+        .take(isSel ? 10 : 2)
+    )
+      .filter((c) => !isSel || c.authorType === "teacher")
+      .slice(0, 2);
     const latest = checkins.map((c) => c.note).filter(Boolean).join(" / ");
     goalItems.push(`${g.title} (${g.status})${latest ? ` — latest check-in: ${latest}` : ""}`);
   }
@@ -570,15 +589,16 @@ export async function gatherParentReportEvidence(
 }
 
 /**
- * Everything the Math report's practice evidence is built from, for THIS
- * report's term: the overall level and pace, each area's level, and which of
- * the term's fluent skills were new to the child (`learnedSkillKeys`) or
- * already known. The
- * teacher view's portrait (`gatherMathPortrait` with `withOverall`) measures
- * pace over the school's current period, which is not the report's period once
- * a term is over, so everything here uses the report's own window. The catalog
- * is read once and the attempts lookup (`learnedSkillKeys`) runs once, shared
- * by the pace, the per-area split and the skill list.
+ * The term-scoped half of the Math report's practice evidence, for THIS
+ * report's term: the pace, and which of the term's fluent skills were new to
+ * the child (`learnedSkillKeys`) or already known, overall and per area. The
+ * levels themselves come from the math portrait (`gatherMathPortrait`), the
+ * read model the family's Math page uses, so nothing here computes a level.
+ * The portrait measures pace over the school's current period, which is not
+ * the report's period once a term is over, so the pace here uses the report's
+ * own window. The catalog is read once and the attempts lookup
+ * (`learnedSkillKeys`) runs once, shared by the pace, the per-area split and
+ * the skill list.
  */
 async function gatherMathRecord(db: DatabaseReader, record: TermRecord) {
   const { scholarId, period, practice: rows } = record;
@@ -586,56 +606,47 @@ async function gatherMathRecord(db: DatabaseReader, record: TermRecord) {
   const grades = catalog.grades;
   // A term still running is measured to today: months of school that haven't
   // happened yet would understate the pace. Month-scale, so a cached query
-  // result going a little stale is harmless. The grade equivalent the level is
-  // read against is taken at the same moment, so a closed term compares with
-  // where that term ended.
+  // result going a little stale is harmless.
   // A child who joined after the term began is measured from the day they
   // joined (`paceWindowStart`, the rule the portrait's pace uses too).
   const scholar = await db.get(scholarId);
+  // The learner's school, membership included: the clock reads its terms.
+  const institutionId = await scholarInstitutionId({ db }, scholarId);
   const startMs = paceWindowStart(period.startsAt, scholar?._creationTime);
   const endMs = Math.min(period.endsAt, Date.now());
   const learnedSet = await learnedSkillKeys(db, scholarId, rows, grades, startMs, endMs);
   const inWindow = new Set(skillsFluentInWindow(rows, grades, startMs, endMs).map((r) => r.skillKey));
 
-  // Each area the scholar has touched, in curriculum order.
-  const areas: AreaLevelInput[] = [];
+  // Each area's term split, by the area's name as the portrait labels it.
+  const termByArea = new Map<string, { learned: number; known: number }>();
   for (const slug of Object.keys(PRACTICE_DOMAIN_LABELS)) {
-    const domainRows = rows.filter((r) => r.domain === slug);
-    if (domainRows.length === 0) continue;
-    const gradeByKey = new Map<string, string | null | undefined>(
-      (catalog.nodesByDomain.get(slug) ?? []).map((n) => [n.nodeKey, n.grade]),
-    );
-    const level = mathLevel(domainRows, gradeByKey);
-    if (!level) continue;
-    const termRows = domainRows.filter((r) => inWindow.has(r.skillKey));
+    const termRows = rows.filter((r) => r.domain === slug && inWindow.has(r.skillKey));
     const learned = termRows.filter((r) => learnedSet.has(r.skillKey)).length;
-    areas.push({
-      label: PRACTICE_DOMAIN_LABELS[slug],
-      levelValue: level.value,
-      highestValue: frontierGradeValue(domainRows, gradeByKey),
-      dailySkills: fluentCount(domainRows),
-      placementSkills: level.placementSkills,
-      learnedThisTerm: learned,
-      knownThisTerm: termRows.length - learned,
-      // mathLevel's bands are the catalog's graded ranks, lowest upward.
-      topCatalogRank: level.bands.length > 0 ? level.bands[level.bands.length - 1].rank : null,
-      bands: level.bands,
-    });
+    termByArea.set(PRACTICE_DOMAIN_LABELS[slug], { learned, known: termRows.length - learned });
   }
 
   return {
-    level: mathLevel(rows, grades),
-    enrolledRank: gradeRank(scholar?.gradeLevel),
-    asOfMs: endMs,
-    pace: endMs > startMs ? learnedPace(rows, grades, learnedSet, startMs, endMs) : null,
+    // Class-day months (shared/schoolMonths.ts), the clock the teacher's
+    // Math panel reads, so the draft and the panel state one pace.
+    pace:
+      endMs > startMs
+        ? learnedPace(
+            rows,
+            grades,
+            learnedSet,
+            startMs,
+            endMs,
+            await new PaceClock({ db }, Date.now()).schoolMonthsBetween(institutionId, startMs, endMs),
+          )
+        : null,
     /** The day the child joined (YYYY-MM-DD, the school's time zone, as the
      *  parent page prints it), if after the term began: the pace covers only
      *  the time since. */
     joinedOnDay:
       startMs > period.startsAt
-        ? dayKeyForTimezone(startMs, await timeZoneForInstitution({ db }, scholar?.institutionId))
+        ? dayKeyForTimezone(startMs, await timeZoneForInstitution({ db }, institutionId))
         : null,
-    areas: areaLevelEvidence(areas),
+    termByArea,
     /** The term's fluent skills new to the child, and those already known. */
     learned: rows.filter((r) => inWindow.has(r.skillKey) && learnedSet.has(r.skillKey)),
     known: rows.filter((r) => inWindow.has(r.skillKey) && !learnedSet.has(r.skillKey)),
@@ -760,24 +771,43 @@ async function academicGroups(
         ),
     );
     if (math) {
+      // Where the child stands: the portrait the family's Math page reads,
+      // worded by the page's own rules (lib/parentReportSkills.ts).
+      const portrait = await gatherMathPortrait(db, scholarId, { withOverall: true, rows: record.practice });
+      push(
+        "skills",
+        MATH_SKILLS_LABEL,
+        mathSkillsLines({
+          areas: portrait.domains.map((d) => ({ ...d, term: math.termByArea.get(d.label) })),
+          overallLevel: portrait.overall?.level?.value ?? null,
+          enrolledGradeRank: portrait.overall?.enrolledGradeRank ?? null,
+          asOfMs: portrait.asOfMs,
+        }),
+        MAX_SKILLS_LINE_CHARS,
+      );
       push(
         "overall",
-        "Where the child stands in math overall, all areas together, against a standard curriculum, counted by Rabbithole from daily practice and the placement check-in",
-        overallMathEvidence(
-          math.level,
-          math.enrolledRank,
-          math.asOfMs,
-          math.pace,
-          math.joinedOnDay,
-        ),
-      );
-      push(
-        "level",
-        "Level in each math area now, as whole grades, counted by Rabbithole from the skills shown in daily practice and those credited by the placement check-in. The first line summarizes all areas",
-        math.areas,
-        MAX_AREA_LINE_CHARS,
+        "Where the math picture comes from, and the pace this term, counted by Rabbithole from daily practice and the placement check-in",
+        overallMathEvidence(portrait.overall?.level ?? null, math.pace, math.joinedOnDay),
       );
     }
+  }
+
+  // Reading and writing (a language arts or humanities class): the levels and
+  // fluency ratings the teacher's Skills tab shows, from the same rows.
+  if (!opts.light && isReadingWritingReport(subject)) {
+    const scholar = await db.get(scholarId);
+    // The grade equivalent moves by the school month, so a cached result
+    // going a little stale is harmless (the same reading the Skills tab makes).
+    push(
+      "skills",
+      READING_WRITING_SKILLS_LABEL,
+      readingWritingSkillsLines(
+        await competencyRowsForReport({ db }, scholarId, "humanities"),
+        gradeEquivalentFromTag(scholar?.gradeLevel, new Date()),
+      ),
+      MAX_SKILLS_LINE_CHARS,
+    );
   }
 
   // Understanding shown in tutoring sessions; misconceptions kept apart as
@@ -871,12 +901,24 @@ async function gatherSel(
   args: {
     scholarId: Id<"users">;
     period: Doc<"reportingPeriods">;
-    inWindow: (t: number) => boolean;
     observations: Doc<"observations">[];
     push: Push;
+    selRatings: SelRatingEntry[];
+    firstName: string;
   },
 ) {
-  const { scholarId, period, inWindow, push } = args;
+  const { scholarId, period, push } = args;
+
+  // The teacher's rubric ratings: the report's spine. The drafter reads the
+  // rubric's words for each level, never the number (shared/selRubric.ts).
+  const { rated, notSeen } = selRatingLines(args.selRatings);
+  push(
+    SEL_RATINGS_GROUP,
+    "The teacher's ratings this term, strongest first (the teacher's own judgment; build the report on these)",
+    rated,
+    MAX_SEL_RATING_CHARS,
+  );
+  push(SEL_NOT_SEEN_GROUP, "Areas the teacher hasn't seen enough of yet (say nothing about these, good or bad)", notSeen);
 
   // The team's agreed Whole Child read for this period, if one was written.
   const wc = await db
@@ -911,42 +953,22 @@ async function gatherSel(
       .map((o) => ({ text: `${o.type}: ${o.note}`, at: o._creationTime })),
   );
 
-  const syntheses = await db
-    .query("selSyntheses")
-    .withIndex("by_scholar_week", (q) => q.eq("scholarId", scholarId))
-    .collect();
-  const strengths: EvidenceCandidate[] = [];
-  const watch: EvidenceCandidate[] = [];
-  for (const s of syntheses) {
-    if (s.quiet || !inWindow(s.window.startMs)) continue;
-    const at = s.window.startMs;
-    // The line ends "(week of Nov 3)": a weekly summary is not one day's moment.
-    for (const c of s.strengths) strengths.push({ text: c.text, at, key: c.text, when: `week of ${short(at)}` });
-    for (const c of s.watch) watch.push({ text: c.text, at, key: c.text, when: `week of ${short(at)}` });
-  }
-  push("weeklyStrengths", "Weekly summaries — strengths", strengths);
-  push("weeklyWatch", "Weekly summaries — things to keep growing (material for next steps)", watch);
+  // Nothing from the child's conversations with Rabbithole: how a child
+  // treats people and handles feelings is seen by people, and an AI is not a
+  // person (Andy, 2026-12-10). So no weekly SEL summaries, no session
+  // signals, and no seeds (mostly ideas the tutor or observer suggested,
+  // worked through with the tutor); the academic reports still read those.
+  // The other reports this term stay out of the SEL draft for the same
+  // reason (evidenceForDraft).
 
-  const signals = await db
-    .query("sessionSignals")
-    .withIndex("by_scholar", (q) => q.eq("scholarId", scholarId))
-    .collect();
+  // Goals the child wrote on their own work this term (the start-of-term
+  // social-skills checklist carries a "Goal:" line).
   push(
-    "habits",
-    "How the scholar approached learning in tutoring sessions",
-    signals.filter((s) => inWindow(s._creationTime)).map(signalCandidate),
+    "childGoals",
+    `Goals ${args.firstName} wrote this term (use only those about feelings, friendships or behaviour)`,
+    await childWrittenGoals(db, scholarId, period),
   );
 
-  const seeds = withoutWonders(
-    await db.query("seeds").withIndex("by_scholar_status", (q) => q.eq("scholarId", scholarId)).collect(),
-  );
-  push(
-    "interests",
-    "Interests the scholar explored by choice",
-    seeds
-      .filter((s) => s.status === "completed" && inWindow(s.completedAt ?? s._creationTime))
-      .map((s) => ({ text: s.topic, at: s.completedAt ?? s._creationTime })),
-  );
 
   const checkin = await db
     .query("interimCheckins")
@@ -1008,9 +1030,12 @@ async function paperWork(
   // At most MAX_PAPER_ITEMS pages are placed, newest first, each with at most
   // 3 lookups, 2 attribution rows (a second row is always another scholar's,
   // which already excludes the page) and 10 observation rows.
+  // Placed by the day the work was done (the date on the page), so a page
+  // scanned after the period ends but dated inside it is missed; one scanned
+  // inside but dated before it is left to its own period.
   const pages = [...items.values()]
-    .filter((item) => item.source !== "capture_station" && inWindow(item._creationTime))
-    .sort((a, b) => b._creationTime - a._creationTime);
+    .filter((item) => item.source !== "capture_station" && inWindow(portfolioWorkTime(item)))
+    .sort((a, b) => portfolioWorkTime(b) - portfolioWorkTime(a));
   const limited = pages.length > MAX_PAPER_ITEMS;
   const out: PaperItem[] = [];
   for (const item of pages.slice(0, MAX_PAPER_ITEMS)) {
@@ -1057,7 +1082,7 @@ async function paperWork(
       else if (!unitId) continue;
     }
     out.push({
-      at: item._creationTime,
+      at: portfolioWorkTime(item),
       unitId: unitId ?? null,
       key,
       id: item._id,
@@ -1125,16 +1150,70 @@ async function gatherFamilyGoals(db: DatabaseReader, scholarId: Id<"users">): Pr
   return out;
 }
 
+/** A written goal line on a scanned page: "Goal: make more friends". */
+// One line only: "Goal:", "My goal –", "Goal 1:". A dash needs a space after
+// it, so "Goal-setting" isn't a goal.
+const GOAL_LINE = /^[ \t]*(?:my[ \t]+)?goals?(?:[ \t]*#?\d+)?[ \t]*(?::|[-–][ \t])[ \t]*(.+?)[ \t]*$/gim;
+const BLANK_GOAL = /^[([]?\s*(blank|none|n\/a|empty|left blank)\s*[)\]]?\.?$/i;
+const HAS_WORDS = /[a-z].*[a-z]/i;
+
+/**
+ * Goals the child wrote on their own scanned pages this term, as the scanner
+ * read them ("Goal: …" on the start-of-term social-skills checklist). Pages
+ * the scholar owns or is attributed to, by the day the work was done; a page
+ * shared with another scholar is left out, since its goal could be theirs.
+ */
+async function childWrittenGoals(
+  db: DatabaseReader,
+  scholarId: Id<"users">,
+  period: Doc<"reportingPeriods">,
+): Promise<string[]> {
+  const items = new Map<string, Doc<"portfolioItems">>();
+  for (const item of await db
+    .query("portfolioItems")
+    .withIndex("by_scholar", (q) => q.eq("scholarId", scholarId).gte("_creationTime", period.startsAt))
+    .take(MAX_GOAL_PAGES))
+    items.set(String(item._id), item);
+  for (const a of await db
+    .query("portfolioAttributions")
+    .withIndex("by_scholar", (q) => q.eq("scholarId", scholarId).gte("_creationTime", period.startsAt))
+    .take(MAX_GOAL_PAGES)) {
+    if (items.has(String(a.portfolioItemId))) continue;
+    const item = await db.get(a.portfolioItemId);
+    if (item) items.set(String(item._id), item);
+  }
+  const out: { text: string; at: number }[] = [];
+  for (const item of items.values()) {
+    const at = portfolioWorkTime(item);
+    if (item.source === "capture_station" || at < period.startsAt || at > period.endsAt) continue;
+    const goals = [...(item.extractedText ?? "").matchAll(GOAL_LINE)]
+      .map((m) => m[1].trim())
+      .filter((g) => HAS_WORDS.test(g) && !BLANK_GOAL.test(g));
+    if (goals.length === 0) continue;
+    if (item.scholarId !== undefined && item.scholarId !== scholarId) continue;
+    const attributed = await db.query("portfolioAttributions").withIndex("by_item", (q) => q.eq("portfolioItemId", item._id)).take(2);
+    if (attributed.some((a) => a.scholarId !== scholarId)) continue;
+    const page = item.label?.trim() || item.documentHeading?.trim() || item.title;
+    for (const g of goals) out.push({ text: clip(`"${g}" (written on ${clip(page, 80)}, ${short(at)})`, 300), at });
+  }
+  return out.sort((a, b) => a.at - b.at).map((g) => g.text);
+}
+
 /** The previous period's report in the same subject (prose, or legacy sections). */
 async function priorReportText(
   db: DatabaseReader,
   narrative: Doc<"courseNarratives">,
   period: Doc<"reportingPeriods">,
 ): Promise<string | null> {
-  const all = await db
-    .query("courseNarratives")
-    .withIndex("by_scholar", (q) => q.eq("scholarId", narrative.scholarId))
-    .collect();
+  // SEL reads last term's whole-child notes (team-written, below), never last
+  // term's SEL report: one drafted before December 2026 read the tutor, and a
+  // teacher may have sent it unchanged.
+  const all = isSelSubject(narrative.subject)
+    ? []
+    : await db
+        .query("courseNarratives")
+        .withIndex("by_scholar", (q) => q.eq("scholarId", narrative.scholarId))
+        .collect();
   // The same subject by name, or by meaning, so last term's "Math Workshop"
   // report connects to this term's "Math" class. The newest earlier term wins;
   // within it, a report of the same name beats one that only shares a meaning.
@@ -1180,7 +1259,9 @@ type ReportRow = {
   narrative: Doc<"courseNarratives"> | null;
   /** "Draft all" considers it: class and SEL rows, and, for a scholar with no
    *  classes on record, every row as before. A name that is none of the
-   *  scholar's classes is never drafted automatically. */
+   *  scholar's classes is never drafted automatically, and the SEL report
+   *  waits until the teacher has rated at least one area (it is written from
+   *  the ratings; the teacher can still draft it by hand without them). */
   autoDraft: boolean;
   /** False only for a class report the gatherer finds no work for. */
   hasEvidence: boolean;
@@ -1239,7 +1320,7 @@ async function planReportRows(
       subject: s.subject,
       narrative: s.narrative,
       // A typed name is drafted automatically only where there are no classes.
-      autoDraft: !s.handAdded || !plan.byClass,
+      autoDraft: (!s.handAdded || !plan.byClass) && (!isSelSubject(s.subject) || hasSelScore(s.narrative?.selRatings)),
       hasEvidence: isEnrichmentSubject(s.subject)
         ? enrichmentHasWork
         : !(await reportWithoutWork(db, record, s.subject)),
@@ -1600,25 +1681,33 @@ export const evidenceForDraft = internalQuery({
       return { kind: "enrichment" as const, items, institutionId: scholar?.institutionId ?? null };
     }
     // The scholar's other reports this term that already have prose, oldest
-    // first: the drafter avoids retelling their stories.
-    const siblings = await ctx.db
-      .query("courseNarratives")
-      .withIndex("by_scholar_period", (q) => q.eq("scholarId", n.scholarId).eq("periodId", n.periodId))
-      .collect();
+    // first: the drafter avoids retelling their stories. Not for SEL: class
+    // reports draw on the child's sessions with the tutor, and in "Draft all"
+    // they are unreviewed drafts, so the SEL report reads none of them.
+    const siblings = isSelSubject(n.subject)
+      ? []
+      : await ctx.db
+          .query("courseNarratives")
+          .withIndex("by_scholar_period", (q) => q.eq("scholarId", n.scholarId).eq("periodId", n.periodId))
+          .collect();
     const otherReports = siblings
       .filter((s) => s._id !== n._id && subjectKey(s.subject) !== subjectKey(n.subject))
       .sort((a, b) => a._creationTime - b._creationTime)
       .map((s) => ({ subject: reportTitle(s.subject), body: clip(reportBody(s.sections), 1800) }))
       .filter((s) => s.body.trim());
     // A class report also gets the units to read the scholar's own turns in
-    // (`unitReadingInput`); SEL and other reports read none.
+    // (`unitReadingInput`), and the units from their other work this term,
+    // for the reader to look for this subject in; SEL and other reports read
+    // none.
     let record: TermRecord | undefined;
     let readingUnitIds: Id<"units">[] = [];
+    let elsewhereCandidates: ElsewhereCandidate[] = [];
     if (!isSelSubject(n.subject)) {
       const period = await ctx.db.get(n.periodId);
       if (period) {
         record = await loadTermRecord(ctx.db, n.scholarId, period);
         readingUnitIds = readingUnits(n.subject, record);
+        elsewhereCandidates = await elsewhereUnits(ctx.db, n.subject, record.plan);
       }
     }
     return {
@@ -1626,6 +1715,7 @@ export const evidenceForDraft = internalQuery({
       evidence: await gatherParentReportEvidence(ctx.db, n, record),
       otherReports,
       readingUnitIds,
+      elsewhereCandidates,
       institutionId: scholar?.institutionId ?? null,
     };
   },
@@ -1684,6 +1774,56 @@ function readingUnits(subject: string, record: TermRecord): Id<"units">[] {
     .sort((a, b) => b.noticed - a.noticed || b.sessions - a.sessions || a.idx - b.idx)
     .slice(0, MAX_READING_UNITS)
     .map((u) => u.id);
+}
+
+/**
+ * The units from the scholar's other work this term that a class report may
+ * look in for its own subject: the other class reports' units, then the
+ * enrichment work (their own projects, enrichment classes, units in no
+ * class), most-worked first. Left out:
+ * - this report's units, and any other unit in the report's own subject (a
+ *   "Math Workshop" class's units for a Math report): math found there is
+ *   not a link to another subject. The child's own projects stay in.
+ * - any unit whose subject names SEL, even alongside another subject
+ *   ("Social-Emotional Learning / Civics" files under Humanities): a
+ *   conversation about feelings or friendships has no place in a subject
+ *   report.
+ * - and, as in every report, another school's units, a not-reported class's
+ *   work, and another scholar's project (the plan never lists those).
+ * Empty for SEL, enrichment, and any report that isn't one of the scholar's
+ * classes.
+ */
+async function elsewhereUnits(db: DatabaseReader, subject: string, plan: ScholarTermReports): Promise<ElsewhereCandidate[]> {
+  if (reportUnitIds(subject, plan).length === 0) return [];
+  const key = reportKeyFor(subject, plan);
+  const reportSubject = plan.sections.get(key)?.subject ?? subject;
+  const sessions = new Map<string, number>();
+  for (const unitId of plan.sessionUnits.values()) if (unitId) sessions.set(String(unitId), (sessions.get(String(unitId)) ?? 0) + 1);
+  const listed: ElsewhereCandidate[] = [];
+  for (const [k, section] of plan.sections) {
+    if (k === key) continue;
+    for (const unitId of section.unitIds)
+      listed.push({
+        unitId: String(unitId),
+        text: plan.unitText.get(String(unitId)) ?? section.subject,
+        fromClass: section.subject,
+        scholarMade: false,
+      });
+  }
+  for (const [unitId, c] of plan.enrichmentCandidates)
+    listed.push({ unitId, text: c.description ? `${c.title} — ${c.description}` : c.title, fromClass: null, scholarMade: c.scholarMade });
+  const out: ElsewhereCandidate[] = [];
+  for (const c of listed) {
+    const unitSubject = (await db.get(c.unitId as Id<"units">))?.subject ?? "";
+    if (subjectDisciplines(unitSubject).some(isSelSubject)) continue;
+    if (!c.scholarMade && unitSubjectFitsClass(unitSubject, reportSubject)) continue;
+    out.push(c);
+  }
+  return out
+    .map((c, idx) => ({ c, idx, n: sessions.get(c.unitId) ?? 0 }))
+    .sort((a, b) => b.n - a.n || a.idx - b.idx)
+    .slice(0, MAX_ELSEWHERE_CANDIDATES)
+    .map(({ c }) => c);
 }
 
 /** Evenly spread `k` of `items`, always the first and the last. */
@@ -1749,7 +1889,8 @@ async function unitAskedText(db: DatabaseReader, unit: Doc<"units">): Promise<st
  * turns and the AI's replies across their sessions in the unit this term, and
  * what the unit asked. Null when the unit is not one of this report's units
  * (the same `plan.sections` set the gatherer reads), or for SEL and
- * enrichment.
+ * enrichment. With `elsewhere`, the unit must instead be one of the scholar's
+ * other units this term (`elsewhereUnits`), read for this report's subject.
  *
  * Sessions are the scholar's own term sessions the plan placed in this unit
  * (`plan.sessionUnits`, read through `by_user` in the term window), minus
@@ -1763,14 +1904,19 @@ async function unitAskedText(db: DatabaseReader, unit: Doc<"units">): Promise<st
  * that way, since what it returns goes to a model writing to parents.
  */
 export const unitReadingInput = internalQuery({
-  args: { narrativeId: v.id("courseNarratives"), unitId: v.id("units") },
+  args: { narrativeId: v.id("courseNarratives"), unitId: v.id("units"), elsewhere: v.optional(v.boolean()) },
   handler: async (ctx, args): Promise<UnitReadingInput | null> => {
     const n = await ctx.db.get(args.narrativeId);
     if (!n || isSelSubject(n.subject) || isEnrichmentSubject(n.subject)) return null;
     const period = await ctx.db.get(n.periodId);
     if (!period) return null;
     const plan = await loadScholarTermReports(ctx.db, n.scholarId, period);
-    if (!reportUnitIds(n.subject, plan).some((id) => id === args.unitId)) return null;
+    let elsewhere: UnitReadingInput["elsewhere"];
+    if (args.elsewhere) {
+      const c = (await elsewhereUnits(ctx.db, n.subject, plan)).find((u) => u.unitId === String(args.unitId));
+      if (!c) return null;
+      elsewhere = { fromClass: c.fromClass, scholarMade: c.scholarMade };
+    } else if (!reportUnitIds(n.subject, plan).some((id) => id === args.unitId)) return null;
     const unit = await ctx.db.get(args.unitId);
     if (!unit) return null;
 
@@ -1811,6 +1957,7 @@ export const unitReadingInput = internalQuery({
       subject: reportTitle(n.subject),
       unitAsked: await unitAskedText(ctx.db, unit),
       sessions,
+      ...(elsewhere ? { elsewhere } : {}),
     };
   },
 });

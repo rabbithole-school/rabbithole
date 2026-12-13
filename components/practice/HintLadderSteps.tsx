@@ -5,10 +5,12 @@ import { Box, Button, Text, VStack } from "@chakra-ui/react";
 import { rawAnswersEqual } from "@/convex/lib/practice/answers";
 import { WorkedSteps } from "@/components/practice/WorkedSteps";
 import { useFlatAnswerKeyboard } from "@/hooks/useFlatAnswerKeyboard";
-import { applyKeyToInputBuffer } from "@/shared/practiceLoop";
+import { applyKey } from "@/shared/practiceLoop";
 import {
+  applyStepKey,
   completedHintLadderText,
   resolveHintLadderAttempt,
+  stepOperatorKeys,
   type CompletedHintLadderRung,
   type HintLadderRung,
 } from "@/shared/hintLadder";
@@ -38,9 +40,15 @@ export function HintLadderSteps({
     onComplete(result.revealedAfterWrong);
   };
 
+  // An expression step ("40 + 9") needs its own operators; only those.
+  const operators = active ? stepOperatorKeys(active) : [];
   useFlatAnswerKeyboard({
     enabled: !!active,
-    onKey: (key) => setInput(applyKeyToInputBuffer(inputBuffer, key)),
+    extraKeys: operators,
+    onKey: (key) => {
+      inputBuffer.current = applyStepKey(inputBuffer.current, key, operators, applyKey);
+      setInput(inputBuffer.current);
+    },
     onEnter: () => {
       if (input.trim()) check();
     },

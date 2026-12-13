@@ -310,20 +310,25 @@ async function resolveStoredVariantsForSkill(
   // rotation never trades the teaching away for novelty.
   const order = (group: ServedItem[]) =>
     rotate ? leastRecentlySeenFirst(group, skillHistory) : group;
-  const generatedOrdered =
+  const groups =
     forceTeaching && generated.length > 1
       ? [
-          ...order(generated.filter((it) => (it.workedSteps?.revealed.length ?? 0) > 0)),
-          ...order(generated.filter((it) => (it.workedSteps?.revealed.length ?? 0) === 0)),
+          order(generated.filter((it) => (it.workedSteps?.revealed.length ?? 0) > 0)),
+          order(generated.filter((it) => (it.workedSteps?.revealed.length ?? 0) === 0)),
         ]
-      : order(generated);
+      : [order(generated)];
+  const generatedOrdered = groups.flat();
   const manipulativesOrdered = rotate
     ? leastRecentlySeenFirst(manipulatives, skillHistory)
     : manipulatives;
   if (dedupe) {
     return {
-      // Keep the same ≤2 word-problem budget, but prefer unseen rows.
-      generated: preferUnseenCandidates(generatedOrdered, recentIdentities, 2),
+      // Keep the same ≤2 word-problem budget, but prefer unseen rows. Within
+      // each group: a recently seen stepped row still leads a cold node's bare
+      // rows, so novelty never takes the teaching away.
+      generated: groups
+        .flatMap((group) => preferUnseenCandidates(group, recentIdentities, group.length))
+        .slice(0, 2),
       // Prefer an unseen manipulative when several exist (order-preserving,
       // never dropped — the guarantee still serves one).
       manipulatives: preferUnseenCandidates(
@@ -347,9 +352,11 @@ async function resolveStoredVariantsForSkill(
 /**
  * Order stored candidates for a review: rows absent from `historyNewestFirst`
  * keep their order and lead; rows the scholar has seen follow, least recently
- * seen first. The row seen LAST is left out whenever another exists, so a
- * multi-item budget (two word problems, every manipulative) cannot carry the
- * problem just answered back into the run. A one-row pool still serves its row.
+ * seen first. Of these candidates, the one seen LAST is left out whenever
+ * another exists, so a multi-item budget (two word problems, every
+ * manipulative) cannot carry the problem just answered back into the run. That
+ * holds when a later attempt was on a row outside this group (a stretch item,
+ * a manipulative). A one-row pool still serves its row.
  */
 function leastRecentlySeenFirst<T extends { itemId: string }>(
   candidates: readonly T[],
@@ -364,7 +371,7 @@ function leastRecentlySeenFirst<T extends { itemId: string }>(
     .filter((c) => recency.has(c.itemId))
     .sort((a, b) => recency.get(b.itemId)! - recency.get(a.itemId)!);
   const ordered = [...neverSeen, ...seen];
-  const latest = historyNewestFirst[0];
+  const latest = seen.at(-1)?.itemId;
   return ordered.length > 1 ? ordered.filter((c) => c.itemId !== latest) : ordered;
 }
 
@@ -383,6 +390,13 @@ async function resolveGuaranteedManipulative(
   stampDomain: boolean,
   recentIdentities?: ReadonlySet<string>,
   skillHistory?: readonly string[],
+  /** Replace the row sample's manipulatives: return up to `count` boards in
+   *  rotated order, with worked steps attached as the sample would. */
+  replaceSample?: {
+    count: number;
+    masteryByKey: Map<string, Doc<"practiceMastery">>;
+    forceTeaching: boolean;
+  },
 ): Promise<ServedItem[]> {
   // Core is exactly tier-absent: pool curation normalizes ""/"core" to absent
   // on write. Unknown tiers stay DARK by design; a new tier must be wired into
@@ -413,14 +427,24 @@ async function resolveGuaranteedManipulative(
       { label: labelByKey.get(g.skillKey), domain },
       domain,
     );
-    if (servable) candidates.push(servedItemFromServable(servable, stampDomain));
+    if (!servable) continue;
+    const servedItem = servedItemFromServable(servable, stampDomain);
+    if (replaceSample) {
+      attachWorkedSteps(servedItem, g, replaceSample.masteryByKey, {
+        forceTeaching: replaceSample.forceTeaching,
+      });
+    }
+    candidates.push(servedItem);
   }
   // Still exactly ONE manipulative — the guarantee, not a second item — and
-  // an unseen one when this skill has several, so they rotate.
+  // an unseen one when this skill has several, so they rotate. Replacing the
+  // row sample keeps the sample's board count, so a review serves no more
+  // boards than before.
   const ordered = rotate ? leastRecentlySeenFirst(candidates, skillHistory) : candidates;
+  const count = replaceSample ? replaceSample.count : 1;
   return recentIdentities && dedupe
-    ? preferUnseenCandidates(ordered, recentIdentities, 1)
-    : ordered.slice(0, 1);
+    ? preferUnseenCandidates(ordered, recentIdentities, count)
+    : ordered.slice(0, count);
 }
 
 // ── serveItems ─────────────────────────────────────────────────────────────
@@ -549,7 +573,31 @@ export async function serveItems(
       input.reviewHistoryBySkill?.get(e.key),
     );
     generatedBySkill.push({ skillKey: e.key, variants: resolved.generated });
-    manipulatives.push(...resolved.manipulatives);
+    // A rotating review whose row sample held a manipulative takes them from
+    // the dedicated lookup instead: the sample may hold only the one just
+    // answered while another sits past it.
+    const skillHistory = input.reviewHistoryBySkill?.get(e.key);
+    const rotating = skillHistory !== undefined && skillHistory.length > 0;
+    if (policy.manipulativeGuarantee && rotating && resolved.sawManipulative) {
+      manipulatives.push(
+        ...(await resolveGuaranteedManipulative(
+          ctx,
+          e.key,
+          e.domain,
+          labelByKey,
+          stampDomain,
+          recentIdentities,
+          skillHistory,
+          {
+            count: resolved.manipulatives.length,
+            masteryByKey,
+            forceTeaching: instructionalCold.has(e.key),
+          },
+        )),
+      );
+    } else {
+      manipulatives.push(...resolved.manipulatives);
+    }
     if (policy.manipulativeGuarantee && !resolved.sawManipulative) {
       manipulatives.push(
         ...(await resolveGuaranteedManipulative(
@@ -559,7 +607,7 @@ export async function serveItems(
           labelByKey,
           stampDomain,
           recentIdentities,
-          input.reviewHistoryBySkill?.get(e.key),
+          skillHistory,
         )),
       );
     }

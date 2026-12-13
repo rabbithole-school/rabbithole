@@ -493,6 +493,7 @@ export const seedAssignedWorkForScholar = internalMutation({
             startsAt: undefined,
             scheduledFnId: undefined,
             endsAt: now + CLASS_WINDOW_MS,
+            openUntilKind: false,
           };
         }
         if (e === hw) {
@@ -731,6 +732,7 @@ export const seedChoiceLessonForTesting = internalMutation({
       mode: "classFocus" as const,
       setAt: now,
       endsAt: now + CLASS_WINDOW_MS,
+      openUntilKind: false,
     }));
     const existing = (
       await ctx.db

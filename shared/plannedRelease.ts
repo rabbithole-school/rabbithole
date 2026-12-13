@@ -17,7 +17,7 @@
  *   - an "open until <day>" end IS carried over while that day is still
  *     ahead: the teacher chose a day, not a class, so starting early must not
  *     shrink it to today's bell (TRA-638). Which of the two it is comes from
- *     the one helper, shared/openUntil.ts, read in the school's time zone.
+ *     the stored finish (`openUntilKind`, shared/openUntil.ts, TRA-726).
  *
  * Generic over the id type so both the client (string-ish branded ids) and
  * tests can use it.
@@ -27,11 +27,10 @@ import { isOpenUntil } from "./openUntil";
 
 export type PlannedEntryLike<ScholarId> = {
   mode: "classFocus" | "homework";
-  startsAt?: number | null;
   endsAt: number | null;
   dueAt: number | null;
   scholarIds: ScholarId[] | null;
-  /** Stored as the `openUntil` timing kind (TRA-726), when the caller knows. */
+  /** Stored as the `openUntil` timing kind (TRA-726). */
   openUntilKind?: boolean | null;
 };
 
@@ -48,20 +47,9 @@ export type ReleaseArgs<ScholarId> = {
 export function plannedReleaseArgs<ScholarId>(
   entry: PlannedEntryLike<ScholarId>,
   now: number,
-  timeZone: string,
 ): ReleaseArgs<ScholarId> {
   const keepsEnd =
-    entry.endsAt != null &&
-    entry.endsAt > now &&
-    isOpenUntil(
-      {
-        mode: entry.mode,
-        startsAt: entry.startsAt,
-        endsAt: entry.endsAt,
-        openUntilKind: entry.openUntilKind,
-      },
-      timeZone,
-    );
+    entry.endsAt != null && entry.endsAt > now && isOpenUntil(entry);
   return {
     mode: entry.mode,
     endsAt: keepsEnd ? entry.endsAt! : undefined,

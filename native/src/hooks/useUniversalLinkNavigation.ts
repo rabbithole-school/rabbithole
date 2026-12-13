@@ -40,7 +40,7 @@ export function useUniversalLinkNavigation(): void {
 
   useEffect(() => {
     Linking.getInitialURL()
-      .then((url) => dispatch({ type: "cold", url }))
+      .then((url) => dispatch({ type: "cold", url: url ?? null }))
       .catch(() => {});
     const subscription = Linking.addEventListener("url", ({ url }) => {
       dispatch({ type: "warm", url });

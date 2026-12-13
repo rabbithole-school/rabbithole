@@ -68,7 +68,7 @@ import {
   buildTemplateServable,
   buildStoredServable,
   gradeSubmission,
-  manipulativeQuestionOf,
+  manipulativeRevealOf,
   PRACTICE_POLICY,
   PLACEMENT_POLICY,
   GRADE_ONLY_POLICY,
@@ -189,8 +189,6 @@ import {
   templateInputHints,
 } from "./lib/practice/session";
 import { promptVisualValidator } from "./lib/practice/promptVisual";
-import { classifyError } from "./lib/practice/errorPatterns";
-import type { ErrorPattern } from "./lib/practice/errorPatterns";
 import {
   reconcileProblemSetDispatchCompletions,
   type DispatchCompleted,
@@ -201,12 +199,13 @@ import {
   shouldSkipImplicitCredit,
   type ImplicitCreditAttemptSignal,
 } from "./lib/practice/implicitCredit";
-import { pickRemediationTarget } from "./lib/practice/remediation";
 import {
-  type OpenErrorPattern,
-  PATTERN_PHRASING,
-} from "./lib/practice/errorFlags";
-import { openPracticeFlags } from "./lib/practiceFlags";
+  openerStoredItemIds,
+  persistentPlan,
+  REST_LOOKBACK_MS,
+  restedSkillKeys,
+  type OpenerCandidate,
+} from "./lib/practice/restedSkills";
 import {
   WHOLE_NUMBER_ARITHMETIC_DOMAIN,
 } from "./seed/wholeNumberArithmeticGraph";
@@ -255,23 +254,21 @@ import {
   breakerMissStreakAttempts,
   breakerFlowFromLifecycle,
   isBreakerCountedAttempt,
+  isPersistentEntry,
   pickRecoverySkill,
   projectBreakerEpisode,
   SPIRAL_GAP_MS,
   SPIRAL_MISS_THRESHOLD,
   SPIRAL_SCAN_LIMIT,
+  stepInLifecycle,
 } from "./lib/practice/spiralBreaker";
-import {
-  isAllDontKnowStreak,
-  PRACTICE_ALERT_COMPOSE_DELAY_MS,
-  shouldAlertOnStuckEpisode,
-} from "./lib/practice/stuckAlertBody";
 import {
   hintLadderRungAt,
   hintLadderStepCount,
   type HintLadderRung,
 } from "../shared/hintLadder";
 import {
+  deriveHandoffItem,
   resolveScholarCoachContext,
 } from "./lib/practice/handoff";
 import {
@@ -550,13 +547,10 @@ export const startQuickFactsPractice = authedQuery({
  * self-contained domain whose edges never point out of domain.
  *
  * SCOPE (D4 policy, plan §3 — deliberately conservative): ONLY the frontier gate
- * is cross-domain aware. Remediation (`computeRemediationSkillKey`) and FIRe
- * implicit credit (`recordAttemptCore`) keep reading the domain-scoped `mastery`
- * map directly, so a child-domain miss never auto-serves a parent-domain
- * prerequisite (it can't — the parent skill has no item/template in the child
- * session) and correct child-domain work never writes credit back into a
- * parent-domain mastery row (which would silently mark a parent skill practiced
- * the scholar never drilled). Both are flagged as open questions in the PR.
+ * is cross-domain aware. FIRe implicit credit (`recordAttemptCore`) keeps
+ * reading the domain-scoped `mastery` map directly, so correct child-domain
+ * work never writes credit back into a parent-domain mastery row (which would
+ * silently mark a parent skill practiced the scholar never drilled).
  */
 async function buildFrontierStateOf(
   ctx: QueryCtx | MutationCtx,
@@ -591,38 +585,6 @@ async function buildFrontierStateOf(
     if (row) return stateFromRow(row);
     return foreign.get(key) ?? projectedStates.get(key) ?? ZERO;
   };
-}
-
-/**
- * Auto-remediation target (§5): the pinpointed prerequisite the engine should
- * serve automatically when a scholar has an open error-pattern flag, or
- * `undefined` to stand down. Shared by the adaptive serving queries
- * (`nextForScholar` / `practiceSession` whole-graph / `playlistForScholar`).
- *
- * It picks the most-recently-flagged node in this domain and that node's weakest
- * already-attempted prerequisite. Reads only existing tables; writes nothing.
- */
-async function computeRemediationSkillKey(
-  ctx: QueryCtx | MutationCtx,
-  scholarId: Id<"users">,
-  domain: string,
-  mastery: Map<string, Doc<"practiceMastery">>,
-  edges: GraphEdge[],
-): Promise<string | undefined> {
-  const now = Date.now();
-  const flaggedNode = (await openPracticeFlags(ctx, scholarId, { domain }, now))[0]
-    ?.nodeKey;
-  if (flaggedNode === undefined) return undefined;
-  const target = pickRemediationTarget(
-    flaggedNode,
-    edges,
-    (k) => {
-      const row = mastery.get(k);
-      return row ? stateFromRow(row) : undefined;
-    },
-    now,
-  );
-  return target ?? undefined;
 }
 
 /**
@@ -989,14 +951,12 @@ export async function runnableSkillKeySet(
 
 /**
  * The scholar-facing serving lane (P1e) for a scheduler reason — drives the
- * "· review" / "· challenge" item chip. Remediation is redacted (§5): it flows
- * through the reviews channel and reads as an ordinary review to the scholar
- * (never "we detected you're struggling"). Ordinary frontier work is "new" and
+ * "· review" / "· challenge" item chip. Ordinary frontier work is "new" and
  * carries no chip.
  */
 function scholarLane(reason: NextPracticeReason): "review" | "new" | "challenge" {
   if (reason === "challenge") return "challenge";
-  if (reason === "review" || reason === "remediation") return "review";
+  if (reason === "review") return "review";
   return "new";
 }
 
@@ -1824,7 +1784,6 @@ export const nextForScholar = authedQuery({
     const gradeLevel = await scholarGradeLevel(ctx, args.scholarId);
     const labelOf = new Map(skills.map((s) => [s.skillKey, s.label]));
     const stateOf = await buildFrontierStateOf(ctx, args.scholarId, skills.map((s) => s.skillKey), edges, mastery);
-    const remediationSkillKey = await computeRemediationSkillKey(ctx, args.scholarId, domain, mastery, edges);
     const firstBlock = await firstRequiredBlockScheduling(
       ctx,
       args.scholarId,
@@ -1842,7 +1801,7 @@ export const nextForScholar = authedQuery({
       // half-life and every attempt re-runs this, so hours of lag change little.
       Date.now(),
       args.limit ?? 5,
-      { ...buildStrandScheduling(skills, edges, mastery, gradeLevel, args.strandHint, args.excludedStrands, firstBlock), applyMixFloor: true, remediationSkillKey },
+      { ...buildStrandScheduling(skills, edges, mastery, gradeLevel, args.strandHint, args.excludedStrands, firstBlock), applyMixFloor: true },
     );
     return queue.map((q) => ({ ...q, label: labelOf.get(q.key) ?? q.key }));
   },
@@ -2026,13 +1985,10 @@ export const playlistForScholar = authedQuery({
             : undefined,
         ),
         applyMixFloor: true,
-        remediationSkillKey: await computeRemediationSkillKey(ctx, scholarId, domain, mastery, edges),
       },
     );
     const runnable = await runnableSkillKeySet(ctx, queue.map((q) => q.key));
 
-    // Scholar-facing redaction (§5): the auto-remediation reason never reaches a
-    // scholar surface — a "remediation" row renders as ordinary practice.
     const baseRegularSet = queue.filter((q) => q.reason !== "challenge" && runnable.has(q.key)).map((q) => ({
       key: q.key,
       label: labelOf.get(q.key) ?? q.key,
@@ -2518,7 +2474,7 @@ export const practiceSet = authedQuery({
 /** A single domain's computed practice queue plus the per-domain context the
  *  shared item-loader needs. Structurally a MergeableDomainQueue (domain +
  *  entries) plus skills+mastery for serveFromQueue. `reason` is folded to
- *  review|new (remediation flows like a review); `retention` lets the
+ *  review|new; `retention` lets the
  *  cross-domain merge rank reviews globally by decay. */
 type DomainQueue = {
   domain: string;
@@ -2566,6 +2522,10 @@ async function computeDomainQueue(
     preferredCheckpoint?: CheckpointTarget;
     applyMixFloor?: boolean;
     limit?: number;
+    /** Overrides the scheduler's active-strand cap (see choiceSetForScholar). */
+    maxActiveStrands?: number;
+    /** Skills resting for the rest of the sitting (see restingSkillKeys). */
+    excludedSkillKeys?: ReadonlySet<string>;
   },
 ): Promise<DomainQueue> {
   const { practiceScope } = await resolvePracticeScope(ctx, scholarId);
@@ -2585,7 +2545,6 @@ async function computeDomainQueue(
   }
   const gradeLevel = await scholarGradeLevel(ctx, scholarId);
   const now = Date.now();
-  const remediationSkillKey = await computeRemediationSkillKey(ctx, scholarId, domain, mastery, edges);
   const stateOf = await buildFrontierStateOf(ctx, scholarId, skills.map((s) => s.skillKey), edges, mastery);
   const firstBlock = await firstRequiredBlockScheduling(
     ctx,
@@ -2616,8 +2575,9 @@ async function computeDomainQueue(
     opts.limit ?? PRACTICE_SESSION_SIZE,
     {
       ...scheduling,
+      maxActiveStrands: opts.maxActiveStrands ?? scheduling.maxActiveStrands,
       applyMixFloor: opts.applyMixFloor ?? true,
-      remediationSkillKey,
+      excludedSkillKeys: opts.excludedSkillKeys,
     },
   );
   const runnable = await runnableSkillKeySet(ctx, queue.map((q) => q.key));
@@ -2625,7 +2585,6 @@ async function computeDomainQueue(
     .filter((q) => q.reason !== "challenge" && runnable.has(q.key))
     .map((q) => ({
       key: q.key,
-      // Remediation is injected into the reviews channel — treat it as a review.
       reason: (q.reason === "new" ? "new" : "review") as
         | "review"
         | "new",
@@ -2741,6 +2700,22 @@ async function choiceSetForScholar(
   const selectedDomains = Array.from(new Set(requested)).filter((domain) =>
     registered.has(domain) && practiceScopeAllowsDomain(practiceScope, domain),
   );
+  // The scholar picked ONE domain: offer a card for every strand with runnable
+  // frontier work, not just the scheduler's two active strands and not capped
+  // at CHOICE_SET_SIZE, so a strand the rotation hasn't reached yet is still
+  // choosable. Each card stays servable: its `choiceHint` force-activates the
+  // strand at serve time (buildStrandScheduling's hint slot). The unbounded
+  // limit keeps due reviews from crowding frontier strands out of the queue;
+  // one domain is a single queue, so the read budget below doesn't apply.
+  if (domains !== undefined && new Set(domains).size === 1) {
+    if (selectedDomains.length === 0) return [];
+    return cardsForDomainQueue(
+      await computeDomainQueue(ctx, scholarId, selectedDomains[0], {
+        maxActiveStrands: Number.POSITIVE_INFINITY,
+        limit: Number.POSITIVE_INFINITY,
+      }),
+    );
+  }
   // `roundRobin(...).slice(0, CHOICE_SET_SIZE)` takes round 0 first, so once
   // CHOICE_SET_SIZE domains have produced a card, no later domain can reach
   // the result. Stop there: a full queue per domain is ~1-2 MB of reads, and an
@@ -2898,10 +2873,11 @@ async function newTerritoryCardsForScholar(
 }
 
 /**
- * Up to three bounded frontier choices for the authenticated scholar. Each card
- * represents one domain/strand pair and samples the first runnable NEW skill in
- * that scheduler queue. Domains are round-robined so a mixed playlist does not
- * let one larger graph crowd out the others.
+ * Bounded frontier choices for the authenticated scholar. Each card represents
+ * one domain/strand pair and samples the first runnable NEW skill in that
+ * scheduler queue. Across domains: up to three, round-robined so a mixed
+ * playlist does not let one larger graph crowd out the others. For one
+ * requested domain: one card per strand with frontier work.
  */
 export const choiceSetForSelf = authedQuery({
   args: { domains: v.optional(v.array(v.string())) },
@@ -3108,6 +3084,239 @@ async function recentServedIdentities(
     if (r.itemId) identities.add(canonicalItemIdentity(r.itemId));
   }
   return identities;
+}
+
+/**
+ * The skills resting at `now` (lib/practice/restedSkills.ts): persistent over
+ * the last 14 days AND missed in the sitting in progress, or whose opener
+ * finished this sitting. A sitting is over once no attempt and no opener event
+ * is newer than SPIRAL_GAP_MS, so a serve that starts a fresh sitting pays one
+ * indexed point read plus one (normally empty) opener-index read; only a serve
+ * inside a live sitting reads the 14-day window, bounded on
+ * `by_scholar_createdAt` like the reads above.
+ */
+async function restingSkillKeys(
+  ctx: QueryCtx,
+  scholarId: Id<"users">,
+  now: number,
+): Promise<Set<string>> {
+  const live = await ctx.db
+    .query("practiceAttempts")
+    .withIndex("by_scholar_createdAt", (q) =>
+      q.eq("scholarId", scholarId).gte("createdAt", now - SPIRAL_GAP_MS),
+    )
+    .first();
+  if (live === null && !(await openerActiveRecently(ctx, scholarId, now))) {
+    return new Set();
+  }
+  const rows = await ctx.db
+    .query("practiceAttempts")
+    .withIndex("by_scholar_createdAt", (q) =>
+      q.eq("scholarId", scholarId).gte("createdAt", now - REST_LOOKBACK_MS),
+    )
+    .collect();
+  return restedSkillKeys(rows, now);
+}
+
+/** How many of a scholar's newest opener rows the fast path looks at. */
+const RECENT_OPENER_SCAN = 5;
+
+/**
+ * Whether a persistent-skill opener had an event in the last SPIRAL_GAP_MS.
+ * An opener stopped before its fresh problem writes no attempt row (only its
+ * earlier trigger row is patched), so the attempt fast path above cannot see
+ * that sitting. One bounded read on `by_scholar_lifecycle_entry`, which is
+ * empty for a scholar who never had an opener. Bounded to the newest few
+ * opener rows (at most one opener runs per sitting).
+ */
+async function openerActiveRecently(
+  ctx: QueryCtx,
+  scholarId: Id<"users">,
+  now: number,
+): Promise<boolean> {
+  const openers = await ctx.db
+    .query("practiceAttempts")
+    .withIndex("by_scholar_lifecycle_entry", (q) =>
+      q.eq("scholarId", scholarId).eq("breakerLifecycle.entry", "persistent"),
+    )
+    .order("desc")
+    .take(RECENT_OPENER_SCAN);
+  return openers.some((row) => {
+    const lifecycle = row.breakerLifecycle;
+    if (!lifecycle) return false;
+    const latest = projectBreakerEpisode(lifecycle, lifecycle.triggeredAt, now).lastActivityAt;
+    return now - latest <= SPIRAL_GAP_MS;
+  });
+}
+
+/** The 14-day attempt window the rest and the opener classify (REST_LOOKBACK_MS). */
+async function persistentWindowAttempts(
+  ctx: QueryCtx | MutationCtx,
+  scholarId: Id<"users">,
+  now: number,
+): Promise<Doc<"practiceAttempts">[]> {
+  return await ctx.db
+    .query("practiceAttempts")
+    .withIndex("by_scholar_createdAt", (q) =>
+      q.eq("scholarId", scholarId).gte("createdAt", now - REST_LOOKBACK_MS),
+    )
+    .collect();
+}
+
+/**
+ * `persistentPlan` over a loaded window, with the tutor's reach resolved: a
+ * template item is talkable when its handoff stem derives (no read); a stored
+ * item only when it is a manipulative, which costs one point read per
+ * candidate id (at most five per persistent skill, newest first).
+ */
+async function loadPersistentPlan(
+  ctx: QueryCtx | MutationCtx,
+  rows: readonly Doc<"practiceAttempts">[],
+  now: number,
+) {
+  const talkableStored = new Set<string>();
+  for (const itemId of openerStoredItemIds(rows, now)) {
+    if (await resolveManipulativeItemContext(ctx, itemId)) talkableStored.add(itemId);
+  }
+  return persistentPlan(
+    rows,
+    now,
+    (itemId) => talkableStored.has(itemId) || deriveHandoffItem(itemId) !== null,
+  );
+}
+
+/**
+ * The first opener candidate this run can carry: its node is in one of the
+ * run's domains, inside the scholar's Practice scope, and not on a strand the
+ * caller excluded. One `knowledgeNodes` read per candidate tried.
+ */
+async function servableOpenerCandidate(
+  ctx: QueryCtx | MutationCtx,
+  candidates: readonly OpenerCandidate[],
+  opts: {
+    runDomains: readonly string[];
+    practiceScope: PracticeScope;
+    excludedStrands?: readonly string[];
+  },
+): Promise<OpenerCandidate | undefined> {
+  for (const candidate of candidates) {
+    if (!opts.runDomains.includes(candidate.domain)) continue;
+    const node = await ctx.db
+      .query("knowledgeNodes")
+      .withIndex("by_nodeKey", (q) => q.eq("nodeKey", candidate.nodeKey))
+      .first();
+    if (
+      !node ||
+      node.domain !== candidate.domain ||
+      !practiceScopeAllowsNode(opts.practiceScope, node.domain, node.strand) ||
+      (node.strand !== undefined && opts.excludedStrands?.includes(node.strand))
+    ) {
+      continue;
+    }
+    return candidate;
+  }
+  return undefined;
+}
+
+/**
+ * An opener's episode clock. Its trigger miss is from an earlier sitting, so
+ * the step-in projection (anchored on that miss) does not apply: the episode
+ * is live from its latest own event, and one resumed from an earlier sitting
+ * (or not yet begun) is live from `now`, the moment it is served again.
+ */
+function openerEpisodeTimes(
+  lifecycle: StoredBreakerLifecycle,
+  now: number,
+): { lastActivityAt: number; expiresAt: number } {
+  const latest = projectBreakerEpisode(lifecycle, lifecycle.triggeredAt, now).lastActivityAt;
+  const lastActivityAt = now - latest > SPIRAL_GAP_MS || latest > now ? now : latest;
+  return { lastActivityAt, expiresAt: lastActivityAt + SPIRAL_GAP_MS };
+}
+
+/** At most this many `declinedOpenerTriggerIds` are read (the client keeps
+ *  eight); the rest of a longer list is ignored. */
+const MAX_DECLINED_OPENER_IDS = 16;
+
+/**
+ * The persistent-skill opener for a run (`practiceSession.opener`), or
+ * undefined. A query cannot write, so a pending opener is described with the
+ * lifecycle `recordBreakerRecoveryLifecycle` will write on its first event;
+ * an opener already under way is described from its stored lifecycle, so a
+ * reload lands on the same step and the same pinned fresh problem.
+ */
+async function resolvePersistentOpener(
+  ctx: QueryCtx,
+  scholarId: Id<"users">,
+  rows: readonly Doc<"practiceAttempts">[],
+  now: number,
+  opts: {
+    runDomains: readonly string[];
+    practiceScope: PracticeScope;
+    excludedStrands?: readonly string[];
+    /** Openers the scholar left on this client mount: never offered again. */
+    declinedTriggerIds: ReadonlySet<string>;
+  },
+) {
+  const plan = await loadPersistentPlan(ctx, rows, now);
+  // Take the first candidate the run can carry AND whose trigger item still
+  // resolves: a dead item (deleted, retired) is skipped, never allowed to
+  // block the candidates behind it. Nothing stops a dead in-progress opener
+  // here (a query cannot write); it is simply passed over on every serve, at
+  // the cost of its one failed resolve.
+  for (const candidate of plan.candidates) {
+    if (opts.declinedTriggerIds.has(candidate.triggerAttemptId)) continue;
+    if (!(await servableOpenerCandidate(ctx, [candidate], opts))) continue;
+    const trigger = rows.find((row) => row._id === candidate.triggerAttemptId);
+    if (!trigger?.itemId) continue;
+    let servable: ServableItem;
+    try {
+      servable = await resolveServableItem(ctx, trigger.itemId, candidate.domain);
+    } catch {
+      continue;
+    }
+    const lifecycle: StoredBreakerLifecycle = trigger.breakerLifecycle ?? {
+      version: 2,
+      entry: "persistent",
+      triggerNodeKey: trigger.nodeKey,
+      triggeredAt: now,
+    };
+    const triggerItem = stripRecoveryScaffolds(servedItemFromServable(servable, true));
+    const episode = await breakerEpisodeView(ctx, scholarId, trigger, lifecycle, {
+      // Not a miss streak: the opener starts a sitting.
+      missStreak: 0,
+      episode: openerEpisodeTimes(lifecycle, now),
+      // A pending opener has no progress yet; a resumed one keeps only rungs
+      // served since it began.
+      revealsSince: trigger.breakerLifecycle ? lifecycle.triggeredAt : null,
+    });
+    return { episode: { ...episode, entry: "persistent" as const }, triggerItem };
+  }
+  return undefined;
+}
+
+/**
+ * Whether the `· mapping` band would serve a probe to a run whose ordinary
+ * work is empty. Consulted only before the rest's empty-run fallback: when
+ * mapping has work, the run is not empty and the rested skill stays rested.
+ */
+async function mappingWouldServe(
+  ctx: QueryCtx,
+  scholarId: Id<"users">,
+  seed: number,
+  leadDomain: string | undefined,
+  practiceScope: PracticeScope,
+): Promise<boolean> {
+  const built = await buildMappingItems(
+    ctx,
+    scholarId,
+    seed,
+    await loadMappingState(ctx, scholarId),
+    /* hasOtherServable */ false,
+    leadDomain,
+    leadDomain,
+    practiceScope,
+  );
+  return built.mappingItems.length > 0;
 }
 
 /**
@@ -3418,6 +3627,16 @@ export const practiceSession = authedQuery({
     // that card has left the fleet (TRA-475), so every run gets the question
     // frame. Still accepted, because the installed iPad build sends it.
     questionFraming: v.optional(v.boolean()),
+    // Can THIS client run the persistent-skill opener (`opener` below)? Sent
+    // by clients that render it. Absent/false: no opener is ever selected and
+    // the run is exactly what it was before the opener existed.
+    persistentOpener: v.optional(v.boolean()),
+    // The trigger attempts of openers the scholar left on this client mount
+    // ("Keep practicing"): none of them is offered again, even when its stop
+    // never landed; another pending opener still may be. Only an exclusion
+    // set over the caller's own candidates, so an id that is not this
+    // scholar's matches nothing. Absent: no exclusion.
+    declinedOpenerTriggerIds: v.optional(v.array(v.id("practiceAttempts"))),
   },
   handler: async (ctx, args) => {
     const isTeacher = requireTeacherOrSelf(ctx.user, args.scholarId);
@@ -3538,6 +3757,95 @@ export const practiceSession = authedQuery({
       // t11-ok: one-shot serve; see the dayKey stamp above.
       Date.now(),
     );
+    // A skill that is not landing rests for the rest of the sitting
+    // (lib/practice/restedSkills.ts). A teacher-assigned problem set is exempt
+    // (the teacher chose it), and so is the mapping band, which is placement's
+    // own measurement and never passes through the scheduler. A run left
+    // EMPTY only by the rest serves the rested skill instead (below).
+    //
+    // The persistent-skill opener (lib/practice/restedSkills.ts
+    // `persistentPlan`) needs the 14-day window whether or not a sitting is
+    // live, so a run that may carry one reads it once and derives the rest
+    // from the same rows. Only the scholar's own unscoped run can carry one:
+    // a teacher preview never sees (or spends) it.
+    // t11-ok: one-shot serve; see the dayKey stamp above.
+    const openerNow = Date.now();
+    const openerRows =
+      args.persistentOpener === true &&
+      isSelfPractice &&
+      !verifiedActivitySkillKeys &&
+      !requestedSkillKeys?.length &&
+      !args.stretchHint &&
+      !args.storyHint &&
+      // A topic the scholar chose is them following their own interest; the
+      // opener waits for an ordinary run.
+      !args.choiceHint
+        ? await persistentWindowAttempts(ctx, args.scholarId, openerNow)
+        : undefined;
+    const restingKeys = verifiedActivitySkillKeys
+      ? new Set<string>()
+      : openerRows
+        ? restedSkillKeys(openerRows, openerNow)
+        : await restingSkillKeys(
+            ctx,
+            args.scholarId,
+            // t11-ok: one-shot serve; see the dayKey stamp above.
+            Date.now(),
+          );
+    // The opener claims the whole screen before any queue is built: it is a
+    // sidecar like `launchpad` and `gameBeat`, never a member of `items`, and
+    // the client reloads the run once the opener closes.
+    const openerRun = async (
+      runDomains: readonly string[],
+      mayServeMapping: boolean,
+    ) => {
+      if (!openerRows) return undefined;
+      const opener = await resolvePersistentOpener(
+        ctx,
+        args.scholarId,
+        openerRows,
+        openerNow,
+        {
+          runDomains,
+          practiceScope,
+          excludedStrands: args.excludedStrands,
+          declinedTriggerIds: new Set(
+            // Newest last on the client: keep the most recent.
+            (args.declinedOpenerTriggerIds ?? []).slice(-MAX_DECLINED_OPENER_IDS),
+          ),
+        },
+      );
+      if (!opener) return undefined;
+      // Placement is a measurement and goes first: a run that will serve
+      // mapping probes carries no opener, which waits for a run without them.
+      // `wantMapping` only says an unmapped domain exists, so the costly
+      // probe build runs only for an opener that would otherwise be served,
+      // and an unmapped domain with no probeable item never blocks it.
+      // (choiceHint runs carry no opener, so there is no lead domain here.)
+      if (
+        mayServeMapping &&
+        (await mappingWouldServe(ctx, args.scholarId, args.seed, undefined, practiceScope))
+      ) {
+        return undefined;
+      }
+      return {
+        domain: opener.episode.domain,
+        domains: [...runDomains],
+        items: [] as ServedItem[],
+        segments: [] as Segment[],
+        launchpad: undefined,
+        gameBeat: undefined,
+        challenge: [] as ServedItem[],
+        stretch: [] as ServedItem[],
+        firstPostPlacementBlock: false,
+        allMapping: false,
+        mappingDomains: [] as string[],
+        mappingProgressOffset: 0,
+        scopeKey,
+        dayKey,
+        opener,
+      };
+    };
 
     // Option D mapping post-process runs ONLY on the default whole-graph/blend
     // entry (never a scoped problem set or a stretch tail) AND only when the
@@ -3601,19 +3909,42 @@ export const practiceSession = authedQuery({
         practiceScopeAllowsDomain(practiceScope, domain),
       );
       if (scopedDomainSet.length === 0) return emptyPracticeSession(args.domain, scopeKey, dayKey);
-      const perDomain = await Promise.all(
-        scopedDomainSet.map((d) =>
-          computeDomainQueue(ctx, args.scholarId, d, {
-            strandHint: args.choiceHint?.domain === d ? args.choiceHint.strand : undefined,
-            excludedStrands: args.excludedStrands,
-            preferredCheckpoint:
-              preferredCheckpoint?.domain === d
-                ? preferredCheckpoint
-                : undefined,
-            limit: size,
-          }),
-        ),
+      const blendOpener = await openerRun(scopedDomainSet, wantMapping);
+      if (blendOpener) return blendOpener;
+      const domainQueues = (excludedSkillKeys?: ReadonlySet<string>) =>
+        Promise.all(
+          scopedDomainSet.map((d) =>
+            computeDomainQueue(ctx, args.scholarId, d, {
+              strandHint: args.choiceHint?.domain === d ? args.choiceHint.strand : undefined,
+              excludedStrands: args.excludedStrands,
+              preferredCheckpoint:
+                preferredCheckpoint?.domain === d
+                  ? preferredCheckpoint
+                  : undefined,
+              limit: size,
+              excludedSkillKeys,
+            }),
+          ),
+        );
+      let perDomain = await domainQueues(
+        restingKeys.size > 0 ? restingKeys : undefined,
       );
+      if (
+        restingKeys.size > 0 &&
+        perDomain.every((pd) => pd.entries.length === 0) &&
+        !(
+          wantMapping &&
+          (await mappingWouldServe(
+            ctx,
+            args.scholarId,
+            args.seed,
+            args.choiceHint?.domain,
+            practiceScope,
+          ))
+        )
+      ) {
+        perDomain = await domainQueues();
+      }
       // Global (skillKey-keyed) label + mastery maps across every domain. Keys
       // are assumed distinct across the seeded domains; on a rare collision the
       // first domain in the set wins (a pre-existing skillKey-namespace limit).
@@ -3807,6 +4138,8 @@ export const practiceSession = authedQuery({
       return emptyPracticeSession(args.domain, scopeKey, dayKey);
     }
     const domain = requestedDomain;
+    const singleOpener = await openerRun([domain], wantMapping);
+    if (singleOpener) return singleOpener;
 
     const scopedLoaded = verifiedActivitySkillKeys
       ? await loadDomain(ctx, domain)
@@ -3832,6 +4165,34 @@ export const practiceSession = authedQuery({
       Date.now(),
     );
 
+    // "Go deeper" insight problems on demonstrated-fluent nodes (see the
+    // stretch composition below). Defined here because, once access is proven
+    // across the domain, they are the run's continuation, so the rest's
+    // empty-run fallback must see them. A rested skill is left out.
+    const accessComplete =
+      !requestedSkillKeys?.length &&
+      domainClimb(
+        skills.map((skill) => skill.skillKey),
+        mastery.values(),
+      ).accessComplete;
+    const stretchFor = (keys: ReadonlySet<string>) =>
+      stretchTailForScholar(
+        ctx,
+        args.scholarId,
+        domain,
+        mastery,
+        labelOf,
+        accessComplete ? 0 : args.seed,
+        keys,
+      );
+    let unrestedStretchRun: Promise<ServedItem[]> | undefined;
+    const unrestedStretch = () =>
+      (unrestedStretchRun ??= stretchFor(
+        restingKeys.size > 0
+          ? new Set([...allowedKeys].filter((key) => !restingKeys.has(key)))
+          : allowedKeys,
+      ));
+
     let queueKeys: string[];
     // Scholar-facing lane per served key (P1e "· review"/"· challenge" chip) +
     // the OPTIONAL above-band challenge tail. Filled per branch below.
@@ -3853,6 +4214,15 @@ export const practiceSession = authedQuery({
         .filter((s) => scope.has(s.skillKey) && !excludedSet.has(strandByKey.get(s.skillKey) ?? ""))
         .map((s) => s.skillKey)
         .sort((a, b) => retention(stateFromRow(mastery.get(a)), now) - retention(stateFromRow(mastery.get(b)), now));
+      // Rest only when the rest of the scope can actually serve something;
+      // otherwise the run would be empty solely because of the rest.
+      const unrested = queueKeys.filter((key) => !restingKeys.has(key));
+      if (
+        unrested.length < queueKeys.length &&
+        (await runnableSkillKeySet(ctx, unrested)).size > 0
+      ) {
+        queueKeys = unrested;
+      }
       // A scoped set has no challenge overflow; a due skill still reads "review".
       const scopedTargets = desiredRetentionTargets(
         skills.map((s) => s.skillKey),
@@ -3865,7 +4235,6 @@ export const practiceSession = authedQuery({
         );
       }
     } else {
-      const remediationSkillKey = await computeRemediationSkillKey(ctx, args.scholarId, domain, mastery, edges);
       const stateOf = await buildFrontierStateOf(ctx, args.scholarId, skills.map((s) => s.skillKey), edges, mastery);
       const firstBlock = await firstRequiredBlockScheduling(
         ctx,
@@ -3882,7 +4251,7 @@ export const practiceSession = authedQuery({
       // doc comment: `applyMixFloor`'s `ceil(limit / 4)` frontier floor is only a
       // real guarantee against the limit actually served, not a larger candidate
       // pool truncated downstream by `buildSession`.
-      const fullQueue = nextPractice(
+      const scheduleQueue = (excludedSkillKeys?: ReadonlySet<string>) => nextPractice(
         skills.map((s) => s.skillKey),
         edges,
         stateOf,
@@ -3904,10 +4273,29 @@ export const practiceSession = authedQuery({
               : undefined,
           ),
           applyMixFloor: true,
-          remediationSkillKey,
+          excludedSkillKeys,
         },
       );
-      const runnable = await runnableSkillKeySet(ctx, fullQueue.map((q) => q.key));
+      let fullQueue = scheduleQueue(restingKeys.size > 0 ? restingKeys : undefined);
+      let runnable = await runnableSkillKeySet(ctx, fullQueue.map((q) => q.key));
+      if (
+        restingKeys.size > 0 &&
+        !fullQueue.some((q) => q.reason !== "challenge" && runnable.has(q.key)) &&
+        !(
+          wantMapping &&
+          (await mappingWouldServe(
+            ctx,
+            args.scholarId,
+            args.seed,
+            args.choiceHint?.domain === domain ? domain : undefined,
+            practiceScope,
+          ))
+        ) &&
+        !(accessComplete && (await unrestedStretch()).length > 0)
+      ) {
+        fullQueue = scheduleQueue();
+        runnable = await runnableSkillKeySet(ctx, fullQueue.map((q) => q.key));
+      }
       const serveableQueue = fullQueue.filter((q) =>
         q.reason === "challenge" ? hasTemplate(q.key) : runnable.has(q.key),
       );
@@ -3993,23 +4381,20 @@ export const practiceSession = authedQuery({
     // optional done-screen offer while the domain has frontier work; once access
     // is proven across the domain, eligible demonstrated nodes become the primary
     // in-domain continuation. Scoped problem sets stay the activity's business.
-    const accessComplete =
-      !requestedSkillKeys?.length &&
-      domainClimb(
-        skills.map((skill) => skill.skillKey),
-        mastery.values(),
-      ).accessComplete;
-    const stretch: ServedItem[] = requestedSkillKeys?.length
+    let stretch: ServedItem[] = requestedSkillKeys?.length
       ? []
-      : await stretchTailForScholar(
-          ctx,
-          args.scholarId,
-          domain,
-          mastery,
-          labelOf,
-          accessComplete ? 0 : args.seed,
-          allowedKeys,
-        );
+      : await unrestedStretch();
+    // A rested fluent skill stays out of "Go deeper" too, unless it is the
+    // only thing the run could serve.
+    if (
+      restingKeys.size > 0 &&
+      !requestedSkillKeys?.length &&
+      stretch.length === 0 &&
+      served.length === 0 &&
+      (singleMapping?.items.length ?? 0) === 0
+    ) {
+      stretch = await stretchFor(allowedKeys);
+    }
     const autoGoDeeper = accessComplete && stretch.length > 0;
     // Stretch-tile entry (stretchHint): compose the session as due reviews
     // first (unchanged, never optional) then the challenge-tail items as the
@@ -4279,8 +4664,8 @@ type RecordAttemptMeta = {
   servedLane?: "challenge" | "required";
   explanationReason?: "dont_know" | "miss";
   /** The scholar's sanitized submitted answer, stored on the attempt row so a
-   *  miss is diagnosable (the error classifier reads it) and teacher surfaces
-   *  can show what was actually typed. Absent for a Don't-Know. */
+   *  miss is diagnosable and teacher surfaces can show what was actually
+   *  typed. Absent for a Don't-Know. */
   answerText?: string;
   /** Teacher/analytics-only snapshot of the missed problem's rendered stem,
    *  captured at grade time (Option 2 — see practiceAttempts.stemSnapshot doc
@@ -4319,13 +4704,11 @@ function inferAttemptLane(opts: {
   now: number;
   preFrontier: Set<string>;
   scheduling: NextPracticeOptions;
-  remediationSkillKey?: string;
   servedLane?: "challenge" | "required";
 }): PracticeAttemptLane {
   if (isDue(opts.prev, opts.now, opts.scheduling.retentionThresholdOf?.(opts.skillKey))) {
     return opts.scheduling.inferredDueCredit?.(opts.skillKey) ? "confirmation" : "review";
   }
-  if (opts.remediationSkillKey === opts.skillKey) return "review";
   // Updated clients echo which list the item was served from (TRA-250).
   // Answer-time inference can't reconstruct that: it misses the #735 one-hop
   // tail, and a scoped problem set can serve an above-band key as REQUIRED work
@@ -4568,6 +4951,50 @@ async function hasUnassistedCorrectAttempt(
   return false;
 }
 
+/**
+ * Recompute the stored `frontier` flag in every OTHER domain that builds on
+ * one of `fromKeys`. A write that changes access to a skill (credit dropped,
+ * earned or re-earned) recomputes its own domain; a dependent in another
+ * domain keeps a stale flag (read by chat practice, the tutor's context and
+ * the node drawer) unless its domain is recomputed too. No-op for skills with
+ * no cross-domain dependents.
+ */
+async function refreshForeignFrontierFlags(
+  ctx: MutationCtx,
+  scholarId: Id<"users">,
+  domain: string,
+  fromKeys: Iterable<string>,
+): Promise<void> {
+  const foreignDomains = new Set<string>();
+  for (const fromKey of new Set(fromKeys)) {
+    const edges = await ctx.db
+      .query("knowledgeNodeEdges")
+      .withIndex("by_from", (q) => q.eq("fromKey", fromKey))
+      .collect();
+    for (const e of edges) {
+      if (e.kind === "buildsOn" && e.domain !== domain) foreignDomains.add(e.domain);
+    }
+  }
+  for (const other of foreignDomains) {
+    const otherMastery = await loadMastery(ctx, scholarId, other);
+    if (otherMastery.size === 0) continue;
+    const { skills: otherSkills, edges: otherEdges } = await loadDomain(ctx, other);
+    const otherKeys = otherSkills.map((sk) => sk.skillKey);
+    const otherStateOf = await buildFrontierStateOf(ctx, scholarId, otherKeys, otherEdges, otherMastery);
+    const otherFrontier = new Set(
+      computeFrontier(
+        otherKeys,
+        otherEdges.map((e) => ({ fromKey: e.fromKey, toKey: e.toKey })),
+        otherStateOf,
+      ),
+    );
+    for (const row of otherMastery.values()) {
+      const shouldBe = otherFrontier.has(row.skillKey);
+      if (row.frontier !== shouldBe) await ctx.db.patch(row._id, { frontier: shouldBe });
+    }
+  }
+}
+
 async function recordAttemptCore(
   ctx: MutationCtx,
   scholarId: Id<"users">,
@@ -4617,14 +5044,12 @@ async function recordAttemptCore(
     ),
   );
   const scheduling = buildStrandScheduling(skills, edges, preMastery, gradeLevel);
-  const remediationSkillKey = await computeRemediationSkillKey(ctx, scholarId, domain, preMastery, edges);
   const lane = meta.lane ?? inferAttemptLane({
     skillKey,
     prev,
     now,
     preFrontier,
     scheduling,
-    remediationSkillKey,
     servedLane: meta.servedLane,
   });
   const directPrereqs = edges.filter((e) => e.toKey === skillKey).map((e) => e.fromKey);
@@ -4668,11 +5093,12 @@ async function recordAttemptCore(
     meta.explanationReason === "dont_know" &&
     existing !== null &&
     existing.repetition > 0 &&
-    // Credit she earned by answering with help is hers; it also carries a
-    // set-once frontier stamp a drop would have to rewrite.
+    // Inferred credit only. Credit she earned by answering with help is hers.
+    // A probe she answered correctly herself (placement or re-probe) leaves an
+    // attempt row, so the check below protects it.
     (existing.source === "placement" || existing.source === REPROBE_SOURCE) &&
-    // A reprobe can relabel credit she earned with help; its frontier stamp
-    // marks that, and it is set once.
+    // A row that once advanced her frontier was earned, whatever its source
+    // says now; the stamp is set once and a drop would have to rewrite it.
     existing.frontierAdvancedAt === undefined &&
     !(await hasUnassistedCorrectAttempt(ctx, scholarId, skillKey));
 
@@ -4930,39 +5356,13 @@ async function recordAttemptCore(
     if (row.frontier !== shouldBe) await ctx.db.patch(row._id, { frontier: shouldBe });
   }
 
-  // A dropped credit is the one write that can LOCK a dependent. Dependents in
-  // this domain were just recomputed; a dependent in another domain keeps a
-  // stale `frontier: true` (read by chat practice and the tutor's context)
-  // unless its domain is recomputed too.
-  if (demoteCredit) {
-    const foreignDomains = new Set(
-      (
-        await ctx.db
-          .query("knowledgeNodeEdges")
-          .withIndex("by_from", (q) => q.eq("fromKey", skillKey))
-          .collect()
-      )
-        .filter((e) => e.kind === "buildsOn" && e.domain !== domain)
-        .map((e) => e.domain),
-    );
-    for (const other of foreignDomains) {
-      const otherMastery = await loadMastery(ctx, scholarId, other);
-      if (otherMastery.size === 0) continue;
-      const { skills: otherSkills, edges: otherEdges } = await loadDomain(ctx, other);
-      const otherKeys = otherSkills.map((s) => s.skillKey);
-      const otherStateOf = await buildFrontierStateOf(ctx, scholarId, otherKeys, otherEdges, otherMastery);
-      const otherFrontier = new Set(
-        computeFrontier(
-          otherKeys,
-          otherEdges.map((e) => ({ fromKey: e.fromKey, toKey: e.toKey })),
-          otherStateOf,
-        ),
-      );
-      for (const row of otherMastery.values()) {
-        const shouldBe = otherFrontier.has(row.skillKey);
-        if (row.frontier !== shouldBe) await ctx.db.patch(row._id, { frontier: shouldBe });
-      }
-    }
+  // A dropped credit can LOCK a dependent, and access gained (or re-gained
+  // after a drop) can UNLOCK one. Dependents in this domain were just
+  // recomputed; a dependent in another domain keeps a stale `frontier` flag
+  // (read by chat practice, the tutor's context and the node drawer) unless
+  // its domain is recomputed too.
+  if (demoteCredit || advancedFrontier) {
+    await refreshForeignFrontierFlags(ctx, scholarId, domain, [skillKey]);
   }
 
   // Fire any mastery-gated cross-domain seeds now that this skill advanced.
@@ -5034,107 +5434,6 @@ export const recordAttempt = authedMutation({
   },
 });
 
-async function spiralBackOff(
-  ctx: MutationCtx,
-  scholarId: Id<"users">,
-  now: number,
-): Promise<
-  | {
-      missStreak: number;
-      reattached: boolean;
-      recoverySkillKey?: string;
-      recoveryDomain?: string;
-      streakAttemptIds: Id<"practiceAttempts">[];
-      streakAttempts: Doc<"practiceAttempts">[];
-      repair?: {
-        version: 2;
-        triggerAttemptId: Id<"practiceAttempts">;
-        triggerNodeKey: string;
-        domain: string;
-      };
-    }
-  | undefined
-> {
-  const attempts = await ctx.db
-    .query("practiceAttempts")
-    .withIndex("by_scholar_createdAt", (q) => q.eq("scholarId", scholarId))
-    // Exclude diagnostic retry rows BEFORE the bounded scan: they are lane-less
-    // (so `consecutiveMissStreak` already skips them) but they are also the
-    // NEWEST rows, generated exactly when a scholar is missing repeatedly. Left
-    // in, they would burn slots out of the SPIRAL_SCAN_LIMIT window and push the
-    // counted misses past it — silently disabling the back-off for precisely the
-    // struggling scholars it targets. Filtering here spends the bound only on
-    // rows the streak can count.
-    .filter((q) => q.neq(q.field("retry"), true))
-    .order("desc")
-    .take(SPIRAL_SCAN_LIMIT);
-  const streakNewestFirst = breakerMissStreakAttempts(attempts);
-  const missStreak = streakNewestFirst.length;
-  if (missStreak < SPIRAL_MISS_THRESHOLD) return undefined;
-  const streakAttempts = streakNewestFirst.slice().reverse();
-  const streakAttemptIds = streakAttempts.map((attempt) => attempt._id);
-  const thresholdAttempt = streakAttempts[SPIRAL_MISS_THRESHOLD - 1]!;
-  const latestCountedMissAt =
-    streakAttempts.at(-1)?.createdAt ?? streakAttempts.at(-1)!._creationTime;
-  let trigger = streakAttempts.find((attempt) => attempt.breakerLifecycle);
-  let reattached = false;
-  if (trigger?.breakerLifecycle) {
-    const recovery = trigger.breaker?.recovery;
-    const episode = projectBreakerEpisode(
-      trigger.breakerLifecycle,
-      latestCountedMissAt,
-      now,
-      recovery === "won" || recovery === "missed" ? recovery : undefined,
-    );
-    if (episode.status !== "active") return undefined;
-    reattached = missStreak > SPIRAL_MISS_THRESHOLD;
-  } else {
-    trigger = thresholdAttempt;
-    if (!trigger.breakerLifecycle) {
-      await ctx.db.patch(trigger._id, {
-        breakerLifecycle: {
-          version: 2,
-          triggerNodeKey: trigger.nodeKey,
-          triggeredAt: now,
-        },
-      });
-    }
-    reattached = missStreak > SPIRAL_MISS_THRESHOLD;
-  }
-
-  const mastery = await ctx.db
-    .query("practiceMastery")
-    .withIndex("by_scholar", (q) => q.eq("scholarId", scholarId))
-    .collect();
-  const latencyBaseline = latencyBaselineFromSkillMedians(
-    mastery.map((row) => row.latencyMedianMs ?? NaN),
-  );
-  const runnable = await runnableSkillKeySet(
-    ctx,
-    mastery.map((row) => row.skillKey),
-  );
-  const recovery = pickRecoverySkill(mastery, { now, latencyBaseline }, (key) =>
-    runnable.has(key),
-  );
-  const repair = {
-    version: 2 as const,
-    triggerAttemptId: trigger._id,
-    triggerNodeKey: trigger.nodeKey,
-    domain: trigger.domain ?? WHOLE_NUMBER_ARITHMETIC_DOMAIN,
-  };
-
-  return {
-    missStreak,
-    reattached,
-    streakAttemptIds,
-    streakAttempts,
-    repair,
-    ...(recovery
-      ? { recoverySkillKey: recovery.skillKey, recoveryDomain: recovery.domain }
-      : {}),
-  };
-}
-
 /**
  * The CURRENT scope/day fingerprint, without serving a run. A client holding a
  * persisted resume snapshot reads this to decide whether the snapshot is still
@@ -5166,8 +5465,11 @@ export const practiceScopeSnapshotKey = authedQuery({
 
 /**
  * Recover the currently live breaker handle after a client loses its local
- * state. It reads the same bounded counted-miss window as `spiralBackOff`;
- * historic and closed episodes deliberately return null.
+ * state. It reads the bounded counted-miss window (SPIRAL_SCAN_LIMIT);
+ * historic and closed episodes deliberately return null. No new step-in opens
+ * since 2026-11-22, so this only ever finds one that opened before then and is
+ * still inside its sitting gap; a reload resumes it, and it ends as it would
+ * have.
  *
  * This returns the WHOLE episode, not just a handle, because a resuming client
  * must never re-derive breaker progress from its own memory or timers: `flow`
@@ -5270,7 +5572,12 @@ export const activeBreakerEpisode = authedQuery({
     const missStreak = streakNewestFirst.length;
     if (missStreak < SPIRAL_MISS_THRESHOLD) return null;
     const streakAttempts = streakNewestFirst.slice().reverse();
-    const trigger = streakAttempts.find((attempt) => attempt.breakerLifecycle);
+    // A persistent-skill opener is not a step-in episode: an iPad that cannot
+    // render it must never see it here. The opener reaches its client through
+    // `practiceSession.opener` instead.
+    const trigger = streakAttempts.find((attempt) =>
+      stepInLifecycle(attempt.breakerLifecycle),
+    );
     if (!trigger?.breakerLifecycle) return null;
     const latestCountedMissAt =
       streakAttempts.at(-1)?.createdAt ?? streakAttempts.at(-1)!._creationTime;
@@ -5284,33 +5591,70 @@ export const activeBreakerEpisode = authedQuery({
       easyResult,
     );
     if (episode.status !== "active") return null;
-    const lifecycle = trigger.breakerLifecycle;
-    // The rung the scholar was actually looking at. `serveHintStep` allows
-    // re-serving an already-served index without advancing the ladder, so
-    // handing this back is a restore rather than a fresh hint.
-    const reveal = trigger.itemId
-      ? await latestHintReveal(ctx, args.scholarId, trigger.itemId)
-      : null;
-    return {
-      version: 2 as const,
-      triggerAttemptId: trigger._id,
-      triggerNodeKey: lifecycle.triggerNodeKey,
-      domain: trigger.domain ?? WHOLE_NUMBER_ARITHMETIC_DOMAIN,
+    return await breakerEpisodeView(ctx, args.scholarId, trigger, trigger.breakerLifecycle, {
       missStreak,
-      lastActivityAt: episode.lastActivityAt,
-      expiresAt: episode.expiresAt,
-      ...(trigger.itemId ? { triggerItemId: trigger.itemId } : {}),
-      flow: breakerFlowFromLifecycle(lifecycle, easyResult),
-      ...(reveal ? { repairStepIndex: reveal.maxStepServed } : {}),
-      ...(lifecycle.repairRungKind ? { repairRungKind: lifecycle.repairRungKind } : {}),
-      ...(lifecycle.freshItemId ? { freshItemId: lifecycle.freshItemId } : {}),
-      ...(lifecycle.easyItemId ? { easyItemId: lifecycle.easyItemId } : {}),
-      ...(lifecycle.easyDomain ? { easyDomain: lifecycle.easyDomain } : {}),
-      confirmedLifecycle:
-        recordedBreakerLifecycleOperations(lifecycle),
-    };
+      episode,
+      easyResult,
+    });
   },
 });
+
+type StoredBreakerLifecycle = NonNullable<Doc<"practiceAttempts">["breakerLifecycle"]>;
+
+/**
+ * The resumable episode a client rebuilds its step-in screen from: what
+ * `activeBreakerEpisode` returns for a live step-in, and what
+ * `practiceSession.opener.episode` carries for a persistent-skill opener.
+ */
+async function breakerEpisodeView(
+  ctx: QueryCtx,
+  scholarId: Id<"users">,
+  trigger: Doc<"practiceAttempts">,
+  lifecycle: StoredBreakerLifecycle,
+  opts: {
+    missStreak: number;
+    episode: { lastActivityAt: number; expiresAt: number };
+    easyResult?: "won" | "missed";
+    /**
+     * Restore only rungs served at or after this time; `null` restores none.
+     * Omitted for a step-in (its trigger miss is in this sitting). An opener
+     * runs on an earlier sitting's miss, whose old rungs are not its progress.
+     */
+    revealsSince?: number | null;
+  },
+) {
+  // The rung the scholar was actually looking at. `serveHintStep` allows
+  // re-serving an already-served index without advancing the ladder, so
+  // handing this back is a restore rather than a fresh hint.
+  const latest =
+    trigger.itemId && opts.revealsSince !== null
+      ? await latestHintReveal(ctx, scholarId, trigger.itemId)
+      : null;
+  const reveal =
+    latest &&
+    (opts.revealsSince === undefined ||
+      (opts.revealsSince !== null && latest.createdAt >= opts.revealsSince))
+      ? latest
+      : null;
+  return {
+    version: 2 as const,
+    triggerAttemptId: trigger._id,
+    triggerNodeKey: lifecycle.triggerNodeKey,
+    domain: trigger.domain ?? WHOLE_NUMBER_ARITHMETIC_DOMAIN,
+    missStreak: opts.missStreak,
+    lastActivityAt: opts.episode.lastActivityAt,
+    expiresAt: opts.episode.expiresAt,
+    ...(trigger.itemId ? { triggerItemId: trigger.itemId } : {}),
+    flow: breakerFlowFromLifecycle(lifecycle, opts.easyResult),
+    ...(reveal ? { repairStepIndex: reveal.maxStepServed } : {}),
+    ...(lifecycle.repairRungKind ? { repairRungKind: lifecycle.repairRungKind } : {}),
+    ...(lifecycle.freshItemId ? { freshItemId: lifecycle.freshItemId } : {}),
+    ...(lifecycle.easyItemId ? { easyItemId: lifecycle.easyItemId } : {}),
+    ...(lifecycle.easyDomain ? { easyDomain: lifecycle.easyDomain } : {}),
+    confirmedLifecycle:
+      recordedBreakerLifecycleOperations(lifecycle),
+  };
+}
 
 export const recordBreakerOutcome = authedMutation({
   args: {
@@ -5347,7 +5691,13 @@ export const recordBreakerOutcome = authedMutation({
       attempt.scholarId !== args.scholarId ||
       attempt.itemId !== args.itemId ||
       attempt.correct ||
-      !isBreakerCountedAttempt(attempt)
+      !isBreakerCountedAttempt(attempt) ||
+      // The legacy binary offer belongs to a step-in, and since 2026-11-22
+      // only a step-in that opened before then has one: a miss with no
+      // step-in lifecycle gets no `breaker` telemetry, which the digests would
+      // otherwise count as a step-in. A persistent opener's trigger row
+      // carries no `breaker` telemetry either.
+      !stepInLifecycle(attempt.breakerLifecycle)
     ) {
       return { recorded: false };
     }
@@ -5371,13 +5721,6 @@ export const recordBreakerOutcome = authedMutation({
       prior?.recovery !== breaker.recovery
     ) {
       await ctx.db.patch(attempt._id, { breaker });
-    }
-    if (attempt.breakerLifecycle) {
-      await ctx.scheduler.runAfter(
-        0,
-        internal.practiceStuckAlert.postOutcome,
-        { triggerAttemptId: attempt._id },
-      );
     }
     return { recorded: true };
   },
@@ -5411,6 +5754,7 @@ export const recordBreakerRecoveryLifecycle = authedMutation({
     lifecycle: v.optional(
       v.object({
         version: v.literal(2),
+        entry: v.optional(v.literal("persistent")),
         triggerNodeKey: v.string(),
         triggeredAt: v.number(),
         repairShownAt: v.optional(v.number()),
@@ -5455,10 +5799,24 @@ export const recordBreakerRecoveryLifecycle = authedMutation({
       return { recorded: false };
     }
     const now = Date.now();
-    const prior = trigger.breakerLifecycle;
-    if (!prior) return { recorded: false };
+    let prior = trigger.breakerLifecycle;
+    if (!prior) {
+      // A persistent-skill opener is handed out by a query, which cannot
+      // write: its lifecycle is created here, on its first event, once the
+      // same plan practiceSession used confirms this trigger.
+      const created = await createOpenerLifecycle(ctx, {
+        isSelf: !isTeacher && ctx.user._id === args.scholarId,
+        trigger,
+        event: args.event,
+        now,
+      });
+      if (!created) return { recorded: false };
+      await ctx.db.patch(trigger._id, { breakerLifecycle: created });
+      prior = created;
+    }
     const lifecycle: {
       version: 2;
+      entry?: "persistent";
       triggerNodeKey: string;
       triggeredAt: number;
       repairShownAt?: number;
@@ -5517,7 +5875,10 @@ export const recordBreakerRecoveryLifecycle = authedMutation({
       lifecycle.repairCompletedAt = now;
     } else if (args.event === "coach_escalated") {
       if (
-        (!lifecycle.repairStartedAt &&
+        // The opener always runs the tutor, with or without a worked step
+        // first, so it needs no repair stamp before the chat.
+        (!isPersistentEntry(lifecycle) &&
+          !lifecycle.repairStartedAt &&
           !lifecycle.repairShownAt &&
           !lifecycle.repairUnavailableAt) ||
         lifecycle.coachEscalatedAt !== undefined ||
@@ -5528,6 +5889,9 @@ export const recordBreakerRecoveryLifecycle = authedMutation({
       }
       lifecycle.coachEscalatedAt = now;
     } else if (args.event === "easy_exit") {
+      // The opener has no easy way out: after its one fresh problem the
+      // scholar goes on into the day's practice.
+      if (isPersistentEntry(lifecycle)) return { recorded: false, lifecycle };
       if (
         lifecycle.easyExitedAt !== undefined ||
         lifecycle.stoppedAt !== undefined ||
@@ -5606,22 +5970,92 @@ export const recordBreakerRecoveryLifecycle = authedMutation({
     }
 
     await ctx.db.patch(trigger._id, { breakerLifecycle: lifecycle });
-    const terminal =
-      lifecycle.freshResult?.correct === true ||
-      lifecycle.stoppedAt !== undefined ||
-      Boolean(
-        lifecycle.easyExitedAt !== undefined &&
-          trigger.breaker?.recovery &&
-          trigger.breaker.recovery !== "none",
-      );
-    await ctx.scheduler.runAfter(
-      terminal ? 0 : SPIRAL_GAP_MS,
-      internal.practiceStuckAlert.postOutcome,
-      { triggerAttemptId: trigger._id },
-    );
     return { recorded: true, lifecycle };
   },
 });
+
+/**
+ * The lifecycle to write for a persistent-skill opener on its first event, or
+ * undefined when `trigger` is not an opener the scholar may start now. Re-runs
+ * practiceSession's plan (one 14-day read, once per opener) and requires the
+ * trigger to be a pending candidate inside the scholar's Practice scope. Only
+ * the scholar's own sitting starts one, and only with repair_shown,
+ * repair_unavailable or coach_escalated; a teacher never does.
+ */
+async function createOpenerLifecycle(
+  ctx: MutationCtx,
+  args: {
+    isSelf: boolean;
+    trigger: Doc<"practiceAttempts">;
+    event: string;
+    now: number;
+  },
+): Promise<StoredBreakerLifecycle | undefined> {
+  // Only the moment the opener is first SHOWN starts it (the worked step, or
+  // its absence, or the tutor), or the scholar explicitly leaving it. A
+  // `stopped` first event means the opener was shown but its first write
+  // never landed (the client sends a stop only after it sent a write), and
+  // the scholar chose "Keep practicing": record the stop, so the opener does
+  // not come straight back on the next load. Any other first event
+  // (repair_started/completed, easy_exit, fresh_result) writes nothing; a
+  // client that abandons before showing anything sends nothing.
+  if (
+    !args.isSelf ||
+    (args.event !== "repair_shown" &&
+      args.event !== "repair_unavailable" &&
+      args.event !== "coach_escalated" &&
+      args.event !== "stopped")
+  ) {
+    return undefined;
+  }
+  const rows = await persistentWindowAttempts(ctx, args.trigger.scholarId, args.now);
+  const plan = await loadPersistentPlan(ctx, rows, args.now);
+  const candidate = plan.candidates.find(
+    (entry) => entry.triggerAttemptId === args.trigger._id && entry.status === "pending",
+  );
+  if (!candidate) return undefined;
+  const { practiceScope } = await resolvePracticeScope(ctx, args.trigger.scholarId);
+  if (
+    !(await servableOpenerCandidate(ctx, [candidate], {
+      runDomains: [candidate.domain],
+      practiceScope,
+    }))
+  ) {
+    return undefined;
+  }
+  return {
+    version: 2,
+    entry: "persistent",
+    triggerNodeKey: args.trigger.nodeKey,
+    triggeredAt: await openerStartedAt(ctx, args),
+  };
+}
+
+/**
+ * When an opener's lifecycle starts. Its first event is usually
+ * `repair_shown`, which the client records just AFTER it served the worked
+ * step, so that step's reveal row is a moment older than this write. A reload
+ * restores only rungs served at or after `triggeredAt`
+ * (`resolvePersistentOpener`), so starting at `now` dropped the very step on
+ * screen and reloaded into a card with no step. Start at that reveal instead,
+ * when it can only be this opener's: on the trigger item, after the trigger
+ * miss, and inside the sitting gap (an earlier sitting's rung on the same
+ * item stays excluded). One indexed read, on `repair_shown` only.
+ */
+async function openerStartedAt(
+  ctx: MutationCtx,
+  args: { trigger: Doc<"practiceAttempts">; event: string; now: number },
+): Promise<number> {
+  if (args.event !== "repair_shown" || !args.trigger.itemId) return args.now;
+  const reveal = await latestHintReveal(ctx, args.trigger.scholarId, args.trigger.itemId);
+  const triggerAt = args.trigger.createdAt ?? args.trigger._creationTime;
+  return reveal &&
+    reveal.createdAt <= args.now &&
+    reveal.createdAt > triggerAt &&
+    args.now - reveal.createdAt <= SPIRAL_GAP_MS
+    ? reveal.createdAt
+    : args.now;
+}
 
 // Recovery items are always served bare, single-slot, into the trigger's own
 // node with no scholar-facing chip beyond the ordinary "new" lane — shared by
@@ -5662,6 +6096,28 @@ export const breakerRecoverySession = authedMutation({
     const isTeacher = requireTeacherOrSelf(ctx.user, args.scholarId);
     if (isTeacher) await requireActiveScholarAccess(ctx, ctx.user, args.scholarId);
     const trigger = await ctx.db.get(args.triggerAttemptId);
+    // An opener whose request can never succeed (its first write was not
+    // recorded, so no lifecycle exists; or its fresh problem is already
+    // graded) says so with `unavailable` instead of throwing: a throw reads as
+    // a failed request, and the card's Try again would throw again forever.
+    // Nothing is written. A step-in always has a lifecycle and keeps its throw.
+    if (
+      trigger &&
+      trigger.scholarId === args.scholarId &&
+      !trigger.correct &&
+      isBreakerCountedAttempt(trigger) &&
+      (!trigger.breakerLifecycle ||
+        (isPersistentEntry(trigger.breakerLifecycle) &&
+          trigger.breakerLifecycle.freshResult !== undefined))
+    ) {
+      return {
+        triggerAttemptId: trigger._id,
+        nodeKey: trigger.breakerLifecycle?.triggerNodeKey ?? trigger.nodeKey,
+        domain: trigger.domain ?? WHOLE_NUMBER_ARITHMETIC_DOMAIN,
+        items: [] as ServedItem[],
+        unavailable: true as const,
+      };
+    }
     if (
       !trigger ||
       trigger.scholarId !== args.scholarId ||
@@ -5677,20 +6133,49 @@ export const breakerRecoverySession = authedMutation({
     }
     const domain = trigger.domain ?? WHOLE_NUMBER_ARITHMETIC_DOMAIN;
     const nodeKey = trigger.breakerLifecycle.triggerNodeKey;
+    const lifecycleAtStart = trigger.breakerLifecycle;
+    // A persistent-skill opener with no fresh problem to give is STOPPED, not
+    // thrown: a throw would leave it pending and practiceSession would open
+    // the same sitting with it again. `unavailable` tells the client to close
+    // the opener and go on into the day's practice.
+    const persistentUnavailable = async () => {
+      if (lifecycleAtStart.stoppedAt === undefined) {
+        await ctx.db.patch(trigger._id, {
+          breakerLifecycle: { ...lifecycleAtStart, stoppedAt: Date.now() },
+        });
+      }
+      return {
+        triggerAttemptId: trigger._id,
+        nodeKey,
+        domain,
+        items: [] as ServedItem[],
+        unavailable: true as const,
+      };
+    };
+    const persistent = isPersistentEntry(lifecycleAtStart);
+    if (persistent && lifecycleAtStart.stoppedAt !== undefined && !lifecycleAtStart.freshItemId) {
+      return await persistentUnavailable();
+    }
 
     const alreadyIssuedItemId = trigger.breakerLifecycle.freshItemId;
     if (alreadyIssuedItemId) {
-      const item = stripRecoveryScaffolds(
-        servedItemFromServable(
-          await resolveServableItem(ctx, alreadyIssuedItemId, domain),
-          false,
-        ),
-      );
+      let issued: ServableItem;
+      try {
+        issued = await resolveServableItem(ctx, alreadyIssuedItemId, domain);
+      } catch (error) {
+        // The pinned fresh problem no longer resolves (deleted or retired).
+        // An opener stops rather than reopening on every load; a step-in
+        // keeps its existing behaviour.
+        if (persistent) return await persistentUnavailable();
+        throw error;
+      }
+      const item = stripRecoveryScaffolds(servedItemFromServable(issued, false));
       return { triggerAttemptId: trigger._id, nodeKey, domain, items: [item] };
     }
 
     const { skills } = await loadDomain(ctx, domain);
     if (!skills.some((skill) => skill.skillKey === nodeKey)) {
+      if (persistent) return await persistentUnavailable();
       throw new Error("Recovery target is unavailable");
     }
     const mastery = await loadMastery(ctx, args.scholarId, domain);
@@ -5723,6 +6208,7 @@ export const breakerRecoverySession = authedMutation({
       !trigger.itemId ||
       canonicalItemIdentity(item.itemId) === canonicalItemIdentity(trigger.itemId)
     ) {
+      if (persistent) return await persistentUnavailable();
       throw new Error("A fresh recovery item is unavailable");
     }
     // Stored variants can carry faded worked steps even without the cold gate.
@@ -5763,7 +6249,10 @@ export const breakerEasyFinishSession = authedMutation({
       trigger.scholarId !== args.scholarId ||
       trigger.correct ||
       !lifecycle ||
-      !isBreakerCountedAttempt(trigger)
+      !isBreakerCountedAttempt(trigger) ||
+      // The opener has no easy way out: after its one fresh problem, right or
+      // wrong, the scholar goes on into the day's practice.
+      isPersistentEntry(lifecycle)
     ) {
       throw new Error("Easy finish is not available for this attempt");
     }
@@ -5846,9 +6335,6 @@ export const breakerEasyFinishSession = authedMutation({
           easyUnavailableAt: now,
         },
       });
-      await ctx.scheduler.runAfter(SPIRAL_GAP_MS, internal.practiceStuckAlert.postOutcome, {
-        triggerAttemptId: trigger._id,
-      });
       return { available: false as const, triggerAttemptId: trigger._id, items: [] as ServedItem[] };
     };
     if (!recovery) return await unavailable();
@@ -5900,14 +6386,27 @@ export const breakerEasyFinishSession = authedMutation({
  * the scholar's own admission both withdraw the same fluency claim, while
  * `selfReportedHelp` preserves the provenance. A wrong prediction/admission is
  * useful learning data, never shame.
+ *
+ * `kind: "guess"` is the scholar saying "That was a lucky guess" instead (an
+ * idea a scholar filed in the Workshop, 2026-11). A guess proves no more than
+ * help does, so it takes the same path — the same withdrawn claim, the same
+ * fresh retry — and only the provenance flag differs (`selfReportedGuess`).
+ * The two are one choice: re-reporting the other kind switches the flag and
+ * changes nothing else, because the first admission already did the rest.
  */
 export const reportHelpUsed = authedMutation({
   args: {
     scholarId: v.id("users"),
     attemptId: v.id("practiceAttempts"),
     seed: v.number(),
+    // Absent from builds older than the lucky-guess pill: they mean help.
+    kind: v.optional(v.union(v.literal("help"), v.literal("guess"))),
   },
   handler: async (ctx, args) => {
+    const provenance =
+      args.kind === "guess"
+        ? { selfReportedGuess: true, selfReportedHelp: undefined }
+        : { selfReportedHelp: true, selfReportedGuess: undefined };
     const isTeacher = requireTeacherOrSelf(ctx.user, args.scholarId);
     if (isTeacher) await requireActiveScholarAccess(ctx, ctx.user, args.scholarId);
     const attempt = await ctx.db.get(args.attemptId);
@@ -5925,14 +6424,17 @@ export const reportHelpUsed = authedMutation({
     ) {
       return { recorded: false, items: [] as ServedItem[] };
     }
-    if (attempt.selfReportedHelp === true) {
+    if (attempt.selfReportedHelp === true || attempt.selfReportedGuess === true) {
+      // Already admitted. Switching between help and guess re-labels the
+      // admission; the demotion, the undo record and the retry stay as they are.
+      await ctx.db.patch(attempt._id, provenance);
       return { recorded: true, items: [] as ServedItem[] };
     }
 
     // Captured before the patch: the admission only "sets" scaffolded when the
     // server hadn't already detected help of its own.
     const scaffoldedSet = attempt.scaffolded !== true;
-    await ctx.db.patch(attempt._id, { selfReportedHelp: true, scaffolded: true });
+    await ctx.db.patch(attempt._id, { ...provenance, scaffolded: true });
     const masteryRow = await ctx.db
       .query("practiceMastery")
       .withIndex("by_scholar_skill", (q) =>
@@ -6014,8 +6516,8 @@ export const reportHelpUsed = authedMutation({
 });
 
 /**
- * Take back a "I did this with help" admission — a mis-tap, not a confession the
- * scholar is stuck with. It rewinds exactly what `reportHelpUsed` recorded
+ * Take back an "I did this with help" or "That was a lucky guess" admission — a
+ * mis-tap, not a confession the scholar is stuck with. It rewinds exactly what `reportHelpUsed` recorded
  * itself changing (`helpAdmissionUndo`) and nothing more, so an undo can never
  * manufacture a fluency claim: a server-detected scaffold stays, and a mastery
  * row that something else has since touched is left alone. An admission written
@@ -6039,7 +6541,7 @@ export const undoHelpUsed = authedMutation({
     if (
       !attempt ||
       attempt.scholarId !== args.scholarId ||
-      attempt.selfReportedHelp !== true ||
+      (attempt.selfReportedHelp !== true && attempt.selfReportedGuess !== true) ||
       createdAt === undefined ||
       createdAt < Date.now() - SELF_REPORTED_HELP_WINDOW_MS
     ) {
@@ -6049,6 +6551,7 @@ export const undoHelpUsed = authedMutation({
     const undo = attempt.helpAdmissionUndo;
     await ctx.db.patch(attempt._id, {
       selfReportedHelp: undefined,
+      selfReportedGuess: undefined,
       helpAdmissionUndo: undefined,
       ...(undo?.scaffoldedSet ? { scaffolded: undefined } : null),
     });
@@ -6079,6 +6582,7 @@ export const scholarCoachContext = internalQuery({
         v.literal("stuck"),
         v.literal("spiral"),
         v.literal("ladder"),
+        v.literal("persistent"),
         v.literal("game"),
       ),
     ),
@@ -6106,6 +6610,33 @@ export const scholarCoachContext = internalQuery({
       skillKey,
       entryMode: args.entryMode,
       now: args.now,
+    });
+  },
+});
+
+/**
+ * Whether `/practice-handoff` may use the persistent-skill framing for this
+ * item: it is the trigger item of the scholar's opener under way (lifecycle
+ * written, no fresh result, not stopped). One bounded indexed read.
+ */
+export const persistentHandoffAllowed = internalQuery({
+  args: { scholarId: v.id("users"), itemId: v.string() },
+  returns: v.boolean(),
+  handler: async (ctx, args) => {
+    const rows = await ctx.db
+      .query("practiceAttempts")
+      .withIndex("by_scholar_item_createdAt", (q) =>
+        q.eq("scholarId", args.scholarId).eq("itemId", args.itemId),
+      )
+      .order("desc")
+      .take(10);
+    return rows.some((row) => {
+      const lifecycle = row.breakerLifecycle;
+      return (
+        isPersistentEntry(lifecycle) &&
+        lifecycle!.freshResult === undefined &&
+        lifecycle!.stoppedAt === undefined
+      );
     });
   },
 });
@@ -6366,7 +6897,8 @@ export const serveHintStep = authedMutation({
  * (convex/lib/practice/workedStepGen.ts). Otherwise it's null and the surface
  * degrades to reveal-only (show `answer`) — a template family with no steps, a
  * manipulative, a one-step item, etc. `answer` is the value the client checks the
- * one blank against and/or reveals; null only for a manipulative (no answer string).
+ * one blank against and/or reveals; null for a manipulative whose answer is a
+ * board state (a question-first board or a dice prediction does reveal one).
  *
  * `hint` is the TIER-2 rung of the ladder a stuck scholar walks down: the SAME
  * move the blanked step performs, set up with its operands but left unevaluated
@@ -6410,16 +6942,16 @@ export const teachingStep = authedQuery({
       };
     }
 
-    // The reveal string for this item (server truth), or undefined for a
-    // manipulative (no answer to show). Reused from the shared grade dispatcher.
-    // A question-first manipulative (a distribute board asking "What is
-    // 6 × 13?") DOES have one number to reveal — the product — and its blank is
-    // checked as an integer, not as an opaque board state.
-    const manipQuestion = manipulativeQuestionOf(item);
-    const answer = manipQuestion
-      ? String(manipQuestion.value)
+    // The reveal string for this item (server truth), from the shared grade
+    // dispatcher; it is undefined for every manipulative. A manipulative with
+    // one answer DOES have something to reveal: a
+    // question-first board (a distribute board asking "What is 6 × 13?") its
+    // product, a dice prediction its count or probability ("5/6").
+    const manipReveal = manipulativeRevealOf(item);
+    const answer = manipReveal
+      ? manipReveal.answer
       : (gradeSubmission(item, { kind: "dontKnow" }, PLACEMENT_POLICY).revealedAnswer ?? null);
-    const revealAnswerType = manipQuestion ? ("integer" as const) : answerType;
+    const revealAnswerType = manipReveal ? manipReveal.answerType : answerType;
 
     // A single-blank teaching step needs ≥2 worked steps. Both a stored item's
     // authored steps AND a template family's deterministically-generated steps
@@ -6450,7 +6982,7 @@ export const teachingStep = authedQuery({
     // representation the real grader requires (a "simplest form" item rejects
     // 12/15 even though it equals 4/5). Not a secret: the stem says it.
     const answerForm =
-      !manipQuestion && item.kind === "template" ? (item.verifier.requiredForm ?? null) : null;
+      !manipReveal && item.kind === "template" ? (item.verifier.requiredForm ?? null) : null;
     return { steps, answer, answerType: revealAnswerType, hint, answerForm };
   },
 });
@@ -6853,9 +7385,8 @@ export const submitAnswer = authedMutation({
     elapsedMs: v.optional(v.number()),
     // "I haven't learned this yet" (placement v2, drill parity). An honest
     // don't-know is recorded as a MISS for spaced-repetition (it IS a miss — the
-    // scholar can't do it yet), but it's flagged distinctly: NO error-pattern
-    // classification (a blank isn't a buggy algorithm) and — like every drill
-    // miss — the answer is NOT revealed (drills keep withholding). Supportive
+    // scholar can't do it yet), but it's flagged distinctly and — like every
+    // drill miss — the answer is NOT revealed (drills keep withholding). Supportive
     // copy lives on the surface.
     dontKnow: v.optional(v.boolean()),
     breakerTriggerAttemptId: v.optional(v.id("practiceAttempts")),
@@ -7006,6 +7537,10 @@ export const submitAnswer = authedMutation({
       throw new Error("Breaker submission cannot be both fresh and easy");
     }
     let breakerFreshTrigger: Doc<"practiceAttempts"> | undefined;
+    // The answer is to an episode's pinned fresh problem, linked or not. That
+    // problem is always served bare (`stripRecoveryScaffolds` in
+    // `breakerRecoverySession`), so neither scaffold inference below applies.
+    let breakerFreshServedBare = false;
     let breakerEasyTrigger: Doc<"practiceAttempts"> | undefined;
     if (args.breakerTriggerAttemptId) {
       const trigger = await ctx.db.get(args.breakerTriggerAttemptId);
@@ -7019,9 +7554,6 @@ export const submitAnswer = authedMutation({
         trigger.scholarId !== args.scholarId ||
         !lifecycle ||
         !isBreakerCountedAttempt(trigger) ||
-        lifecycle.easyExitedAt !== undefined ||
-        lifecycle.stoppedAt !== undefined ||
-        lifecycle.freshResult !== undefined ||
         lifecycle.freshItemId !== args.itemId ||
         supportAt === Number.NEGATIVE_INFINITY ||
         item.skillKey !== lifecycle.triggerNodeKey ||
@@ -7031,7 +7563,22 @@ export const submitAnswer = authedMutation({
       ) {
         throw new Error("Breaker recovery context is invalid");
       }
-      breakerFreshTrigger = trigger;
+      // Checked above: this is the episode's own fresh problem.
+      breakerFreshServedBare = true;
+      // A valid answer for an episode that has since moved on (stopped, an
+      // easy exit, or this fresh problem already graded, say from another
+      // device) may be an outbox REPLAY, and a throw there blocks every later
+      // answer queued on the device behind it, for good. Record it as an
+      // ordinary attempt with no breaker link instead.
+      if (
+        lifecycle.easyExitedAt !== undefined ||
+        lifecycle.stoppedAt !== undefined ||
+        lifecycle.freshResult !== undefined
+      ) {
+        console.log("submitAnswer: fresh answer for an ended breaker episode, recorded without its link");
+      } else {
+        breakerFreshTrigger = trigger;
+      }
     }
     if (args.breakerEasyTriggerAttemptId) {
       const trigger = await ctx.db.get(args.breakerEasyTriggerAttemptId);
@@ -7041,21 +7588,28 @@ export const submitAnswer = authedMutation({
         trigger.scholarId !== args.scholarId ||
         !lifecycle ||
         !isBreakerCountedAttempt(trigger) ||
-        lifecycle.stoppedAt !== undefined ||
-        lifecycle.freshResult?.correct === true ||
         lifecycle.easyItemId !== args.itemId ||
         (lifecycle.easyDomain ?? WHOLE_NUMBER_ARITHMETIC_DOMAIN) !== item.domain ||
-        (trigger.breaker?.recovery !== undefined &&
-          trigger.breaker.recovery !== "none") ||
         (trigger.itemId &&
           canonicalItemIdentity(trigger.itemId) ===
             canonicalItemIdentity(args.itemId))
       ) {
         throw new Error("Breaker easy-finish context is invalid");
       }
-      breakerEasyTrigger = trigger;
+      // As for the fresh answer above: a valid easy-finish answer for an
+      // episode that has since ended (stopped, recovered, or its outcome
+      // recorded) is an ordinary attempt, never a throw that blocks the
+      // device's outbox.
+      if (
+        lifecycle.stoppedAt !== undefined ||
+        lifecycle.freshResult?.correct === true ||
+        (trigger.breaker?.recovery !== undefined && trigger.breaker.recovery !== "none")
+      ) {
+        console.log("submitAnswer: easy answer for an ended breaker episode, recorded without its link");
+      } else {
+        breakerEasyTrigger = trigger;
+      }
     }
-    const verifiedBreakerRecovery = breakerFreshTrigger !== undefined;
 
     // A DIALOGUE stretch item has no typed answer — it's graded by the rubric
     // judge on /practice-dialogue, never here (fail loud, not wrong).
@@ -7131,7 +7685,7 @@ export const submitAnswer = authedMutation({
     // writes `practiceHintReveals`) needs a write from a query.
     const workedStepCount = item.prompt.workedSteps?.length ?? 0;
     let forceTeaching = false;
-    if (workedStepCount >= 2 && !verifiedBreakerRecovery) {
+    if (workedStepCount >= 2 && !breakerFreshServedBare) {
       // The node's own domain/strand (the strand instruction key needs both);
       // `item.domain` falls back to the resolver's default for a template.
       const node = await ctx.db
@@ -7155,7 +7709,7 @@ export const submitAnswer = authedMutation({
 
     let scaffolded = false;
     if (
-      !verifiedBreakerRecovery &&
+      !breakerFreshServedBare &&
       item.kind === "stored" &&
       item.prompt.workedSteps &&
       item.prompt.workedSteps.length > 0
@@ -7172,7 +7726,7 @@ export const submitAnswer = authedMutation({
       );
       const revealedCount = item.prompt.workedSteps.length - clamped;
       scaffolded = revealedCount > 0;
-    } else if (!verifiedBreakerRecovery && forceTeaching && item.kind === "template") {
+    } else if (!breakerFreshServedBare && forceTeaching && item.kind === "template") {
       // Templates carry deterministic steps that serving normally drops; the
       // cold post-pass in serveItems attaches them at level 1, so ≥2 steps means
       // the scholar finished a completion problem here too.
@@ -7307,11 +7861,6 @@ export const submitAnswer = authedMutation({
             },
           },
         });
-        await ctx.scheduler.runAfter(
-          grade.correct ? 0 : SPIRAL_GAP_MS,
-          internal.practiceStuckAlert.postOutcome,
-          { triggerAttemptId: breakerFreshTrigger._id },
-        );
       }
       if (breakerEasyTrigger?.breakerLifecycle) {
         const lifecycle = breakerEasyTrigger.breakerLifecycle;
@@ -7337,11 +7886,6 @@ export const submitAnswer = authedMutation({
                 : recovery,
           },
         });
-        await ctx.scheduler.runAfter(
-          0,
-          internal.practiceStuckAlert.postOutcome,
-          { triggerAttemptId: breakerEasyTrigger._id },
-        );
       }
     };
 
@@ -7349,7 +7893,7 @@ export const submitAnswer = authedMutation({
     // reset, no upward negative evidence — missing here is the design target
     // (~60–70% first-try success), not a retention signal. The attempt is still
     // logged (lane "stretch") for telemetry, predictions still pair with the
-    // outcome, and the Ashlock classifier still runs (teacher-only channel).
+    // outcome.
     if (isStretch && !grade.correct) {
       const existing = await ctx.db
         .query("practiceMastery")
@@ -7411,24 +7955,6 @@ export const submitAnswer = authedMutation({
           source: "practice",
           createdAt: now,
         });
-      }
-      if (grade.shouldClassifyError) {
-        const pattern = classifyError({
-          skillKey: item.skillKey,
-          stem: grade.stem,
-          learnerAnswer: args.answer,
-          correctAnswer: grade.correctAnswer,
-        });
-        if (pattern) {
-          await ctx.db.insert("practiceErrorEvents", {
-            scholarId: args.scholarId,
-            nodeKey: item.skillKey,
-            domain: item.domain,
-            pattern,
-            itemId: args.itemId,
-            createdAt: now,
-          });
-        }
       }
       const repetition = existing?.repetition ?? 0;
       const result = {
@@ -7508,90 +8034,24 @@ export const submitAnswer = authedMutation({
           skillKey: item.skillKey,
           now: Date.now(),
         });
-    const backOff =
+    // After a counted miss, ask whether an adult should come over
+    // (practiceComeOver.ts decides whether this miss is one to ask after:
+    // three in a row in the sitting, then every later miss, until a yes).
+    // Scheduled, so this answer never waits on the model. It replaced the
+    // three-miss note (`practice_stuck`, retired 2026-12-10). The step-in
+    // stopped opening on 2026-11-22; one that opened before keeps running on
+    // its own trigger row until it ends or its sitting gap expires it.
+    if (
       !isTeacher &&
       !args.suppressBreaker &&
       !args.replay &&
       !grade.correct &&
-      (rec.lane === "review" ||
-        rec.lane === "frontier" ||
-        rec.lane === "confirmation")
-        ? await spiralBackOff(ctx, args.scholarId, Date.now())
-        : undefined;
-    let breakerRecovery: SubmitAnswerResult["breakerRecovery"];
-    if (backOff?.repair) {
-      let initialRepair: ServedHintStep | undefined;
-      if (args.prepareBreakerRepair && !backOff.reattached) {
-        initialRepair = await serveHintStepCore(ctx, {
-          scholarId: args.scholarId,
-          itemId: args.itemId,
-          workedSteps: item.prompt.workedSteps,
-        });
-        const trigger = await ctx.db.get(backOff.repair.triggerAttemptId);
-        if (trigger?.breakerLifecycle) {
-          await ctx.db.patch(trigger._id, {
-            breakerLifecycle: {
-              ...trigger.breakerLifecycle,
-              ...(initialRepair.rung
-                ? {
-                    repairShownAt: trigger.breakerLifecycle.repairShownAt ?? Date.now(),
-                    repairRungKind: initialRepair.rung.kind,
-                  }
-                : { repairUnavailableAt: Date.now() }),
-            },
-          });
-        }
-      }
-      breakerRecovery = {
-        ...backOff.repair,
-        ...(initialRepair ? { initialRepair } : {}),
-      };
-    }
-
-    // Stuck-in-practice alert: the spiral breaker just tripped (≥3 consecutive
-    // misses across items in a short window — the deterministic "stuck in math"
-    // signal). The breaker STILL fires for the child on every qualifying streak
-    // and offers the same easy-win back-off. The Slack alert is the staff-facing
-    // SUBSET where at least one pinned miss has both a submitted and expected
-    // answer — something a teacher can actually inspect. Production backtest
-    // calibration (2026-08-19): 0/14 historical alerts involved review, 11/14
-    // were entirely frontier, 9/14 had zero diagnosable wrong answers, 7/14 were
-    // all manipulative-state misses, 2/14 were all don't-knows, and one scholar
-    // received 5 alerts in one morning. All-don't-know episodes schedule the
-    // mutually-exclusive calm "not yet taught" info alert; other
-    // non-diagnosable episodes remain suppressed and cannot consume either
-    // per-sitting dedup window. The scheduled composer gathers the shared pinned
-    // evidence without blocking this submission.
-    //
-    // Fire ONLY on the threshold CROSSING (missStreak === SPIRAL_MISS_THRESHOLD),
-    // not on every miss past it. The breaker resets its consecutive-miss count on
-    // any correct answer, so the crossing is a natural, state-free episode
-    // boundary: one alert per distinct spiral (a 4th/5th miss reads as 4/5 and is
-    // skipped; a genuinely new spiral after a recovery crosses 3 again). Distinct
-    // diagnosable episodes are coalesced to one staff alert per 30-minute sitting,
-    // and there is still no re-alert mid-episode.
-    //
-    // Only fires for a real scholar (backOff gates on !isTeacher) and never on a
-    // grade-only retry (those return above, before recordAttemptCore). Replay
-    // submissions never reach this path because they do not evaluate backOff.
-    if (
-      backOff?.repair &&
-      backOff.missStreak === SPIRAL_MISS_THRESHOLD &&
-      (shouldAlertOnStuckEpisode(backOff.streakAttempts) ||
-        isAllDontKnowStreak(backOff.streakAttempts))
+      (rec.lane === "review" || rec.lane === "frontier" || rec.lane === "confirmation")
     ) {
-      await ctx.scheduler.runAfter(
-        PRACTICE_ALERT_COMPOSE_DELAY_MS,
-        internal.practiceStuckAlert.compose,
-        {
-          scholarId: args.scholarId,
-          triggerAttemptId: backOff.repair.triggerAttemptId,
-          missStreak: backOff.missStreak,
-          attemptIds: backOff.streakAttemptIds,
-          fallbackSkillLabel: item.skillLabel,
-          allDontKnow: isAllDontKnowStreak(backOff.streakAttempts),
-        },
-      );
+      await ctx.scheduler.runAfter(0, internal.practiceComeOver.ask, {
+        scholarId: args.scholarId,
+        attemptId: rec.attemptId,
+      });
     }
 
     // A stretch SUCCESS is depth evidence: the scholar-earnable input to the
@@ -7624,31 +8084,6 @@ export const submitAnswer = authedMutation({
       });
     }
 
-    // C3 (§7): on a RECORDED miss, classify the wrong answer against the
-    // buggy-algorithm patterns and log a practiceErrorEvents row when one
-    // matches. This is the observer-channel signal behind the teacher-only
-    // misconception flag — NOT a write to the authored record. Best-effort:
-    // an unclassifiable miss (a slip, a typo, a stem the parser can't read)
-    // logs nothing. The policy gates this to non-manipulative, non-dontKnow
-    // misses; record:false handoff retries return above, so never reach here.
-    if (grade.shouldClassifyError) {
-      const pattern = classifyError({
-        skillKey: item.skillKey,
-        stem: grade.stem,
-        learnerAnswer: args.answer,
-        correctAnswer: grade.correctAnswer,
-      });
-      if (pattern) {
-        await ctx.db.insert("practiceErrorEvents", {
-          scholarId: args.scholarId,
-          nodeKey: item.skillKey,
-          domain: item.domain,
-          pattern,
-          itemId: args.itemId,
-          createdAt: Date.now(),
-        });
-      }
-    }
     const result = {
       correct: grade.correct,
       // The recorded attempt's id — the handle the client needs to own up
@@ -7676,21 +8111,9 @@ export const submitAnswer = authedMutation({
               grade.correct && !scaffolded && !grade.isDontKnow,
           }
         : {}),
-      ...(breakerRecovery ? { breakerRecovery } : {}),
-      ...(backOff
-        ? {
-            backOff: {
-              missStreak: backOff.missStreak,
-              reattached: backOff.reattached,
-              ...(backOff.recoverySkillKey
-                ? { recoverySkillKey: backOff.recoverySkillKey }
-                : {}),
-              ...(backOff.recoveryDomain
-                ? { recoveryDomain: backOff.recoveryDomain }
-                : {}),
-            },
-          }
-        : {}),
+      // `backOff` and `breakerRecovery` are never sent any more: both web and
+      // iPad open a step-in only when `backOff` is present, so builds already
+      // on the fleet simply carry on with ordinary practice.
     } as SubmitAnswerResult;
     if (clientEventId) {
       await ctx.db.patch(rec.attemptId, { submissionResult: JSON.stringify(result) });
@@ -7699,38 +8122,9 @@ export const submitAnswer = authedMutation({
   },
 });
 
-/**
- * Open practice-derived error patterns for one node (Wave C, "C3" — §7).
- * TEACHER-ONLY detail behind the node drawer's "Practice pattern" card, mirroring
- * openMisconceptionsForNode's redaction: a scholar viewing their own map gets an
- * empty list (never throws for self), an unrelated caller is rejected upstream.
- * A pattern is returned only while it's currently OPEN (≥3 of the same in the
- * trailing 14 days); the flag auto-clears once the errors stop.
- */
-export const practiceErrorFlagsForNode = authedQuery({
-  args: { scholarId: v.id("users"), nodeKey: v.string() },
-  handler: async (ctx, args) => {
-    const isTeacher = requireTeacherOrSelf(ctx.user, args.scholarId);
-    if (!isTeacher) return { patterns: [] as OpenErrorPattern[] };
-    await requireActiveScholarAccess(ctx, ctx.user, args.scholarId);
-
-    // t11-ok: a 14-day flag window in a teacher drawer; minutes of lag can't
-    // matter, and a new classified miss re-runs it.
-    const now = Date.now();
-    const [flag] = await openPracticeFlags(
-      ctx,
-      args.scholarId,
-      { nodeKey: args.nodeKey },
-      now,
-    );
-    return { patterns: flag?.patterns ?? [] };
-  },
-});
-
 /** One retained MISS: whatever's renderable from a graded miss on this node —
- *  a snapshot of the problem + what was submitted/expected, the scratchpad
- *  working if one was captured, and the classified error-pattern phrasing if
- *  one was recognized. Teacher/analytics-only. */
+ *  a snapshot of the problem + what was submitted/expected, and the scratchpad
+ *  working if one was captured. Teacher/analytics-only. */
 type RecentMiss = {
   nodeKey: string;
   at: number;
@@ -7738,7 +8132,6 @@ type RecentMiss = {
   answerText?: string;
   expectedAnswer?: string;
   workImageUrl?: string;
-  errorPattern?: string;
 };
 /**
  * How many of the node's recent attempts to look through for a renderable
@@ -7749,10 +8142,6 @@ type RecentMiss = {
  */
 const RECENT_MISS_SCAN = 60;
 const RECENT_MISS_LIMIT = 3;
-/** Both a `practiceAttempts` row and its (optional) `practiceErrorEvents` row
- *  are written by the same grading call, so a short join tolerance is enough
- *  to pair them by `itemId` + nearest `createdAt` without a direct FK. */
-const ERROR_EVENT_JOIN_TOLERANCE_MS = 60_000;
 
 /**
  * Keep only the newest miss per item, so a scholar who retries the same
@@ -7777,27 +8166,6 @@ function dedupeByItem<T extends { itemId?: string; _id: string }>(rows: T[]): T[
   return deduped;
 }
 
-/** Attach classified error-pattern phrasing (if any) to each miss row, joining
- *  `practiceErrorEvents` by `itemId` + nearest `createdAt` — there's no direct
- *  FK between the two tables, so this reuses the same phrasing table the
- *  aggregate node-drawer flag already shows, just at per-instance grain. */
-function attachErrorPatterns<T extends { itemId?: string; createdAt?: number; _creationTime: number }>(
-  rows: T[],
-  events: Array<{ itemId: string; pattern: string; createdAt: number }>,
-): Map<T, string> {
-  const result = new Map<T, string>();
-  for (const row of rows) {
-    if (!row.itemId) continue;
-    const at = row.createdAt ?? row._creationTime;
-    const matched = events
-      .filter((e) => e.itemId === row.itemId && Math.abs(e.createdAt - at) <= ERROR_EVENT_JOIN_TOLERANCE_MS)
-      .sort((a, b) => Math.abs(a.createdAt - at) - Math.abs(b.createdAt - at))[0];
-    const phrasing = matched ? PATTERN_PHRASING[matched.pattern as ErrorPattern] : undefined;
-    if (phrasing) result.set(row, phrasing);
-  }
-  return result;
-}
-
 /**
  * Attach the scholar's own working (a cropped Scratchpad PNG) to their most
  * recent attempt on `itemId`.
@@ -7808,12 +8176,9 @@ function attachErrorPatterns<T extends { itemId?: string; createdAt?: number; _c
  * `recordAttempt`: the capture is asynchronous (render → encode → upload) and
  * must never delay, block or fail the scholar's feedback card.
  *
- * Why this exists at all: `practiceErrorEvents` (right above) is the channel
- * that is supposed to carry "where they went wrong", but it is derived from the
- * ANSWER — it stays silent on any miss the classifier can't read, and it encodes
- * a buggy-algorithm PATTERN, never HOW FAR the scholar got. The working is the
- * only record of the difference between "set it up right and slipped at step 3"
- * and "never got started".
+ * Why this exists at all: the attempt row keeps the ANSWER, never HOW FAR the
+ * scholar got. The working is the only record of the difference between "set
+ * it up right and slipped at step 3" and "never got started".
  *
  * Best-effort by contract: no matching attempt (a `record: false` retry, a stale
  * item) is a silent no-op, never an error the scholar could see.
@@ -7875,14 +8240,14 @@ export const attachAttemptWork = authedMutation({
 });
 
 /**
- * The scholar's recent MISSES on one node — teacher-only, same redaction as
- * `practiceErrorFlagsForNode` above (a scholar reading their own map gets an
- * empty list rather than a throw; a parent never gets here).
+ * The scholar's recent MISSES on one node — teacher-only (a scholar reading
+ * their own map gets an empty list rather than a throw; a parent never gets
+ * here).
  *
  * Renders whatever a miss actually carries: the snapshotted stem + expected
  * answer (Option 2 — see `practiceAttempts.stemSnapshot` doc comment), what the
- * scholar typed (`answerText`), the classified error-pattern phrasing if one was
- * recognized, and the retained scratchpad working if one was captured. A miss
+ * scholar typed (`answerText`), and the retained scratchpad working if one was
+ * captured. A miss
  * with nothing renderable (a legacy pre-snapshot row, or a stretch-dialogue
  * miss — which has no discrete stem) is silently omitted; no special-casing
  * needed. This subsumes the old `recentWorkForNode` (image-only) — same query,
@@ -7914,14 +8279,6 @@ export const recentMissesForNode = authedQuery({
     const candidates = dedupeByItem(renderable).slice(0, RECENT_MISS_LIMIT);
     if (candidates.length === 0) return { misses: [] as RecentMiss[] };
 
-    const events = await ctx.db
-      .query("practiceErrorEvents")
-      .withIndex("by_scholar_node", (q) =>
-        q.eq("scholarId", args.scholarId).eq("nodeKey", args.nodeKey),
-      )
-      .collect();
-    const patternByRow = attachErrorPatterns(candidates, events);
-
     const misses: RecentMiss[] = [];
     for (const row of candidates) {
       const workImageUrl = row.workImageId ? (await ctx.storage.getUrl(row.workImageId)) ?? undefined : undefined;
@@ -7932,7 +8289,6 @@ export const recentMissesForNode = authedQuery({
         ...(row.answerText ? { answerText: row.answerText } : {}),
         ...(row.expectedAnswer ? { expectedAnswer: row.expectedAnswer } : {}),
         ...(workImageUrl ? { workImageUrl } : {}),
-        ...(patternByRow.has(row) ? { errorPattern: patternByRow.get(row)! } : {}),
       });
     }
     return { misses };
@@ -7972,8 +8328,7 @@ const RECENT_DONT_KNOW_LIMIT = 3;
  * these rows, so one attempt renders in exactly one place.
  *
  * Reads the same `by_scholar_node_createdAt` index `recentMissesForNode` uses,
- * scoped to one (scholar, node) — a bounded index range, not a table scan (the
- * same shape `practiceErrorFlagsForNode` collects for its aggregate flag).
+ * scoped to one (scholar, node) — a bounded index range, not a table scan.
  */
 export const dontKnowsForNode = authedQuery({
   args: { scholarId: v.id("users"), nodeKey: v.string() },
@@ -8060,28 +8415,6 @@ export const recentAttemptsForDomain = teacherQuery({
       ).flatMap((n) => (n ? [[n.nodeKey, n.label] as const] : [])),
     );
 
-    const misses = attemptPage.page.filter((attempt) => !attempt.correct);
-    const missTimes = misses.map((attempt) => attempt.createdAt ?? attempt._creationTime);
-    const events =
-      missTimes.length === 0
-        ? []
-        : await ctx.db
-            .query("practiceErrorEvents")
-            .withIndex("by_scholar_domain_createdAt", (q) =>
-              q
-                .eq("scholarId", args.scholarId)
-                .eq("domain", args.domain)
-                .gte("createdAt", Math.min(...missTimes) - ERROR_EVENT_JOIN_TOLERANCE_MS)
-                .lte("createdAt", Math.max(...missTimes) + ERROR_EVENT_JOIN_TOLERANCE_MS),
-            )
-            .collect();
-    // Misses only: the itemId+time join would otherwise pin a buggy-algorithm
-    // diagnosis onto the CORRECT retry that follows a recorded miss.
-    const patternByAttempt = attachErrorPatterns(
-      misses,
-      events,
-    );
-
     const page = await Promise.all(attemptPage.page.map(async (attempt) => {
       const workImageUrl = attempt.workImageId
         ? (await ctx.storage.getUrl(attempt.workImageId)) ?? undefined
@@ -8116,75 +8449,10 @@ export const recentAttemptsForDomain = teacherQuery({
         ...(attempt.retry ? { retry: true as const } : {}),
         ...(attempt.lane ? { lane: attempt.lane } : {}),
         ...(workImageUrl ? { workImageUrl } : {}),
-        ...(patternByAttempt.has(attempt)
-          ? { errorPattern: patternByAttempt.get(attempt)! }
-          : {}),
       };
     }));
 
     return { ...attemptPage, page };
-  },
-});
-
-/**
- * The auto-remediation target queued for THIS node (§5) — teacher-facing only.
- *
- * Returns `{ skillKey, label }` for the prerequisite the engine is auto-serving
- * because this node is the scholar's most-recently-flagged node, or `null` when
- * nothing is queued (not a teacher, this node isn't the current flag winner, or
- * no eligible prereq). Scholars never see this — the
- * word never reaches a scholar surface.
- */
-export const autoRemediationTargetForNode = authedQuery({
-  args: { scholarId: v.id("users"), nodeKey: v.string() },
-  handler: async (ctx, args) => {
-    const isTeacher = requireTeacherOrSelf(ctx.user, args.scholarId);
-    if (!isTeacher) return null;
-    await requireActiveScholarAccess(ctx, ctx.user, args.scholarId);
-
-    const node = await ctx.db
-      .query("knowledgeNodes")
-      .withIndex("by_nodeKey", (q) => q.eq("nodeKey", args.nodeKey))
-      .unique();
-    if (!node) return null;
-    const domain = node.domain;
-    const { practiceScope } = await resolvePracticeScope(ctx, args.scholarId);
-    if (!practiceScopeAllowsNode(practiceScope, node.domain, node.strand)) {
-      return null;
-    }
-
-    const { skills, edges } = scopeLoadedDomain(
-      practiceScope,
-      domain,
-      await loadDomain(ctx, domain),
-    );
-    const mastery = await loadMastery(ctx, args.scholarId, domain);
-
-    // t11-ok: a teacher drawer reading a 14-day flag window and days-scale
-    // retention; new misses and attempts re-run it, so hours of lag are moot.
-    const now = Date.now();
-    const [currentFlag] = await openPracticeFlags(
-      ctx,
-      args.scholarId,
-      { domain },
-      now,
-    );
-    // Only surface on the node that actually owns the current flag.
-    if (currentFlag?.nodeKey !== args.nodeKey) return null;
-
-    const target = pickRemediationTarget(
-      args.nodeKey,
-      edges,
-      (k) => {
-        const row = mastery.get(k);
-        return row ? stateFromRow(row) : undefined;
-      },
-      now,
-    );
-    if (target === null) return null;
-
-    const labelOf = new Map(skills.map((s) => [s.skillKey, s.label]));
-    return { skillKey: target, label: labelOf.get(target) ?? target };
   },
 });
 
@@ -12076,14 +12344,50 @@ export const submitReprobe = authedMutation({
     // provisional: source "reprobe" ∉ DEMONSTRATED_SOURCES, so these read as
     // "advanced, unconfirmed" until practiced; the short leash self-corrects.
     const newlyCredited = front.creditedKeys.slice(oldFloor);
+    const directlyPassed = new Set(
+      outcomes.filter((o) => o.kind === "correct").map((o) => o.nodeKey),
+    );
+    // Record each probe she answered correctly as an attempt. Without a row, a
+    // skill she showed here is indistinguishable from credit inferred below
+    // it, and one "haven't learned this yet" tap could remove it. Lane
+    // "reprobe" is outside the step-in's counted lanes and moves no mastery.
+    const recorded = new Set<string>();
+    for (const a of args.answers) {
+      const probe = buildTemplateServable(a.itemId, null, "");
+      if (!probe || !directlyPassed.has(probe.skillKey) || recorded.has(probe.skillKey)) continue;
+      recorded.add(probe.skillKey);
+      await ctx.db.insert("practiceAttempts", {
+        scholarId: args.scholarId,
+        nodeKey: probe.skillKey,
+        itemId: a.itemId,
+        correct: true,
+        domain,
+        strand: nodeByKey.get(probe.skillKey)?.strand,
+        lane: "reprobe",
+        breakerEligible: false,
+        repetitionBefore: mastery.get(probe.skillKey)?.repetition ?? 0,
+        source: REPROBE_SOURCE,
+        createdAt: now,
+      });
+    }
     for (const key of newlyCredited) {
       const existing = mastery.get(key);
       // A dropped credit ("haven't learned this yet") can open a hole below
       // rows the scholar already holds, pulling the floor under them. Leave
       // those alone: the wholesale write below would downgrade earned credit.
       // Clearing a higher node still supersedes their earlier misses.
+      // A row she answered correctly in THIS re-probe keeps its reps and
+      // source but gets a fresh review clock, as it did before: passing the
+      // probe must not leave the skill still overdue.
       if (existing && accessProven(existing)) {
-        if (existing.missStreak) await ctx.db.patch(existing._id, { missStreak: 0, updatedAt: now });
+        const passedHere = directlyPassed.has(key);
+        if (existing.missStreak || passedHere) {
+          await ctx.db.patch(existing._id, {
+            missStreak: 0,
+            ...(passedHere ? { lastPracticedAt: now } : {}),
+            updatedAt: now,
+          });
+        }
         continue;
       }
       const rowFields = {
@@ -12128,6 +12432,9 @@ export const submitReprobe = authedMutation({
       const shouldBe = frontier.has(row.skillKey);
       if (row.frontier !== shouldBe) await ctx.db.patch(row._id, { frontier: shouldBe });
     }
+
+    // Credit here can unlock a dependent in another domain (see the helper).
+    await refreshForeignFrontierFlags(ctx, args.scholarId, domain, newlyCredited);
 
     return { moved: newlyCredited.length > 0, creditedKeys: newlyCredited, frontierKey: front.frontierKey };
   },

@@ -8,6 +8,7 @@ import { describe, expect, test } from "vitest";
 import schema from "../schema";
 import { api } from "../_generated/api";
 import type { Id } from "../_generated/dataModel";
+import { filterRowsForTab } from "../../shared/scholarHomeNow";
 import {
   seedScholarInInstitution,
   seedStaffWithMembership,
@@ -359,5 +360,84 @@ describe("archive boundaries", () => {
     await expect(
       asOther.mutation(api.sessions.unarchive, { id: w.chatId }),
     ).rejects.toThrow(/Forbidden/);
+  });
+});
+
+describe("a sent app stays under Apps (sending changes no rules)", () => {
+  async function markSent(t: T, w: Awaited<ReturnType<typeof seedWorld>>) {
+    await t.run(async (ctx) => {
+      await ctx.db.insert("activityCompletions", {
+        scholarId: w.scholarId,
+        activityId: w.activityId,
+        unitId: w.unitId,
+        assignmentId: w.assignmentId,
+        sessionId: w.assignedAppId,
+        completedAt: Date.now(),
+      });
+      await ctx.db.patch(w.assignedAppId, { activityCompletedAt: Date.now() });
+    });
+  }
+
+  test("a sent app leaves the homework list, shows on Apps, and is not in Archived", async () => {
+    const t = convexTest(schema, modules);
+    const w = await seedWorld(t);
+    await markSent(t, w);
+    const asScholar = await asUser(t, w.scholarId);
+
+    const plate = await asScholar.query(api.scholarPlate.activeForMe, {
+      includeWebActivities: true,
+    });
+    const row = plate.rows.find((r) => r.sessionId === w.assignedAppId);
+    expect(row).toMatchObject({
+      isApp: true,
+      appSent: true,
+      origin: "homework",
+      isReopenedComplete: true,
+    });
+    const onTab = (tab: string) =>
+      filterRowsForTab(plate.rows, tab).some(
+        (r) => r.sessionId === w.assignedAppId,
+      );
+    expect(onTab("apps")).toBe(true);
+    for (const tab of ["now", "subject:Science", "other", "quests", "prep"]) {
+      expect(onTab(tab)).toBe(false);
+    }
+
+    const finished = await asScholar.query(api.sessions.finishedForScholar, {});
+    expect(finished.some((r) => r._id === w.assignedAppId)).toBe(false);
+  });
+
+  test("a sent app the scholar archived stays archived", async () => {
+    const t = convexTest(schema, modules);
+    const w = await seedWorld(t);
+    await markSent(t, w);
+    const asScholar = await asUser(t, w.scholarId);
+    await asScholar.mutation(api.sessions.archive, { id: w.assignedAppId });
+
+    const plate = await asScholar.query(api.scholarPlate.activeForMe, {
+      includeWebActivities: true,
+    });
+    expect(plate.rows.some((r) => r.sessionId === w.assignedAppId)).toBe(false);
+    const finished = await asScholar.query(api.sessions.finishedForScholar, {});
+    expect(finished.find((r) => r._id === w.assignedAppId)).toMatchObject({
+      finishedKind: "archived",
+    });
+  });
+
+  test("finished work that is not an app activity still files under Archived as Completed", async () => {
+    const t = convexTest(schema, modules);
+    const w = await seedWorld(t);
+    await t.run((ctx) => ctx.db.patch(w.activityId, { kind: "online" }));
+    await markSent(t, w);
+    const asScholar = await asUser(t, w.scholarId);
+
+    const plate = await asScholar.query(api.scholarPlate.activeForMe, {
+      includeWebActivities: true,
+    });
+    expect(plate.rows.some((r) => r.sessionId === w.assignedAppId)).toBe(false);
+    const finished = await asScholar.query(api.sessions.finishedForScholar, {});
+    expect(finished.find((r) => r._id === w.assignedAppId)).toMatchObject({
+      finishedKind: "completed",
+    });
   });
 });

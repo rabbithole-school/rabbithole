@@ -4,9 +4,11 @@ import {
   levelDelta,
   AT_GRADE_DELTA_CEILING,
   AT_GRADE_DELTA_FLOOR,
+  PACE_BANDS,
   masteryLevelTint,
   masteryLevelTone,
   masteryLevelToneLabel,
+  paceTint,
 } from "./masteryLevelColor";
 
 describe("masteryLevelTone", () => {
@@ -39,7 +41,7 @@ describe("masteryLevelTone", () => {
 describe("masteryLevelToneLabel", () => {
   it("names each band without an age qualifier", () => {
     expect(masteryLevelToneLabel(2, 4)).toBe("behind");
-    expect(masteryLevelToneLabel(4, 4)).toBe("on pace");
+    expect(masteryLevelToneLabel(4, 4)).toBe("on grade");
     expect(masteryLevelToneLabel(5, 4)).toBe("ahead");
     expect(masteryLevelToneLabel(6, 4)).toBe("far ahead");
   });
@@ -78,19 +80,45 @@ describe("masteryLevelTint", () => {
 
   describe("absolute mode", () => {
     it("bands exactly at each K–8 boundary", () => {
-      expect(masteryLevelTint(1.99, null, "absolute")).toBe("#edf6f2");
-      expect(masteryLevelTint(2, null, "absolute")).toBe("#d2eae0");
-      expect(masteryLevelTint(3.99, null, "absolute")).toBe("#d2eae0");
-      expect(masteryLevelTint(4, null, "absolute")).toBe("#a9d8ca");
-      expect(masteryLevelTint(5.99, null, "absolute")).toBe("#a9d8ca");
-      expect(masteryLevelTint(6, null, "absolute")).toBe("#7cc0b4");
-      expect(masteryLevelTint(7.99, null, "absolute")).toBe("#7cc0b4");
-      expect(masteryLevelTint(8, null, "absolute")).toBe("#57aca1");
-      expect(masteryLevelTint(9, null, "absolute")).toBe("#57aca1");
+      expect(masteryLevelTint(1.99, null, "absolute")).toBe("#edf4fd");
+      expect(masteryLevelTint(2, null, "absolute")).toBe("#d3e4f8");
+      expect(masteryLevelTint(3.99, null, "absolute")).toBe("#d3e4f8");
+      expect(masteryLevelTint(4, null, "absolute")).toBe("#aecdf1");
+      expect(masteryLevelTint(5.99, null, "absolute")).toBe("#aecdf1");
+      expect(masteryLevelTint(6, null, "absolute")).toBe("#82b0e5");
+      expect(masteryLevelTint(7.99, null, "absolute")).toBe("#82b0e5");
+      expect(masteryLevelTint(8, null, "absolute")).toBe("#5e95d8");
+      expect(masteryLevelTint(9, null, "absolute")).toBe("#5e95d8");
     });
 
     it("ignores the anchor entirely — a non-null one changes nothing", () => {
       expect(masteryLevelTint(4.5, 4.5, "absolute")).toBe(masteryLevelTint(4.5, null, "absolute"));
     });
+  });
+});
+
+describe("pace lens", () => {
+  it("bands double from the standard pace of 1×", () => {
+    expect(paceTint(0)).toBe(PACE_BANDS[0].tint);
+    expect(paceTint(0.49)).toBe(PACE_BANDS[0].tint);
+    expect(paceTint(0.5)).toBe(PACE_BANDS[1].tint);
+    expect(paceTint(0.99)).toBe(PACE_BANDS[1].tint);
+    expect(paceTint(1)).toBe(PACE_BANDS[2].tint);
+    expect(paceTint(1.99)).toBe(PACE_BANDS[2].tint);
+    expect(paceTint(2)).toBe(PACE_BANDS[3].tint);
+    expect(paceTint(3.99)).toBe(PACE_BANDS[3].tint);
+    expect(paceTint(4)).toBe(PACE_BANDS[4].tint);
+    expect(paceTint(40)).toBe(PACE_BANDS[4].tint);
+  });
+
+  it("leaves a cell with no pace unwashed", () => {
+    expect(paceTint(null)).toBeNull();
+  });
+
+  it("gives each lens its own hues, so no wash means two things", () => {
+    const greens = [3, 4, 5, 6].map((level) => masteryLevelTint(level, 4, "gradeRelative"));
+    const blues = [1, 3, 5, 7, 9].map((level) => masteryLevelTint(level, null, "absolute"));
+    const purples = PACE_BANDS.map((band) => band.tint);
+    expect(new Set([...greens, ...blues, ...purples]).size).toBe(greens.length + blues.length + purples.length);
   });
 });

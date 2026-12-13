@@ -1,5 +1,5 @@
 import { forwardRef } from "react";
-import { TextInput, type TextInputProps } from "react-native";
+import { TextInput, type TextInputInstance, type TextInputProps } from "react-native";
 
 /**
  * The app's text field. React Native's `TextInput` with iOS's **input assistant**
@@ -35,7 +35,7 @@ import { TextInput, type TextInputProps } from "react-native";
  *
  * Pass `disableKeyboardShortcuts={false}` to opt a specific field back in.
  */
-export const AppTextInput = forwardRef<TextInput, TextInputProps>(
+export const AppTextInput = forwardRef<TextInputInstance, TextInputProps>(
   function AppTextInput(props, ref) {
     return <TextInput ref={ref} disableKeyboardShortcuts {...props} />;
   },

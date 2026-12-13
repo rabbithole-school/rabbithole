@@ -290,6 +290,7 @@ describe("calendar scheduling (planned vs live)", () => {
       mode: "classFocus",
       startsAt: Date.now() + HOUR,
       endsAt: Date.now() + 2 * HOUR,
+      openUntilKind: false,
     });
     await t.run(async (ctx) => {
       const a = await ctx.db.get(assignmentId);
@@ -340,6 +341,7 @@ describe("calendar scheduling (planned vs live)", () => {
         activityId,
         mode: "classFocus",
         endsAt: pastEnd,
+        openUntilKind: false,
       }),
     ).rejects.toThrow(new Date(pastEnd).toISOString());
 
@@ -559,6 +561,7 @@ describe("re-scheduling an already-live entry (postpone semantics)", () => {
       mode: "classFocus",
       startsAt,
       endsAt,
+      openUntilKind: false,
     });
 
     const movedStart = startsAt + 3 * HOUR;
@@ -598,6 +601,7 @@ describe("re-scheduling an already-live entry (postpone semantics)", () => {
       mode: "classFocus",
       scholarIds: [scholarA],
       endsAt: Date.now() + HOUR,
+      openUntilKind: false,
     });
     const live = await t.run(async (ctx) => {
       return (await readSchedule(ctx, { _id: assignmentId })).find(
@@ -762,7 +766,7 @@ describe("the Run page's planned-vs-sent read", () => {
     await asTeacher.mutation(api.assignments.pushActivity, {
       assignmentId,
       activityId,
-      ...plannedReleaseArgs(planned, Date.now(), "Pacific/Honolulu"),
+      ...plannedReleaseArgs(planned, Date.now()),
     });
 
     const run = await asTeacher.query(api.assignments.get, { assignmentId });
@@ -815,7 +819,7 @@ describe("the Run page's planned-vs-sent read", () => {
     await asTeacher.mutation(api.assignments.pushActivity, {
       assignmentId,
       activityId,
-      ...plannedReleaseArgs(planned, Date.now(), "Pacific/Honolulu"),
+      ...plannedReleaseArgs(planned, Date.now()),
     });
 
     const entry = await t.run(async (ctx) => {
@@ -848,6 +852,7 @@ describe("the Run page's planned-vs-sent read", () => {
       mode: "classFocus",
       startsAt,
       endsAt: startsAt + HOUR,
+      openUntilKind: false,
     });
     const progress = await asTeacher.query(api.assignments.activityProgress, {
       assignmentId,
@@ -858,7 +863,7 @@ describe("the Run page's planned-vs-sent read", () => {
     await asTeacher.mutation(api.assignments.pushActivity, {
       assignmentId,
       activityId,
-      ...plannedReleaseArgs(planned, Date.now(), "Pacific/Honolulu"),
+      ...plannedReleaseArgs(planned, Date.now()),
     });
 
     expect(
@@ -892,6 +897,7 @@ describe("the Run page's planned-vs-sent read", () => {
       activityId,
       mode: "classFocus",
       endsAt: Date.now() + HOUR,
+      openUntilKind: false,
     });
 
     // The class ran over and `autoClearActivity` hasn't fired. The same-day
@@ -956,6 +962,7 @@ describe("re-timing a live class focus", () => {
       activityId,
       mode: "classFocus",
       endsAt: start + HOUR,
+      openUntilKind: false,
     });
     await asTeacher.mutation(api.assignments.scheduleActivity, {
       assignmentId,
@@ -963,6 +970,7 @@ describe("re-timing a live class focus", () => {
       mode: "classFocus",
       startsAt: start,
       endsAt: start + endsAfterRetime,
+      openUntilKind: false,
     });
     const entry = async () =>
       t.run(async (ctx) =>
@@ -1011,6 +1019,7 @@ describe("re-timing a live class focus", () => {
       activityId,
       mode: "classFocus",
       endsAt: start + HOUR,
+      openUntilKind: false,
     });
     const pendingJobs = () =>
       t.run(async (ctx) =>
@@ -1026,6 +1035,7 @@ describe("re-timing a live class focus", () => {
         mode: "classFocus",
         startsAt: start,
         endsAt: start + HOUR,
+        openUntilKind: false,
       });
     }
     expect(await pendingJobs()).toBe(before);

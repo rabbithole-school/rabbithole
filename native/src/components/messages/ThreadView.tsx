@@ -11,6 +11,7 @@ import {
   Text,
   View,
 } from "react-native";
+import type { ScrollViewInstance } from "react-native";
 import { Modal } from "@/components/FreezableModal";
 import Animated from "react-native-reanimated";
 import { Image } from "expo-image";
@@ -66,7 +67,7 @@ export function ThreadView({ threadId }: { threadId: Id<"parentThreads"> }) {
     threadId,
   });
   const markRead = useMutation(api.scholarMessages.markRead);
-  const scrollRef = useRef<ScrollView>(null);
+  const scrollRef = useRef<ScrollViewInstance>(null);
   // Keyboard awareness — the session chat's pattern (app/session/[id].tsx):
   // ONE animated bottom inset from useKeyboardInset shrinks this whole pane by
   // the keyboard's height, so the composer rides above the keyboard and the

@@ -20,9 +20,10 @@
  *         scholar on the spot — no re-authoring.
  *       – New activity → improvise a one-scholar activity on the spot via
  *         `assignments.dispatchActivity` (free-text prompt, "make one up now").
- *       – Quest → a scholar-owned independent study via
- *         `units.createAndOfferQuestForScholar` ("offer a quest they can
- *         run in their own time").
+ *       – Quest → a teacher's offer via `questProposals.offerQuest`
+ *         (TRA-696): one thing the scholar makes (an app, a presentation or
+ *         a Python program), already approved with the teacher as advisor,
+ *         on the scholar's Quests tab as "Picked for you".
  *     Naming the three kinds explicitly (rather than a blurry "Activity")
  *     stops "assign existing" and "invent new" from hiding behind one word.
  *
@@ -67,6 +68,8 @@ import type { Id } from "@/convex/_generated/dataModel";
 import { toaster } from "@/lib/toaster";
 import { serverErrorMessage } from "@/lib/serverErrorMessage";
 import { ScholarPicker } from "@/components/ScholarPicker";
+import { QuestKindPicker } from "@/components/QuestKindPicker";
+import type { QuestKind } from "@/shared/questRows";
 import { StyledDialogContent } from "@/components/ui/StyledDialogContent";
 import { useScholarRoster } from "@/hooks/useScholarRoster";
 
@@ -74,8 +77,8 @@ export type AssignMode = "classFocus" | "homework";
 
 /** Three ways to hand a learner work — all under the one "Assign work" verb.
  *  Curriculum → assign an existing activity from a unit; New activity → an
- *  ad-hoc dispatch improvised on the spot; Quest → an offered independent
- *  study. Named explicitly so "assign existing" and "invent new" don't blur. */
+ *  ad-hoc dispatch improvised on the spot; Quest → offer one thing for them
+ *  to make. Named explicitly so "assign existing" and "invent new" don't blur. */
 export type WorkKind = "curriculum" | "adhoc" | "quest";
 
 /** The default target — supplied by whichever surface opened the drawer. */
@@ -190,7 +193,7 @@ function AssignWorkForm({
 }) {
   const placeClass = useMutation(api.masterSchedule.placeClass);
   const dispatchActivity = useMutation(api.assignments.dispatchActivity);
-  const offerQuest = useMutation(api.units.createAndOfferQuestForScholar);
+  const offerQuest = useMutation(api.questProposals.offerQuest);
   const assignWork = useMutation(api.assignments.assignWork);
   const { scholars: roster } = useScholarRoster();
 
@@ -199,6 +202,9 @@ function AssignWorkForm({
 
   const [title, setTitle] = useState("");
   const [guidance, setGuidance] = useState("");
+  // A Quest offer's kind and one-line mission (its name is `title`).
+  const [questKind, setQuestKind] = useState<QuestKind>("app");
+  const [mission, setMission] = useState("");
   // Giving work asks when it shows up and when it's finished (TRA-571).
   const nowMs = useMinuteNow();
   const [showsUp, setShowsUp] = useState<ShowsUp>({ kind: "now" });
@@ -238,13 +244,13 @@ function AssignWorkForm({
     target.kind === "group"
       ? "Subject / class name"
       : isQuest
-        ? "Quest topic"
+        ? "Name"
         : "What should they explore?";
   const titlePlaceholder =
     target.kind === "group"
       ? "e.g. Fraction Sense"
       : isQuest
-        ? "e.g. Build a working barometer"
+        ? "e.g. Tide Pool Guide"
         : copy.placeholder;
 
   const contextLine = useMemo(() => {
@@ -276,7 +282,8 @@ function AssignWorkForm({
       ? title.trim().length > 0
       : scholars.length > 0 &&
         (isQuest || finish !== null) &&
-        (isCurriculum ? curSel !== null : title.trim().length > 0));
+        (isCurriculum ? curSel !== null : title.trim().length > 0) &&
+        (!isQuest || mission.trim().length > 0));
 
   async function submit() {
     if (!canSubmit) return;
@@ -317,18 +324,19 @@ function AssignWorkForm({
           type: "success",
         });
       } else if (isQuest) {
-        // Offer a quest — a scholar-owned independent study they can run in
-        // their own time. Same verb, different primitive from a dispatch.
+        // Offer a Quest: one thing each scholar makes, already approved, with
+        // this teacher as advisor. Each scholar gets their own Quest.
         for (const s of scholars) {
           await offerQuest({
             scholarId: s.id,
+            kind: questKind,
             title: title.trim(),
-            ...(guidance.trim() ? { description: guidance.trim() } : {}),
+            mission: mission.trim(),
           });
         }
         toaster.create({
           title: "Quest offered",
-          description: `${title.trim()} · ${contextLine}`,
+          description: `${title.trim()} · ${contextLine}. It's on their Quests tab, picked for them by you.`,
           type: "success",
         });
       } else {
@@ -374,7 +382,7 @@ function AssignWorkForm({
             {target.kind === "group"
               ? "Assign work"
               : isQuest
-                ? "Offer a quest"
+                ? "Offer a Quest"
                 : isCurriculum
                   ? "Assign an activity"
                   : copy.heading}
@@ -472,7 +480,7 @@ function AssignWorkForm({
               {isCurriculum
                 ? "Pull an existing activity from the Curriculum library onto this scholar."
                 : isQuest
-                  ? "A scholar-owned independent study — offered for them to run in their own time."
+                  ? "One thing they make, already approved, with you as advisor. It goes on their Quests tab as picked for them by you."
                   : "Improvise a brand-new one-scholar activity on the spot."}
             </Text>
           </Field>
@@ -518,13 +526,32 @@ function AssignWorkForm({
           </Field>
         )}
 
+        {isQuest && (
+          <Field label="It will be">
+            <QuestKindPicker
+              value={questKind}
+              onChange={setQuestKind}
+              ariaLabel="It will be"
+              disabled={saving}
+            />
+          </Field>
+        )}
+
         {!isCurriculum && (
           <Field label={titleLabel}>
             <Input
               autoFocus={!needsScholarPick && !isCurriculum}
               placeholder={titlePlaceholder}
               value={title}
-              onChange={(e) => setTitle(e.target.value)}
+              // A Quest's name is capped by questProposals.offerQuest.
+              maxLength={isQuest ? QUEST_TITLE_MAX : undefined}
+              onChange={(e) =>
+                setTitle(
+                  isQuest
+                    ? e.target.value.slice(0, QUEST_TITLE_MAX)
+                    : e.target.value,
+                )
+              }
               onKeyDown={(e) => {
                 if (e.key === "Enter" && !e.shiftKey && target.kind === "group") {
                   e.preventDefault();
@@ -535,14 +562,22 @@ function AssignWorkForm({
           </Field>
         )}
 
-        {target.kind === "learner" && !isCurriculum && (
-          <Field label={isQuest ? "Framing for the scholar (optional)" : "Guidance for the tutor (optional)"}>
+        {isQuest && (
+          <Field label="Mission">
+            <Input
+              aria-label="Mission"
+              placeholder="What they'll make, and who it's for"
+              value={mission}
+              maxLength={QUEST_MISSION_MAX}
+              onChange={(e) => setMission(e.target.value.slice(0, QUEST_MISSION_MAX))}
+            />
+          </Field>
+        )}
+
+        {target.kind === "learner" && !isCurriculum && !isQuest && (
+          <Field label="Guidance for the tutor (optional)">
             <Textarea
-              placeholder={
-                isQuest
-                  ? "Why this quest, and what a great outcome looks like."
-                  : "How should the AI tutor approach this? Left blank, it stays Socratic."
-              }
+              placeholder="How should the AI tutor approach this? Left blank, it stays Socratic."
               value={guidance}
               onChange={(e) => setGuidance(e.target.value)}
               rows={3}
@@ -590,7 +625,7 @@ function AssignWorkForm({
           {target.kind === "group"
             ? "Add to schedule"
             : isQuest
-              ? "Offer quest"
+              ? "Offer Quest"
               : giveButtonLabel(
                   finish,
                   timing === "now"
@@ -604,6 +639,11 @@ function AssignWorkForm({
     </>
   );
 }
+
+/** The limits `questProposals.offerQuest` enforces (QUEST_PROPOSAL_TITLE_MAX,
+ *  units.QUEST_MISSION_LIMITS), as the Quests board's dialog reads them. */
+const QUEST_TITLE_MAX = 80;
+const QUEST_MISSION_MAX = 140;
 
 // ── Small local form primitives ──────────────────────────────────────────────
 

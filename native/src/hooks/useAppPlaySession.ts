@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { AppState, type AppStateStatus } from "react-native";
+import { currentAppState } from "@/lib/appState";
 import { useMutation } from "convex/react";
 import { useIsFocused } from "expo-router";
 import { useOpenEmbeddedWebContent } from "@/lib/externalAppHost";
@@ -40,7 +41,7 @@ export function useAppPlaySession(
   const trackerRef = useRef<AppPlayTracker | null>(null);
   const activeRef = useRef(false);
   const [appState, setAppState] = useState<AppStateStatus>(
-    AppState.currentState,
+    currentAppState(),
   );
   const tracksInteraction = interactions !== undefined;
 

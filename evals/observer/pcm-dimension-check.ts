@@ -1,18 +1,18 @@
 /**
  * PCM-dimension tagging gate — a focused eval for the observer's OPTIONAL
- * `pcmDimension` tag (review/assessment-and-goals-plan.html §11's calibration
- * loop needs this tag reliably present so the right kind of evidence briefs
- * the right dimension of a teacher's course narrative — see the "PCM
- * dimension" section of convex/prompts.ts and convex/lib/pcm.ts's
+ * `pcmDimension` tag on session signals (review/assessment-and-goals-plan.html
+ * §11's calibration loop needs this tag reliably present so the right kind of
+ * evidence briefs the right dimension of a teacher's course narrative — see
+ * the sessionSignals section of convex/prompts.ts and convex/lib/pcm.ts's
  * PCM_DIMENSIONS).
  *
- * Four fixtures (evals/observer/fixtures/11..14-pcm-*.json), each
+ * Signals are the only observer output that still carries the tag. The
+ * observer stopped tagging mastery observations and cross-domain connections
+ * in Dec 2026 because nothing read those tags, so the core and connections
+ * fixtures (11, 12) were retired with them.
+ *
+ * Two fixtures (evals/observer/fixtures/13..14-pcm-*.json), each
  * hand-engineered to clearly exercise exactly ONE dimension:
- *   - 11-pcm-core-demonstration          → core        (an unprompted,
- *     straight demonstration of essential knowledge — photosynthesis — with
- *     no cross-domain link, no revision, no identity framing)
- *   - 12-pcm-connections-unprompted      → connections (an unprompted
- *     interdisciplinary link — Fibonacci across biology/math/art)
  *   - 13-pcm-practice-revised-hypothesis → practice    (designed an
  *     investigation, revised the conclusion when the data disagreed, cited
  *     a source)
@@ -24,8 +24,7 @@
  * (convex/lib/observerShared.ts) and the real OBSERVER_SYSTEM_PROMPT
  * (convex/prompts.ts), so this gate can't drift from what actually ships —
  * `RUNS` times per fixture, and checks whether the expected pcmDimension
- * shows up on ANY observation / sessionSignal / crossDomainConnection the
- * observer emits that run.
+ * shows up on ANY sessionSignal the observer emits that run.
  *
  *   ANTHROPIC_API_KEY=... npx tsx evals/observer/pcm-dimension-check.ts
  *   ./evals/observer/pcm-dimension-check.sh              # observer, the live observer model (lib/models.OBSERVER_MODEL)
@@ -55,8 +54,6 @@ type PcmGold = { expectedDimension: PcmDimension };
 type GatingCase = TranscriptCase & { pcmGold: PcmGold };
 
 const FIXTURE_IDS = [
-  "11-pcm-core-demonstration",
-  "12-pcm-connections-unprompted",
   "13-pcm-practice-revised-hypothesis",
   "14-pcm-identity-harder-path",
 ];
@@ -73,13 +70,13 @@ function load(id: string): GatingCase {
  * convex/lib/pcm.ts's PCM_DIMENSIONS.
  */
 function assertSchemaInSync(): void {
-  const obsProps = OBSERVER_TOOL.input_schema.properties.observations.items.properties as {
+  const signalProps = OBSERVER_TOOL.input_schema.properties.sessionSignals.items.properties as {
     pcmDimension?: { enum?: readonly string[] };
   };
-  const enumValues = obsProps.pcmDimension?.enum;
+  const enumValues = signalProps.pcmDimension?.enum;
   if (!enumValues) {
     throw new Error(
-      "OBSERVER_TOOL.observations no longer exposes a pcmDimension enum — update this gate or convex/lib/observerShared.ts",
+      "OBSERVER_TOOL.sessionSignals no longer exposes a pcmDimension enum — update this gate or convex/lib/observerShared.ts",
     );
   }
   const missing = PCM_DIMENSIONS.filter((d) => !enumValues.includes(d));
@@ -91,20 +88,17 @@ function assertSchemaInSync(): void {
 }
 
 interface EvidenceTag {
-  kind: "observation" | "signal" | "connection";
+  kind: "signal";
   label: string;
   dimension: PcmDimension | undefined;
 }
 
 function collectTags(result: ObserverResult): EvidenceTag[] {
-  const tags: EvidenceTag[] = [];
-  for (const o of result.observations ?? [])
-    tags.push({ kind: "observation", label: o.conceptLabel, dimension: o.pcmDimension });
-  for (const s of result.sessionSignals ?? [])
-    tags.push({ kind: "signal", label: s.signalType, dimension: s.pcmDimension });
-  for (const c of result.crossDomainConnections ?? [])
-    tags.push({ kind: "connection", label: c.domains.join("+"), dimension: c.pcmDimension });
-  return tags;
+  return (result.sessionSignals ?? []).map((s) => ({
+    kind: "signal" as const,
+    label: s.signalType,
+    dimension: s.pcmDimension,
+  }));
 }
 
 function tagStr(t: EvidenceTag): string {

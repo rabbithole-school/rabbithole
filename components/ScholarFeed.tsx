@@ -12,7 +12,6 @@ import { useAideDockOptional } from "@/components/aide/AideDockProvider";
 import { formatTimeAgo } from "@/lib/relativeTime";
 import { bloomLabel } from "@/lib/bloom";
 import { MasteryMarker, type MasteryStop } from "@/components/MasteryMarker";
-import { PulseSparkline, pct, fmtDelta, attentionFor, endColorFor } from "@/components/PulseSparkline";
 import { BloomLadder } from "@/components/BloomLadder";
 import { Automaticity } from "@/components/Automaticity";
 import type { ScholarTabKey } from "@/components/ScholarProfile";
@@ -29,7 +28,7 @@ import {
 
 // ── Scholar Feed ──────────────────────────────────────────────────────────
 // The default tab: a social-profile read of "what's this kid been up to?".
-// A header of stat tiles (engagement · reading · needs-you · sessions)
+// A header of stat tiles (talk level · to re-teach · sessions)
 // sits above a reverse-chronological activity feed assembled from the real
 // signals already in the app — sessions, demonstrated concepts, surfaced
 // misconceptions, portfolio adds, teacher notes, AI catches, sparks, and
@@ -57,6 +56,7 @@ const ALERT_PRESENTATION: Record<
   chat_overwhelm: { emoji: "😫", iconBg: "amber.100", label: "Asked to stop", meta: "Tutoring session" },
   chat_stuck: { emoji: "🌀", iconBg: "amber.50", label: "Going in circles", meta: "Tutoring session" },
   scholar_feedback: { emoji: "👎", iconBg: "yellow.100", label: "Flagged a tutor reply", meta: "Scholar feedback" },
+  // The three-miss practice note was retired 2026-12-10; old rows keep their label.
   practice_stuck: { emoji: "🧗", iconBg: "cyan.100", label: "Stuck in practice", meta: "Math practice" },
   practice_not_yet_taught: { emoji: "🌤️", iconBg: "cyan.50", label: "Hasn't been taught yet", meta: "Math practice" },
   seed_spawn: { emoji: "🌱", iconBg: "violet.100", label: "New spark from practice", meta: "Exploration" },
@@ -200,9 +200,6 @@ export function ScholarFeed({
   const alertRecord = useQuery(api.alerts.recordForScholar, { scholarId: sid });
   const readingHistoryRaw = useQuery(api.scholars.getReadingLevelHistory, { scholarId: sid });
   const readingHistory = useMemo(() => readingHistoryRaw ?? [], [readingHistoryRaw]);
-  const pulseResult = useQuery(api.scholars.scholarPulse, { scholarId: sid });
-  const pulse = pulseResult?.pulse ?? undefined;
-  const pulseWindowDays = pulseResult?.windowDays ?? 21;
   const roundsStatus = useQuery(
     api.rounds.statusForScholar,
     canRounds ? { scholarId: sid } : "skip",
@@ -508,63 +505,9 @@ export function ScholarFeed({
       {/* Stat tiles — the profile "header" */}
       <Box
         display="grid"
-        gridTemplateColumns={{ base: "repeat(2, 1fr)", md: "repeat(4, 1fr)" }}
+        gridTemplateColumns={{ base: "repeat(2, 1fr)", md: "repeat(3, 1fr)" }}
         gap={3}
       >
-        {/* Engagement carries no destination of its own — the observer's read
-            lives here and nowhere else, so the tile informs without pretending
-            to be a door. */}
-        <Tile label="Engagement">
-          {pulse && pulse.sparkline.length > 0 ? (
-            <>
-              <HStack gap={1.5} align="baseline">
-                <Text fontSize="xl" fontWeight="800" fontFamily="heading" color={endColorFor(attentionFor(pulse).level)} lineHeight="1">
-                  {pulse.latestEngagement != null ? pct(pulse.latestEngagement) : "—"}
-                </Text>
-                {pulse.trend && pulse.trend !== "flat" && pulse.trendDelta != null && (
-                  <Text
-                    fontSize="2xs"
-                    fontWeight="700"
-                    fontFamily="heading"
-                    color={pulse.trend === "down" ? "#c56a4d" : "green.600"}
-                  >
-                    {fmtDelta(pulse.trendDelta)} pts
-                  </Text>
-                )}
-              </HStack>
-              <Box my="5px">
-                <PulseSparkline
-                  pulse={pulse}
-                  scholarName={scholar?.name}
-                  showValue={false}
-                  width={150}
-                  height={24}
-                />
-              </Box>
-              <Text fontSize="2xs" color="charcoal.500" fontFamily="heading" lineHeight="1.35">
-                How absorbed in each session
-              </Text>
-              <Text fontSize="2xs" color="charcoal.300" fontFamily="body" lineHeight="1.3">
-                observer&rsquo;s read · {pulse.analyzedSessions} session
-                {pulse.analyzedSessions === 1 ? "" : "s"}, {Math.round(pulseWindowDays / 7)} wks
-              </Text>
-            </>
-          ) : (
-            <>
-              <Text fontSize="xl" fontWeight="800" fontFamily="heading" color="charcoal.300" lineHeight="1">
-                —
-              </Text>
-              <Box h="24px" my="5px" />
-              <Text fontSize="2xs" color="charcoal.500" fontFamily="heading" lineHeight="1.35">
-                No observer readings yet
-              </Text>
-              <Text fontSize="2xs" color="charcoal.300" fontFamily="body" lineHeight="1.3">
-                fills in as {scholar?.name?.split(" ")[0] ?? "they"} works with the tutor
-              </Text>
-            </>
-          )}
-        </Tile>
-
         <Tile label="Talk level" onClick={onOpenReading ?? (onOpenTab ? () => onOpenTab("map") : undefined)}>
           <Text fontSize="xl" fontWeight="800" fontFamily="heading" color="navy.500" lineHeight="1">
             {fmtLevel(scholar?.readingLevel)}
@@ -579,7 +522,7 @@ export function ScholarFeed({
           label="To re-teach"
           onClick={onOpenTab ? () => onOpenTab("map") : undefined}
         >
-          <Text fontSize="xl" fontWeight="800" fontFamily="heading" color={needsYou > 0 ? endColorFor("concern") : "navy.500"} lineHeight="1">
+          <Text fontSize="xl" fontWeight="800" fontFamily="heading" color={needsYou > 0 ? "#cd7a60" : "navy.500"} lineHeight="1">
             {needsYou}
           </Text>
           <Text fontSize="2xs" color="charcoal.400" fontFamily="heading" mt={2}>

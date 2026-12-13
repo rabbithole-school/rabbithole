@@ -95,6 +95,7 @@ describe("class-focus reads carry an institution timeZone", () => {
       activityId,
       mode: "classFocus",
       endsAt: Date.now() + 60_000,
+      openUntilKind: false,
     });
 
     const focus = await asScholar.query(api.assignments.currentClassFocusForMe, {});
@@ -128,6 +129,7 @@ describe("class-focus reads carry an institution timeZone", () => {
       activityId,
       mode: "classFocus",
       endsAt: Date.now() + 60_000,
+      openUntilKind: false,
     });
 
     const focus = await asScholar.query(api.assignments.currentClassFocusForMe, {});
@@ -159,6 +161,7 @@ describe("class-focus reads carry an institution timeZone", () => {
       activityId,
       mode: "classFocus",
       endsAt: Date.now() + 60_000,
+      openUntilKind: false,
     });
 
     const pushes = await asTeacher.query(api.assignments.activePushesForTeacher, {});

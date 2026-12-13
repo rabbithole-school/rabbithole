@@ -7,9 +7,9 @@ import {
   ScrollView,
   StyleSheet,
   Text,
-  type TextInput,
   View,
 } from "react-native";
+import type { ScrollViewInstance, TextInputInstance } from "react-native";
 import { Modal } from "@/components/FreezableModal";
 import { useAuthToken } from "@convex-dev/auth/react";
 import { fetch as expoFetch } from "expo/fetch";
@@ -54,8 +54,8 @@ export function GameCoachSheet({
   const styles = useMemo(() => makeStyles(colors), [colors]);
   const authToken = useAuthToken();
   const authTokenRef = useRef(authToken);
-  const scrollRef = useRef<ScrollView>(null);
-  const inputRef = useRef<TextInput>(null);
+  const scrollRef = useRef<ScrollViewInstance>(null);
+  const inputRef = useRef<TextInputInstance>(null);
   const [input, setInput] = useState("");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);

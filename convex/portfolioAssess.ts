@@ -549,6 +549,17 @@ export const applyScanAssessment = internalMutation({
       return { written: 0 };
     }
 
+    // A science tag a teacher took off a scan note stays off when the scan is
+    // read again and the note rewritten (matched by scholar and concept).
+    const rejectedByNote = new Map<string, Id<"standards">[]>();
+    for (const row of await ctx.db
+      .query("masteryObservations")
+      .withIndex("by_portfolioItem", (q) => q.eq("portfolioItemId", args.itemId))
+      .collect()) {
+      if (row.rejectedStandardIds?.length) {
+        rejectedByNote.set(`${row.scholarId}|${row.conceptLabel}`, row.rejectedStandardIds);
+      }
+    }
     await deleteScanObservations(ctx, args.itemId);
     const isSelfReport =
       args.evidenceKind === "self_report" || isLikelySelfReport(item);
@@ -564,6 +575,7 @@ export const applyScanAssessment = internalMutation({
     }
 
     let written = 0;
+    const newIdsByScholar = new Map<Id<"users">, Id<"masteryObservations">[]>();
     for (const obs of args.observations.slice(0, MAX_OBSERVATIONS)) {
       const conceptLabel = capLabel(obs.conceptLabel);
       if (!conceptLabel) continue;
@@ -571,7 +583,7 @@ export const applyScanAssessment = internalMutation({
         ? obs.evidenceType
         : "indirect_inference";
       for (const scholarId of scholarIds) {
-        await ctx.runMutation(internal.masteryObservations.record, {
+        const newId = await ctx.runMutation(internal.masteryObservations.record, {
           scholarId,
           conceptLabel,
           domain: capLabel(obs.domain) || "General",
@@ -585,7 +597,13 @@ export const applyScanAssessment = internalMutation({
           // A scan arrives without any record of who asked for it, so we never
           // claim the scholar drove it.
           studentInitiated: false,
+          // Dated by the day on the page, so a September slip scanned in
+          // December is a September note, not a new one.
+          observedAt: item.workDate,
         });
+        const rejected = rejectedByNote.get(`${scholarId}|${conceptLabel}`);
+        if (rejected) await ctx.db.patch(newId, { rejectedStandardIds: rejected });
+        newIdsByScholar.set(scholarId, [...(newIdsByScholar.get(scholarId) ?? []), newId]);
         written++;
       }
     }
@@ -593,6 +611,15 @@ export const applyScanAssessment = internalMutation({
       observationStatus: "ready",
       learnerStatements: [],
     });
+    // Link the new notes to science expectations, as the session observer
+    // does for its notes; without this, scanned work never reaches Skills ›
+    // Science. Scheduled, so the tagger's model call never holds this write.
+    for (const [scholarId, observationIds] of newIdsByScholar) {
+      await ctx.scheduler.runAfter(0, internal.standardsMapper.mapToStandards, {
+        scholarId,
+        observationIds,
+      });
+    }
     return { written };
   },
 });

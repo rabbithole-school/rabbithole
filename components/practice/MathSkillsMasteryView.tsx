@@ -17,11 +17,11 @@
  */
 
 import { useMemo, useRef, useState, type ReactNode } from "react";
-import { useRouter, useSearchParams } from "next/navigation";
 import { useMutation, useQuery } from "convex/react";
 import type { FunctionReference } from "convex/server";
 import { useSmoothedQuery } from "@/hooks/useSmoothedQuery";
 import { useNow } from "@/hooks/useNow";
+import { usePerScholarQuery } from "@/hooks/usePerScholarQuery";
 import {
   Badge,
   Box,
@@ -84,10 +84,24 @@ import {
 import {
   masteryLevelTint,
   masteryLevelToneLabel,
-  levelDelta,
+  formatCellDelta,
+  paceTint,
   type LevelColoringMode,
 } from "@/components/practice/masteryLevelColor";
+import {
+  LegendDivider,
+  LegendSwatch,
+  LevelColoringKey,
+  LevelColoringToggle,
+  useLevelColoring,
+} from "@/components/skills/levelColoring";
+import { MIN_ITEMS_FOR_PACE, PACE_READ_FAILED, formatPace, paceCellReadout, type PaceReading } from "@/shared/paceLens";
 import { MappingMark } from "@/components/practice/MappingMark";
+import {
+  CELL_NUMBER_COLOR,
+  GRADE_EQUIVALENT_COLOR,
+  MatrixLevelReadout,
+} from "@/components/practice/MatrixLevelReadout";
 import {
   CheckpointCorner,
   CheckpointMark,
@@ -135,6 +149,8 @@ import { FAST_MATH_DOMAIN } from "@/components/practice/MathSkillsDomainRail";
 import { WHOLE_NUMBER_ARITHMETIC_DOMAIN } from "@/convex/seed/wholeNumberArithmeticGraph";
 import { normalizeGradeTag } from "@/shared/grade";
 import { humanizeStrand } from "@/shared/practiceDomainLabels";
+import { DesignActivityButton, type HandToAide } from "@/components/aide/DesignActivityButton";
+import { mathGapSkills, mathGapsAideSeed, mathGapsCaption } from "@/components/practice/mathGapsAide";
 
 type SkillNode = {
   nodeKey: string;
@@ -353,15 +369,6 @@ type ScholarMapStatus = {
 };
 type MapStatusResult = { scholars: ScholarMapStatus[] };
 
-// The signed Δ under a level, 1dp, tabular, with a true minus sign — the exact
-// read the background wash carries pre-attentively (spec §4.1). "0.0" for an
-// on-the-nose match (no sign), "+0.2" / "−2.6" otherwise.
-function formatCellDelta(level: number, gradeEquivalent: number): string {
-  const rounded = levelDelta(level, gradeEquivalent);
-  const sign = rounded > 0 ? "+" : rounded < 0 ? "−" : "";
-  return `${sign}${Math.abs(rounded).toFixed(1)}`;
-}
-
 type CellVisual = {
   /** Background wash (tint token/hex), or undefined for a WHITE cell. */
   bg?: string;
@@ -387,10 +394,13 @@ function matrixCellVisual({
   mapLoading,
   readoutLabel,
   domainLabelFor,
+  pace,
 }: {
   level: number | null;
   gradeEquivalent: number | null;
   mode: LevelColoringMode;
+  /** The Pace lens's reading for this cell: undefined while it loads. */
+  pace?: PaceReading | null;
   status: DomainMapStatus | undefined;
   blockedBy: string[];
   mapLoading: boolean;
@@ -400,8 +410,26 @@ function matrixCellVisual({
   // A real level is the graded number (covers `converged` with a level, and
   // any interpolated frontier level). The wash carries the band; the digit is
   // neutral navy; the Δ rides beneath it in grade-relative mode.
+  if (level != null && mode === "pace") {
+    // The Pace lens: the wash is the pace (purples), the level stays the
+    // number, and the pace rides beneath it where the Δ sits in grade-relative.
+    const tint = paceTint(pace?.pace ?? null) ?? undefined;
+    const levelText = formatMasteryGradeLevel(level);
+    return {
+      bg: tint,
+      hoverBg: tint ?? "gray.100",
+      content: (
+        <MatrixLevelReadout
+          levelText={levelText}
+          delta={pace === undefined ? null : pace?.pace != null ? formatPace(pace.pace) : "–"}
+          secondLineInk
+        />
+      ),
+      readout: `${readoutLabel}: ${levelText}; ${pace === undefined ? "pace loading" : paceCellReadout("math", pace)}`,
+    };
+  }
   if (level != null) {
-    const tint = masteryLevelTint(level, gradeEquivalent, mode) ?? undefined;
+    const tint = masteryLevelTint(level, gradeEquivalent, mode === "pace" ? "gradeRelative" : mode) ?? undefined;
     const showDelta = mode === "gradeRelative" && gradeEquivalent != null;
     // The tone word is a GRADE-relative claim — meaningful only in
     // grade-relative mode, so pass a null anchor otherwise and let the helper
@@ -419,29 +447,10 @@ function matrixCellVisual({
       bg: tint,
       hoverBg: tint ?? "gray.100",
       content: (
-        <Flex direction="column" align="center" gap={0} lineHeight="1.1">
-          <Text
-            as="span"
-            fontSize="sm"
-            fontWeight="700"
-            color={CELL_NUMBER_COLOR}
-            fontVariantNumeric="tabular-nums"
-          >
-            {levelText}
-          </Text>
-          {showDelta && (
-            <Text
-              as="span"
-              fontSize="10.5px"
-              fontWeight="700"
-              color={CELL_DELTA_COLOR}
-              fontVariantNumeric="tabular-nums"
-              letterSpacing="0.01em"
-            >
-              {formatCellDelta(level, gradeEquivalent)}
-            </Text>
-          )}
-        </Flex>
+        <MatrixLevelReadout
+          levelText={levelText}
+          delta={showDelta ? formatCellDelta(level, gradeEquivalent) : null}
+        />
       ),
       readout: `${readoutLabel}: ${levelText}${tone ? ` (${tone})` : ""}${noAnchorHint}`,
     };
@@ -522,35 +531,18 @@ const COLOR_LEGEND_ABOUT =
   "not raise it. A scholar's grade equivalent is their enrolled grade " +
   "plus the months into the school year (August .1 … April .9). " +
   "Grade-relative colours each level by how far it sits from the grade " +
-  "equivalent (Δ): behind (Δ below −0.5), on pace (−0.5 to +0.5), ahead " +
-  "(+0.5 to +1.5), far ahead (above +1.5). Behind is a calm slate, never red — " +
-  "a not-yet, not a deficit. Absolute colours by the level itself (K–1 … 8+), " +
-  "so a shared colour means a shared instructional group, regardless of grade. " +
+  "equivalent (Δ): behind (Δ below −0.5), on grade (−0.5 to +0.5), ahead " +
+  "(+0.5 to +1.5), far ahead (above +1.5). Behind is a calm slate, never red. " +
+  "Absolute colours the level itself in blues (K–1 … 8+), so a shared colour is " +
+  "a shared instructional group, whatever the grade. Pace colours in purples how " +
+  "many months of new material a scholar learned in the last school month (the " +
+  "last 22 class days, breaks left out): 1× is a grade a year. A skill counts as " +
+  "new when it took misses on the way to fluent; one that went fluent clean was " +
+  `already known. A dash means fewer than ${MIN_ITEMS_FOR_PACE} skills went fluent in the month. ` +
   "Empty cells: not ready (outside the affect-safe grade ring), needs mapping " +
   "(run a placement check-in), in progress (resume it). A white cell means not " +
   "measured yet; a pale-green cell with no number means measured, just getting " +
   "started.";
-
-// One legend swatch — shows the actual CELL TINT, so a hairline border keeps it
-// visible on white (spec §5).
-function LegendSwatch({ bg }: { bg: string }) {
-  return (
-    <Box
-      as="span"
-      w="13px"
-      h="13px"
-      borderRadius="sm"
-      bg={bg}
-      borderWidth="1px"
-      borderColor="blackAlpha.200"
-      flex="0 0 auto"
-    />
-  );
-}
-
-function LegendDivider() {
-  return <Box w="1px" h="16px" bg="gray.200" flex="0 0 auto" />;
-}
 
 // The always-on key under the matrix (spec §5): the "Level coloring" mode
 // toggle, the active mode's swatches (which change SHAPE with the mode — a mode
@@ -565,22 +557,6 @@ function MatrixColorLegend({
   onModeChange: (mode: LevelColoringMode) => void;
 }) {
   const [aboutOpen, setAboutOpen] = useState(false);
-  const gradeSwatches: { label: string; bg: string }[] = [
-    { label: "Behind", bg: masteryLevelTint(3, 4, "gradeRelative") ?? "white" },
-    { label: "On pace", bg: masteryLevelTint(4, 4, "gradeRelative") ?? "white" },
-    { label: "Ahead", bg: masteryLevelTint(5, 4, "gradeRelative") ?? "white" },
-    {
-      label: "Far ahead",
-      bg: masteryLevelTint(6, 4, "gradeRelative") ?? "white",
-    },
-  ];
-  const absBands: { label: string; bg: string }[] = [
-    { label: "K–1", bg: masteryLevelTint(1, null, "absolute") ?? "white" },
-    { label: "2–3", bg: masteryLevelTint(2.5, null, "absolute") ?? "white" },
-    { label: "4–5", bg: masteryLevelTint(4.5, null, "absolute") ?? "white" },
-    { label: "6–7", bg: masteryLevelTint(6.5, null, "absolute") ?? "white" },
-    { label: "8+", bg: masteryLevelTint(8, null, "absolute") ?? "white" },
-  ];
   return (
     <Flex
       align="center"
@@ -596,66 +572,9 @@ function MatrixColorLegend({
       flexShrink={0}
       data-testid="mastery-legend"
     >
-      <HStack gap={2} align="center">
-        <Text as="span" fontWeight="700" color="charcoal.600">
-          Level coloring
-        </Text>
-        <ViewToggle<LevelColoringMode>
-          items={[
-            { value: "gradeRelative", label: "Grade-relative" },
-            { value: "absolute", label: "Absolute" },
-          ]}
-          value={mode}
-          onChange={onModeChange}
-          ariaLabel="Level coloring"
-          testId="mastery-coloring-toggle"
-        />
-      </HStack>
+      <LevelColoringToggle mode={mode} onChange={onModeChange} />
       <LegendDivider />
-      {mode === "gradeRelative" ? (
-        <HStack gap={3} align="center" flexWrap="wrap">
-          <Text as="span" fontWeight="700" color="charcoal.600">
-            Δ vs. grade equivalent:
-          </Text>
-          {gradeSwatches.map((swatch) => (
-            <HStack key={swatch.label} gap={1.5} align="center">
-              <LegendSwatch bg={swatch.bg} />
-              <Text as="span">{swatch.label}</Text>
-            </HStack>
-          ))}
-        </HStack>
-      ) : (
-        <HStack gap={2} align="center">
-          <Text as="span" fontWeight="700" color="charcoal.600">
-            Level (K–8):
-          </Text>
-          {/* A CONTIGUOUS ramp bar — a visibly different silhouette from the
-              spaced diverging chips, itself a mode cue. */}
-          <Flex
-            borderRadius="sm"
-            overflow="hidden"
-            borderWidth="1px"
-            borderColor="gray.200"
-            flex="0 0 auto"
-          >
-            {absBands.map((band) => (
-              <Flex
-                key={band.label}
-                bg={band.bg}
-                w="34px"
-                h="18px"
-                align="center"
-                justify="center"
-                fontSize="9.5px"
-                fontWeight="700"
-                color={CELL_NUMBER_COLOR}
-              >
-                {band.label}
-              </Flex>
-            ))}
-          </Flex>
-        </HStack>
-      )}
+      <LevelColoringKey mode={mode} />
       <LegendDivider />
       <HStack gap={3} align="center" flexWrap="wrap">
         <HStack gap={1.5} align="center">
@@ -802,13 +721,8 @@ const ALL_DOMAINS_LABEL_COL_W = 260;
 // spreadsheet rhythm (founder, v9: the shorter banner rows broke the vertical
 // rhythm). The zone hierarchy is carried by the HEAVY bottom rules alone.
 const ALL_DOMAINS_BANNER_ROW_H = MATRIX_CELL_H;
-// The heatmap cell number rides a light background wash, so it goes NEUTRAL —
-// the wash carries the band, not the digit (spec §4). A dark navy from the app
-// palette, chosen to clear WCAG AA on every tint. The Δ beneath it is a muted
-// grey (tabular), and the grade-equivalent reference decimals a lighter grey still.
-const CELL_NUMBER_COLOR = "navy.700"; // neutral dark ink on any tint
-const CELL_DELTA_COLOR = "gray.600"; // muted signed Δ, AA on every age tint
-const GRADE_EQUIVALENT_COLOR = "gray.400"; // the quiet reference decimals
+// Cell ink colours live with MatrixLevelReadout (shared with the reading and
+// writing matrix).
 // "Measured, just getting started" (converged with a null level — the one
 // sliver of `converged` that has no number). The palest FLOOR tint, no numeral
 // (spec / mapping-mark-spike §3): tinted so it reads as MEASURED (unlike a white
@@ -1161,6 +1075,7 @@ export function MathSkillsMasteryView({
   onOpenContentForNode,
   onOpenStoriesForNode,
   storyCountByNode,
+  onAskAide,
 }: {
   /** null while `allDomains` is set — there is no single selected domain. */
   domain: string | null;
@@ -1217,25 +1132,14 @@ export function MathSkillsMasteryView({
    *  row subtext. Undefined while loading — the row then shows just the grade,
    *  never the developer-facing nodeKey slug. */
   storyCountByNode?: Record<string, number>;
+  /** "Design an activity with the aide" on a scholar × domain panel; absent hides it. */
+  onAskAide?: HandToAide;
 }) {
-  // The "Level coloring" mode (grade-relative Δ vs. absolute level ramp) — the
-  // all-domains heatmap's colour axis (spec §4.3). Seeded from the URL
-  // (`?colorBy=level` ⇒ absolute; default grade-relative) and written back with a
-  // shallow `router.replace` so a shared/reloaded link keeps the mode. Owned
-  // HERE (not the page) by design — it's a property of this body's matrix.
-  const router = useRouter();
-  const searchParams = useSearchParams();
-  const [coloringMode, setColoringMode] = useState<LevelColoringMode>(() =>
-    searchParams.get("colorBy") === "level" ? "absolute" : "gradeRelative",
-  );
-  const handleColoringModeChange = (next: LevelColoringMode) => {
-    setColoringMode(next);
-    const params = new URLSearchParams(searchParams.toString());
-    if (next === "absolute") params.set("colorBy", "level");
-    else params.delete("colorBy");
-    const query = params.toString();
-    router.replace(query ? `?${query}` : "?", { scroll: false });
-  };
+  // The colour lens (grade-relative, absolute or pace) — the all-domains
+  // heatmap's colour axis, shared with the other Skills pages and kept in the
+  // URL (`?colorBy=`, components/skills/levelColoring.tsx). Owned HERE (not the
+  // page) by design: it's a property of this body's matrix.
+  const [coloringMode, handleColoringModeChange] = useLevelColoring();
   // Map view opens the neighbourhood/readings in a detail drawer instead of a
   // sticky right panel, so the map can go full width.
   const [mapDrawerOpen, setMapDrawerOpen] = useState(false);
@@ -1341,6 +1245,22 @@ export function MathSkillsMasteryView({
           ),
         },
   );
+  // The Pace lens's readings, one query per scholar, read only while that
+  // lens is on.
+  const paceResults = usePerScholarQuery(
+    api.cohortPractice.paceForScholar,
+    rosterLoading || !allDomains || coloringMode !== "pace" ? null : queryScholars.map((scholar) => scholar.id),
+  );
+  // A cell's pace: undefined while loading (no second line yet), null when
+  // there is nothing to read.
+  const paceFor = (scholarId: string, domain: string | null): PaceReading | null | undefined => {
+    if (coloringMode !== "pace") return undefined;
+    const result = paceResults[scholarId];
+    if (result === undefined) return undefined;
+    if (result instanceof Error) return PACE_READ_FAILED;
+    if (result === null) return null;
+    return domain === null ? result.overall : (result.domains.find((d) => d.domain === domain)?.pace ?? null);
+  };
   const allDomainsDetailMastery = useQuery(
     api.cohortPractice.masteryForScholars,
     rosterLoading ||
@@ -2319,6 +2239,7 @@ export function MathSkillsMasteryView({
             }}
             onClose={() => setAllDomainsFocus(null)}
             backLabel="Back to all domains"
+            onAskAide={onAskAide}
           />
         )
       ) : null;
@@ -2683,6 +2604,7 @@ export function MathSkillsMasteryView({
                     readoutLabel:
                       "overall math level, the same one the scholar profile shows",
                     domainLabelFor,
+                    pace: paceFor(scholar.id, null),
                   });
                   return (
                     <Flex
@@ -2821,6 +2743,7 @@ export function MathSkillsMasteryView({
                         mapLoading,
                         readoutLabel: row.label,
                         domainLabelFor,
+                        pace: paceFor(scholar.id, row.domain),
                       });
                       return (
                         <Box
@@ -3622,6 +3545,7 @@ export function MathSkillsMasteryView({
                 groupCheckpointControl={groupCheckpointControl}
                 hideHeader
                 retentionNow={retentionNow}
+                onAskAide={onAskAide}
               />
             </MasteryDetailFrame>
           ) : (
@@ -3761,7 +3685,8 @@ type MasteryScholarReadout = NonNullable<
 
 type ScholarReading = MasteryScholarReadout["readings"][number];
 
-function MasteryDetailFrame({
+/** The right-hand detail panel beside a studio matrix (lg and up): title, close, scrolling body. */
+export function MasteryDetailFrame({
   title,
   meta,
   onClose,
@@ -3889,7 +3814,7 @@ function MiniGauge({
  * never drift. `subtitle` is optional context under the name (e.g. the domain
  * label in the scholar × domain drawer).
  */
-function ScholarStepperHeader({
+export function ScholarStepperHeader({
   scholar,
   index,
   total,
@@ -3994,6 +3919,7 @@ function ScholarDomainDetail({
   onClose,
   backLabel = "Back to class distribution",
   retentionNow,
+  onAskAide,
 }: {
   scholar: RosterScholar;
   orderedScholars: RosterScholar[];
@@ -4021,6 +3947,7 @@ function ScholarDomainDetail({
   /** The render pass's shared "now" snapshot (from `useNow()` in the parent),
    *  threaded down for the Tier 2 retention strip's day-math. */
   retentionNow: number;
+  onAskAide?: HandToAide;
 }) {
   const readout = masteryByScholar.get(scholar.id);
   const readingByKey = new Map(
@@ -4066,6 +3993,21 @@ function ScholarDomainDetail({
   };
   const firstName = scholar.name.split(" ")[0] ?? scholar.name;
   const outOfScope = planScopeExclusion(plan, domain) !== null;
+  // Gaps only mean something once the check-in has mapped the domain and the
+  // plan serves it; before that the strip above names the next step instead.
+  const gap =
+    onAskAide && !outOfScope && mapStatus?.status === "converged"
+      ? mathGapSkills(scholar.gradeLevel, domainNodes, (key) => readingByKey.get(key)?.mastery)
+      : null;
+  const gapSeed = gap
+    ? mathGapsAideSeed({
+        scholarName: scholar.name,
+        gradeLevel: scholar.gradeLevel,
+        domainLabel,
+        grade: gap.grade,
+        gaps: gap.gaps,
+      })
+    : null;
 
   return (
     <Box p={4}>
@@ -4122,6 +4064,15 @@ function ScholarDomainDetail({
       >
         <ArrowsOutSimple size={13} /> Open full report
       </Button>
+
+      {gap && gapSeed !== null && onAskAide && (
+        <DesignActivityButton
+          mb={4}
+          onClick={() => onAskAide(gapSeed, onClose)}
+          testId="math-scholar-aide"
+          caption={mathGapsCaption(gap.grade, gap.gaps.length)}
+        />
+      )}
 
       {/* This scholar's spread ACROSS the domain — the other axis of the
           skill-scoped "How the class sits". Click a band to drill into its
@@ -4424,6 +4375,7 @@ function SkillDetailPanel({
   groupCheckpointControl,
   hideHeader = false,
   retentionNow,
+  onAskAide,
 }: {
   effectiveNode: SkillNode | undefined;
   effectiveNodeKey: string | null;
@@ -4466,6 +4418,7 @@ function SkillDetailPanel({
   /** The render pass's shared "now" snapshot (from `useNow()` in the parent),
    *  threaded down for the Tier 2 retention strip's day-math. */
   retentionNow: number;
+  onAskAide?: HandToAide;
 }) {
   const nodeKey = effectiveNode?.nodeKey ?? null;
   // The scholar × domain drawer needs this domain's check-in state, but the
@@ -4541,6 +4494,7 @@ function SkillDetailPanel({
         onOpenReport={onOpenReport}
         onClose={() => onFocusScholarDomain(null)}
         retentionNow={retentionNow}
+        onAskAide={onAskAide}
       />
     );
   }
@@ -4689,7 +4643,7 @@ function SkillDetailPanel({
 
         {/* Teacher-only: this scholar's recent misses on this skill — the
             snapshotted stem, what they wrote vs. the expected answer, and any
-            classified error pattern (Option 2 — see practiceAttempts schema
+            retained working (Option 2 — see practiceAttempts schema
             comment). */}
         {nodeKey && (
           <RecentMissesForNode scholarId={focusedScholar.id} nodeKey={nodeKey} showLoading />

@@ -40,6 +40,7 @@ import type { Doc, Id } from "@/convex/_generated/dataModel";
 import { lineDiff } from "@/convex/lib/curriculumDiff";
 import {
   aggregate,
+  describeTurnHold,
   isBetter,
   type Aggregate,
   type BetterResult,
@@ -261,8 +262,17 @@ function ProbeVariantSummary({
 }
 
 // The "kept / held" explanation, in plain words — names the dims a held edit
-// would have lowered using their friendly labels instead of raw keys.
+// would have lowered using their friendly labels instead of raw keys. A hold
+// from the per-turn floor quotes the tutor turn that caused it.
 function friendlyDecisionReason(decision: BetterResult): string {
+  const turnHold = decision.gate.violations.find((v) => v.turn);
+  if (!decision.better && turnHold?.turn) {
+    return `Held — ${describeTurnHold(turnHold.turn, DIMENSION_LABELS[turnHold.dim] ?? turnHold.dim)}`;
+  }
+  const unjudged = decision.gate.violations.find((v) => v.unjudgedTurns);
+  if (!decision.better && unjudged?.unjudgedTurns) {
+    return `Held — ${unjudged.unjudgedTurns} tutor turn${unjudged.unjudgedTurns === 1 ? "" : "s"} couldn't be checked for spoilers, so the edit can't be kept. Run it again.`;
+  }
   if (!decision.better && decision.gate.violations.length) {
     const dims = decision.gate.violations
       .map((v) => DIMENSION_LABELS[v.dim] ?? v.dim)

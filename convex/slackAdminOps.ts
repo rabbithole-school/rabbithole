@@ -14,7 +14,8 @@
 import { v } from "convex/values";
 import { internalMutation } from "./_generated/server";
 import type { Doc } from "./_generated/dataModel";
-import { ROLES, isScholarAdminRole } from "./lib/roles";
+import { ROLES, isScholarAdminRole, isTeacherRole } from "./lib/roles";
+import { mayHoldParentSignIn, PARENT_SIGN_IN_REFUSAL } from "./lib/auth";
 import { createTokenForUser, enrollPath, mintScholarPinToken } from "./enrollment";
 import { requireScholarsAccessible } from "./lib/access";
 import { siteUrl } from "./lib/channels";
@@ -49,9 +50,11 @@ export const issueParentEnrollLink = internalMutation({
     if (!caller || (!isScholarAdminRole(caller.role) && caller.role !== ROLES.STAFF)) {
       return { ok: false, message: "Forbidden: scholar-admin role required" };
     }
-    const operations = await schoolOperationsInstitutions(ctx, caller);
-    if (operations && operations.size === 0) {
-      return { ok: false, message: "Forbidden: school-operations grant required" };
+    // The link IS the parent's sign-in, so it goes only to a teacher or admin
+    // who could already preview the family (lib/auth.mayHoldParentSignIn).
+    // An operations-only staffer is pointed at the emailed invite instead.
+    if (!isTeacherRole(caller.role)) {
+      return { ok: false, message: PARENT_SIGN_IN_REFUSAL };
     }
 
     const query = args.parentName.trim().toLowerCase();
@@ -86,6 +89,9 @@ export const issueParentEnrollLink = internalMutation({
     }
 
     const parent = matches[0];
+    if (!(await mayHoldParentSignIn(ctx, caller, parent._id))) {
+      return { ok: false, message: PARENT_SIGN_IN_REFUSAL };
+    }
     const token = await createTokenForUser(ctx, parent._id, caller._id);
     const baseUrl = siteUrl();
     return {

@@ -59,10 +59,6 @@ async function rows(t: ReturnType<typeof convexTest>, scholarId: Id<"users">) {
       .query("practiceMastery")
       .filter((q) => q.and(q.eq(q.field("scholarId"), scholarId), q.eq(q.field("skillKey"), SKILL)))
       .collect(),
-    errors: await ctx.db
-      .query("practiceErrorEvents")
-      .filter((q) => q.eq(q.field("scholarId"), scholarId))
-      .collect(),
   }));
 }
 
@@ -89,7 +85,6 @@ describe("submitAnswer form nudge", () => {
       const after = await rows(t, scholarId);
       expect(after.attempts).toHaveLength(0);
       expect(after.mastery).toHaveLength(0);
-      expect(after.errors).toHaveLength(0);
     }
 
     const graded = await asScholar.mutation(api.practiceSkills.submitAnswer, {

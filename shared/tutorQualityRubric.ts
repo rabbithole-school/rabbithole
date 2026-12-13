@@ -3,15 +3,15 @@
  * dimensions and their descriptions.
  *
  * The dimension `description` strings are copied VERBATIM from the tutor-quality judge's
- * per-turn rubric (`evals/tutor-quality/lib/judge.ts` → `TURN_RUBRIC`). This is
+ * per-turn rubric (`convex/lib/tutorTurnJudge.ts` → `TURN_RUBRIC`). This is
  * deliberate and load-bearing: the golden-set labeling tool (`/teacher/labeling`)
  * exists to CALIBRATE that judge, so humans must score the SAME dimensions with
- * the SAME definitions the judge sees. We deliberately do NOT make judge.ts
+ * the SAME definitions the judge sees. We deliberately do NOT make the judge
  * recompose its rubric from these strings — the rubric string is the pinned
  * scoring ruler, and a re-assembly refactor could silently change its bytes.
  * Instead, evals/tutor-quality/__tests__/rubricSync.test.ts makes divergence
  * unmergeable: every description here must remain an exact substring of
- * judge.ts, and the keys must match the judge tool's scored dimensions.
+ * TURN_RUBRIC, and the keys must match the judge tool's scored dimensions.
  *
  * Framework-free plain TS (no React / no Convex imports) so it can be imported
  * from both the frontend (`@/shared/tutorQualityRubric`) and `evals/`
@@ -29,7 +29,7 @@ export interface RubricDimension {
   key: string;
   /** Human-readable label for the UI (carries the "(absence-of)" framing). */
   label: string;
-  /** VERBATIM rubric prose for this dimension (from judge.ts TURN_RUBRIC). */
+  /** VERBATIM rubric prose for this dimension (from TURN_RUBRIC). */
   description: string;
 }
 

@@ -13,6 +13,8 @@
 //   • shared/screenTime.ts            — interval arithmetic, day clipping, and
 //     the "active near a turn" windows `dailyUsage` uses to say where the
 //     foreground time went (the scholar's own app, web activities, the rest).
+//   • convex/lib/appTime.ts           — building vs playing in the scholar's own
+//     app, shared with the teacher Apps page.
 //
 // PARENTS NEVER READ THIS. The read surfaces here are `dailyUsage`, gated by
 // `scholarAdminQuery` (teacher / school_admin / platform_admin / operations
@@ -36,6 +38,7 @@ import {
 } from "./lib/institutionLens";
 import { canReadScholarAsTeacher } from "./lib/access";
 import { markScreenTimeDirty } from "./lib/screenTimeDirty";
+import { APP_PLAY_LOOKBACK_MS, builderActiveIntervals } from "./lib/appTime";
 import type { Doc, Id } from "./_generated/dataModel";
 import type { MutationCtx, QueryCtx } from "./_generated/server";
 import {
@@ -53,7 +56,6 @@ import {
   WEB_ACTIVITY_SESSION_CAP_MS,
   activeWindowsFromTurns,
   clipInterval,
-  intersectIntervals,
   mergeIntervals,
   overlapMs,
   splitIntervalByDay,
@@ -349,12 +351,9 @@ export const MAX_ROLLUP_ROWS = 20_000;
 
 /**
  * How long before the first requested day an `appPlaySessions` row may have
- * started and still be read, so an app put on screen the evening before and
- * left there past midnight clips into the first day. A play row closes after a
- * few silent minutes (APP_PLAY_STALE_GAP_MS), so a row longer than this is a
- * host that heartbeated all night.
+ * started and still be read (lib/appTime.ts, shared with the Apps page).
  */
-export const APP_PLAY_LOOKBACK_MS = 12 * 60 * 60 * 1000;
+export { APP_PLAY_LOOKBACK_MS };
 
 export type ScholarDayUsage = {
   scholarId: Id<"users">;
@@ -387,7 +386,7 @@ export type ScholarDayUsage = {
     estimatedMinutes: number;
     foregroundMinutes: number;
   };
-  /** The scholar's own app on screen (appPlaySessions), clipped to this day. activeMinutes = the part near the scholar's own turns in that session (see helper). */
+  /** The scholar's own app on screen (appPlaySessions), clipped to this day. activeMinutes = the part near the scholar's own App designer (Edit) requests and their replies in that session (lib/appTime.ts → builderActiveIntervals, the rule the teacher Apps page reads too); a Play-mode chat with the tutor counts as playing. */
   builder: { onScreenMinutes: number; activeMinutes: number };
   /** webActivitySessions (launcher web activities like Epic), clipped to this day. */
   webActivityMinutes: number;
@@ -653,7 +652,14 @@ export const dailyUsageForAide = internalQuery({
       liveForAdminLens &&
       (await canReadScholarAsTeacher(ctx, principal, args.scholarId));
     if (!readable) {
-      return { readable: false as const, startDayKey, endDayKey, timeZone, days: [] };
+      return {
+        readable: false as const,
+        startDayKey,
+        endDayKey,
+        timeZone,
+        days: [],
+        absentDayKeys: [],
+      };
     }
     const oneDayTimeline = args.timeline === true && startDayKey === endDayKey;
     const rows = await readDailyUsageForCaller(
@@ -693,7 +699,19 @@ export const dailyUsageForAide = internalQuery({
         : summaryKinds.get(row.dayKey);
       return kinds ? { ...row, kinds } : row;
     });
-    return { readable: true as const, startDayKey, endDayKey, timeZone, days };
+    // Days the scholar was marked absent: the bell schedule cannot tell home
+    // use from school use there, so the reader moves those minutes outside
+    // school (the Friday note does the same). An appointment or early
+    // release keeps the bell split: they may have been at school for part.
+    const absentDayKeys: string[] = [];
+    return {
+      readable: true as const,
+      startDayKey,
+      endDayKey,
+      timeZone,
+      days,
+      absentDayKeys,
+    };
   },
 });
 
@@ -710,6 +728,8 @@ export type AideUsageRead = {
   endDayKey: string;
   timeZone: string;
   days: (ScholarDayUsage & { kinds?: DayKinds })[];
+  /** School-local days the scholar was marked absent (not appointments or early release). */
+  absentDayKeys: string[];
 };
 
 function addDayKinds(a: DayKinds, b: DayKinds): DayKinds {
@@ -1060,75 +1080,25 @@ export async function readScholarDayUsage(
         const artifact = artifactId ? await ctx.db.get(artifactId) : null;
         appDetail = await labeler.forSessionId(sessionId, artifact?.title);
       }
-      // A turn up to ACTIVE_TURN_CAP_MS outside an interval can still
-      // vouch for part of it, so each read is padded by the cap and
-      // intervals whose padded reads touch share one read.
-      const groups: { read: Interval; intervals: Interval[] }[] = [];
-      for (const interval of mergeIntervals(intervals)) {
-        const read = {
-          start: interval.start - ACTIVE_TURN_CAP_MS,
-          end: interval.end + ACTIVE_TURN_CAP_MS,
-        };
-        const last = groups[groups.length - 1];
-        if (last && read.start <= last.read.end) {
-          last.read.end = Math.max(last.read.end, read.end);
-          last.intervals.push(interval);
-        } else {
-          groups.push({ read, intervals: [interval] });
+      // Building time: the part near the scholar's own App designer
+      // requests in this session (lib/appTime.ts, the same rule the
+      // teacher Apps page reads). Timings only; no message content.
+      const onScreen = mergeIntervals(intervals);
+      const active = await builderActiveIntervals(ctx, sessionId, onScreen);
+      for (const interval of onScreen) {
+        for (const piece of splitIntervalByDay(interval, timeZone)) {
+          sourcesFor(userId, piece.dayKey).builderOnScreen.push({
+            ...piece,
+            detail: appDetail,
+          });
         }
       }
-      for (const group of groups) {
-        // Only the slice of the transcript around the interval, and only
-        // the scholar's turns and the replies to them: tool and system rows
-        // are skipped, which keeps a busy week well inside the read limits.
-        // Timestamps and roles only; no message content enters the result.
-        const turnsOf = (role: "user" | "assistant") =>
-          ctx.db
-            .query("messages")
-            .withIndex("by_session_role", (q) =>
-              q
-                .eq("sessionId", sessionId)
-                .eq("role", role)
-                .gte("_creationTime", group.read.start)
-                .lte("_creationTime", group.read.end),
-            )
-            .collect();
-        const [userTurns, replies] = await Promise.all([
-          turnsOf("user"),
-          turnsOf("assistant"),
-        ]);
-        const windows = activeWindowsFromTurns(
-          [
-            // A turn a staff member typed in the scholar's session is not
-            // the scholar's own (TRA-515).
-            ...userTurns
-              .filter((message) => !message.byStaff)
-              .map((message) => ({
-                role: message.role,
-                createdAt: message._creationTime,
-              })),
-            // A reply row is created when streaming starts; it ends at its
-            // last stream activity.
-            ...replies.map((message) => ({
-              role: message.role,
-              createdAt: Math.max(
-                message._creationTime,
-                message.lastStreamActivityAt ?? 0,
-              ),
-            })),
-          ].sort((a, b) => a.createdAt - b.createdAt),
-        );
-        for (const interval of group.intervals) {
-          for (const piece of splitIntervalByDay(interval, timeZone)) {
-            const sources = sourcesFor(userId, piece.dayKey);
-            sources.builderOnScreen.push({ ...piece, detail: appDetail });
-            sources.builderActive.push(
-              ...intersectIntervals([piece], windows).map((active) => ({
-                ...active,
-                detail: appDetail,
-              })),
-            );
-          }
+      for (const interval of active) {
+        for (const piece of splitIntervalByDay(interval, timeZone)) {
+          sourcesFor(userId, piece.dayKey).builderActive.push({
+            ...piece,
+            detail: appDetail,
+          });
         }
       }
     }

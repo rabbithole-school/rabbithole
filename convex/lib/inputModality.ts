@@ -10,8 +10,8 @@ export type InputModality = Infer<typeof inputModalityValidator>;
 
 /**
  * Whether a user turn's `content` is text the scholar typed — the only input a
- * writing-derived readability measure (the AI reading-level estimate, the
- * Flesch–Kincaid trend) may score. Speech-to-text output arrives fully
+ * writing-derived measure (the Flesch–Kincaid trend, spelling evidence) may
+ * score. Speech-to-text output arrives fully
  * punctuated and spelled, so scoring it measures the transcription engine, not
  * the child; an `"app"` turn is a button the embedded app pressed, not prose.
  *

@@ -1,5 +1,7 @@
 export const PRIMARY_GROUP_TYPE = "primary";
 export const EXTENDED_EDUCATION_LABEL = "Extended education";
+/** The label for `enrollmentStanding: "visitor"`: a child visiting, not enrolled. */
+export const VISITOR_LABEL = "Visitor";
 export const SCHOLAR_GROUP_PARTICIPATION = {
   ENROLLED_ONLY: "enrolled_only",
   INCLUDES_PROGRAM_GUESTS: "includes_program_guests",

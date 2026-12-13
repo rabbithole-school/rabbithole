@@ -11,6 +11,15 @@ import { api, internal } from "../_generated/api";
 import type { Id } from "../_generated/dataModel";
 import { FLUENT_REPS } from "../lib/practice/scheduler";
 import { atClock } from "./clockTestHelpers";
+import { CLASS_DAYS_PER_SCHOOL_MONTH, classDaysBetween } from "../../shared/schoolMonths";
+import { DEFAULT_TIMEZONE, dayKeyForTimezone } from "../../shared/institutionDay";
+import type { SchoolClosure } from "../../shared/schoolClosures";
+
+/** School months on the class-day clock between two instants, the way the
+ *  portrait counts them (shared/schoolMonths.ts). */
+const classDayMonths = (startMs: number, endMs: number, closures: SchoolClosure[] = []) =>
+  classDaysBetween(dayKeyForTimezone(startMs, DEFAULT_TIMEZONE), dayKeyForTimezone(endMs, DEFAULT_TIMEZONE), closures) /
+  CLASS_DAYS_PER_SCHOOL_MONTH;
 
 // The Math Skills portrait, end-to-end over the DB: the teacher read
 // (`forScholar`) and the guardian-gated parent read (`childMathPortrait`) share
@@ -230,7 +239,7 @@ describe("mathPortrait.forScholar — teacher read", () => {
     expect(pace?.windowStartsAt).toBe(pace?.periodStartsAt);
     // One of grade 1's four skills is 2.5 school months, over about two months.
     expect(pace?.learnedMonths).toBeCloseTo(2.5);
-    expect(pace?.pace).toBeCloseTo(2.5 / (61 / 30.44), 1);
+    expect(pace?.pace).toBeCloseTo(2.5 / classDayMonths(now - 61 * DAY, now), 6);
   });
 
   test("below the level the term started at, one miss is a slip and two is learning", async () => {
@@ -289,6 +298,13 @@ describe("mathPortrait.forScholar — teacher read", () => {
     });
     // Pua joined just now: under a school month in the window.
     const pua = await seedScholarInInstitution(t, { institutionId, name: "Pua", username: "pua" });
+    // A week-long break inside Kalani's window: class days, so it drops out.
+    const breakWeek: SchoolClosure = {
+      startDayKey: dayKeyForTimezone(now - 20 * DAY, DEFAULT_TIMEZONE),
+      endDayKey: dayKeyForTimezone(now - 14 * DAY, DEFAULT_TIMEZONE),
+      label: "Break",
+      kind: "holiday",
+    };
     const [kalaniJoined, puaJoined] = await t.run(async (ctx) => {
       await ctx.db.insert("reportingPeriods", {
         label: "Fall",
@@ -297,6 +313,7 @@ describe("mathPortrait.forScholar — teacher read", () => {
         status: "open",
         institutionId,
       });
+      await ctx.db.insert("schoolClosures", { ...breakWeek, institutionId });
       return [(await ctx.db.get(kalani))!._creationTime, (await ctx.db.get(pua))!._creationTime];
     });
     expect(kalaniJoined).toBeGreaterThan(now - 100 * DAY);
@@ -313,11 +330,13 @@ describe("mathPortrait.forScholar — teacher read", () => {
     const kalaniPace = forKalani.overall?.pace;
     expect(kalaniPace?.periodStartsAt).toBe(now - 100 * DAY);
     expect(kalaniPace?.windowStartsAt).toBe(kalaniJoined);
-    // 40 days of school, not 100.
-    expect(kalaniPace?.schoolMonths).toBeCloseTo(40 / 30.44, 2);
-    // a1 is half of grade 1 (5 months), learned in those 40 days.
+    // The class days in Kalani's 40, not the term's 100, and none of the break.
+    const kalaniMonths = classDayMonths(kalaniJoined, now, [breakWeek]);
+    expect(kalaniMonths).toBeLessThan(classDayMonths(kalaniJoined, now) - 0.2);
+    expect(kalaniPace?.schoolMonths).toBeCloseTo(kalaniMonths, 6);
+    // a1 is half of grade 1 (5 months), learned in that time.
     expect(kalaniPace?.learnedMonths).toBeCloseTo(5);
-    expect(kalaniPace?.pace).toBeCloseTo(5 / (40 / 30.44), 2);
+    expect(kalaniPace?.pace).toBeCloseTo(5 / kalaniMonths, 6);
     // Every area's new learning reads the same window.
     expect(forKalani.domains[0].termLearnedMonths).toBeCloseTo(5);
 
@@ -462,7 +481,7 @@ describe("parents.childMathPortrait — guardian-gated", () => {
 });
 
 describe("parents.childMathPortrait — the parent Math page's fields", () => {
-  test("overall level and pace, each area's new learning this term, and its three newest demonstrated skills", async () => {
+  test("overall level with no pace, each area's new learning this term, and its three newest demonstrated skills", async () => {
     const t = convexTest(schema, modules);
     const now = Date.now();
     // Mele was enrolled well before the term, so the pace window is the whole term.
@@ -527,17 +546,17 @@ describe("parents.childMathPortrait — the parent Math page's fields", () => {
     expect(frac.domain).toBe(FRAC);
     expect(frac.termLearnedMonths).toBe(0);
     // Three newest demonstrated, newest first; the placement credit is never named.
-    expect(wna.recentFluentSkillLabels).toEqual(["a4", "a3", "a2"]);
+    expect(wna.recentFluentSkills?.map((s) => s.label)).toEqual(["a4", "a3", "a2"]);
     expect(wna.fluentSkills).toBe(5);
     expect(wna.placementSkills).toBe(1);
     // The full list stays off the parent's payload.
     expect(wna).not.toHaveProperty("fluentSkillLabels");
-    // The two stat tiles' inputs.
+    // The stat tile's inputs. No pace reaches a parent, only the day the
+    // term's window starts, for the page's "this term, since …" line.
     expect(portrait.overall?.level?.value).toBeCloseTo(2.0);
     expect(portrait.overall?.enrolledGradeRank).toBe(1);
-    expect(portrait.overall?.pace).toEqual(
-      expect.objectContaining({ periodLabel: "Fall", periodStartsAt: now - 30 * DAY, learnedSkills: 1, knownSkills: 3 }),
-    );
+    expect(portrait.overall?.pace).toBeNull();
+    expect(portrait.overall?.termSinceDay).toBe(dayKeyForTimezone(now - 30 * DAY, DEFAULT_TIMEZONE));
 
     // A parent who is not Mele's guardian is still refused.
     await expect(
@@ -560,8 +579,9 @@ describe("parents.childMathPortrait — the parent Math page's fields", () => {
     });
     const portrait = await (await withUser(t, parentId)).query(api.parents.childMathPortrait, { scholarId: kai });
     expect(portrait.domains[0]).not.toHaveProperty("termLearnedMonths");
-    expect(portrait.domains[0].recentFluentSkillLabels).toEqual(["add"]);
+    expect(portrait.domains[0].recentFluentSkills?.map((s) => s.label)).toEqual(["add"]);
     expect(portrait.overall?.pace).toBeNull();
+    expect(portrait.overall?.termSinceDay).toBeNull();
   });
 });
 

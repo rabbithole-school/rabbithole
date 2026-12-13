@@ -112,8 +112,6 @@ export async function insertRichCohort(
       externalId: sc.username,
       role: ROLES.SCHOLAR,
       readingLevel: sc.readingLevel,
-      readingLevelSuggestion: sc.readingLevelSuggestion,
-      readingLevelSuggestionWords: sc.readingLevelSuggestionWords,
       dateOfBirth: sc.dateOfBirth,
       preferredFont: sc.preferredFont,
       enrollmentStanding: sc.enrollmentStanding,
@@ -445,6 +443,9 @@ export async function insertRichCohort(
           e.startsInDays != null ? now + e.startsInDays * DAY_MS : undefined,
         setAt: e.setAgoMinutes != null ? minsAgo(now, e.setAgoMinutes) : undefined,
         endsAt: e.endsInMinutes != null ? now + e.endsInMinutes * MIN_MS : undefined,
+        // The rich cohort's timed focuses are all class blocks (TRA-726).
+        openUntilKind:
+          e.mode === "classFocus" && e.endsInMinutes != null ? false : undefined,
         dueAt: e.dueInDays != null ? now + e.dueInDays * DAY_MS : undefined,
       })));
     assignmentId.set(a.key, id);
@@ -543,14 +544,11 @@ export async function insertRichCohort(
   for (const an of s.analyses) {
     await ctx.db.insert("analyses", {
       sessionId: reqSession(an.sessionKey),
-      engagementScore: an.engagementScore,
-      complexityLevel: an.complexityLevel,
       onTaskScore: an.onTaskScore,
       topics: an.topics,
       learningIndicators: an.learningIndicators,
       concernFlags: an.concernFlags,
       summary: an.summary,
-      suggestedIntervention: an.suggestedIntervention,
     });
     bump("analyses");
   }
@@ -1090,15 +1088,12 @@ export async function reconcileLevelEvidenceFixture(
     }
     await ctx.db.insert("analyses", {
       sessionId,
-      engagementScore: 0.8,
-      complexityLevel: 0.6,
       onTaskScore: 0.85,
       topics: [],
       learningIndicators: [],
       concernFlags: [],
       summary: "Curious and talkative; most turns dictated.",
       talkLevel: s.talkLevel,
-      talkWords: 120,
     });
     latestSession = sessionId;
   }

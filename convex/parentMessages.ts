@@ -556,8 +556,9 @@ async function parentRecipientTeachers(
     memberships
       .filter((membership) => membership.role === ROLES.TEACHER)
       .map((membership) => membership.userId),
-    // System accounts (the institution's MCP teacher service account) hold a
-    // teacher membership but nobody reads their messages — dropped below.
+    // System and read-only accounts (the institution's MCP teacher service
+    // account, claude-readonly) hold a teacher membership but nobody reads
+    // their messages and they can't answer — dropped below.
   );
   const staffMembershipIds = new Set(
     (
@@ -589,7 +590,8 @@ async function parentRecipientTeachers(
   const teachers = (
     await Promise.all(teacherIds.map((teacherId) => ctx.db.get(teacherId)))
   ).filter(
-    (teacher): teacher is Doc<"users"> => teacher !== null && teacher.isSystem !== true,
+    (teacher): teacher is Doc<"users"> =>
+      teacher !== null && teacher.isSystem !== true && teacher.readOnly !== true,
   );
   return teachers
     .map((teacher) => ({
@@ -2705,6 +2707,9 @@ export const ingestInboundSlackReply = internalMutation({
     channelId: v.string(),
     threadTs: v.string(),
     slackUserId: v.string(),
+    /** The reply's text with Slack's `:wave:` shortcodes already turned
+     *  back into emoji (slackBot: resolveSlackEmoji), since the family or
+     *  scholar reads it outside Slack. */
     body: v.string(),
     eventId: v.optional(v.string()),
     messageTs: v.optional(v.string()),

@@ -46,6 +46,7 @@ import { EmptyState } from "@/components/ui/EmptyState";
 import { SectionEyebrow } from "@/components/ui/SectionEyebrow";
 import { ViewToggle } from "@/components/ui/ViewToggle";
 import { useSetAideScope } from "@/components/aide/AideDockProvider";
+import { useHandToAide } from "@/components/aide/DesignActivityButton";
 import { NodeItemPool } from "@/components/practice/NodeItemPool";
 import { ManipulativeLibrary } from "@/components/manipulative/ManipulativeLibrary";
 import type { ManipulativeKind } from "@/lib/manipulative/types";
@@ -991,6 +992,9 @@ function PracticePoolInner() {
       : "skip",
   );
 
+  // "Design an activity with the aide" on a scholar × domain panel.
+  const handToAide = useHandToAide();
+
   // Publish the on-screen domain/node to the shared teacher aide dock (the
   // header Robot opens it). The general aide picks up `practiceContext` so
   // "this node" / "these pools" resolve, and its practice item-pool tools can
@@ -1332,6 +1336,7 @@ function PracticePoolInner() {
     >
       {(ctx) => {
         const commonMasteryProps = {
+          onAskAide: handToAide,
           selectedNode,
           onSelectNode: (nodeKey: string) =>
             pushUrlState(() => selectSkill(nodeKey)),

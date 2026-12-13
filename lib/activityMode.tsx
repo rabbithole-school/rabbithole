@@ -12,9 +12,8 @@
  *
  *   classFocus → Target  (violet)      homework → House (orange)
  *
- * NOT for a scholar's real-time *engagement* — that's a different axis,
- * shown as the roster pulse sparkline, not an activity-mode icon. Don't
- * route engagement through here.
+ * NOT for a scholar's real-time *engagement* — that's a different axis
+ * from activity mode. Don't route engagement through here.
  */
 import {
   Compass,

@@ -1,8 +1,7 @@
 "use client";
 
 /**
- * The weekly figures for one scholar: three FIXED slots plus, when it clears
- * the server's calibrated floor, a friction line.
+ * The weekly figures for one scholar: three FIXED slots.
  *
  * The three slots are fixed relative to EACH OTHER — a scholar who practised
  * and a scholar who did some but not all of the three occupy the same slot
@@ -19,11 +18,10 @@
  * `RoundsWeekBoard` for why this surface carries no aggregate anything.
  */
 
-import { Box, Grid, Stack, Text } from "@chakra-ui/react";
+import { Grid, Stack, Text } from "@chakra-ui/react";
 
 import {
   figuresAreCurrentLine,
-  frictionLine,
   hasNoFigures,
   noFiguresLine,
   roundsFigureSlots,
@@ -62,7 +60,6 @@ export function RoundsWeekFigures({
   }
 
   const slots = roundsFigureSlots(signals);
-  const friction = frictionLine(signals);
   const empty = hasNoFigures(signals);
 
   // A week with no arithmetic at all folds to one honest sentence rather than
@@ -83,60 +80,42 @@ export function RoundsWeekFigures({
   }
 
   return (
-    <Stack gap={compact ? 2 : 3}>
-      <Grid
-        templateColumns={{ base: "1fr", sm: "repeat(3, minmax(0, 1fr))" }}
-        gap={compact ? 3 : 4}
-        borderWidth="1px"
-        borderColor="gray.200"
-        borderRadius="md"
-        bg="gray.50"
-        px={compact ? 3 : 4}
-        py={compact ? 3 : 4}
-      >
-        {slots.map((slot) => (
-          <Stack key={slot.key} gap={0.5} minW={0}>
-            <Text
-              fontFamily="heading"
-              fontSize={compact ? "lg" : "xl"}
-              fontWeight="700"
-              lineHeight="1.15"
-              color={slot.present ? "navy.500" : "charcoal.300"}
-            >
-              {slot.value}
-            </Text>
-            <Text
-              fontFamily="heading"
-              fontSize="sm"
-              fontWeight="600"
-              color="charcoal.400"
-            >
-              {slot.label}
-            </Text>
-            {slot.caption ? (
-              <Text fontFamily="body" fontSize="sm" color="charcoal.300">
-                {slot.caption}
-              </Text>
-            ) : null}
-          </Stack>
-        ))}
-      </Grid>
-
-      {friction ? (
-        <Box>
+    <Grid
+      templateColumns={{ base: "1fr", sm: "repeat(3, minmax(0, 1fr))" }}
+      gap={compact ? 3 : 4}
+      borderWidth="1px"
+      borderColor="gray.200"
+      borderRadius="md"
+      bg="gray.50"
+      px={compact ? 3 : 4}
+      py={compact ? 3 : 4}
+    >
+      {slots.map((slot) => (
+        <Stack key={slot.key} gap={0.5} minW={0}>
           <Text
             fontFamily="heading"
-            fontSize={compact ? "sm" : "md"}
-            fontWeight="600"
-            color="charcoal.500"
+            fontSize={compact ? "lg" : "xl"}
+            fontWeight="700"
+            lineHeight="1.15"
+            color={slot.present ? "navy.500" : "charcoal.300"}
           >
-            {friction.headline}
+            {slot.value}
           </Text>
-          <Text fontFamily="body" fontSize="sm" color="charcoal.300">
-            {friction.caption}
+          <Text
+            fontFamily="heading"
+            fontSize="sm"
+            fontWeight="600"
+            color="charcoal.400"
+          >
+            {slot.label}
           </Text>
-        </Box>
-      ) : null}
-    </Stack>
+          {slot.caption ? (
+            <Text fontFamily="body" fontSize="sm" color="charcoal.300">
+              {slot.caption}
+            </Text>
+          ) : null}
+        </Stack>
+      ))}
+    </Grid>
   );
 }

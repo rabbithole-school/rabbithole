@@ -15,6 +15,8 @@ import { createElement } from "react";
 import { act, create, type ReactTestRenderer } from "react-test-renderer";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { getFunctionName } from "convex/server";
+
 import type { CodeArtifactStateScope } from "@/lib/codeArtifactStateScope";
 import {
   APP_STATE_PROTOCOL,
@@ -36,6 +38,7 @@ const {
   updateSessionState,
   injected,
   queryResults,
+  failedSubscriptions,
   appAiSay,
   appAiJudge,
 } = vi.hoisted(() => {
@@ -44,6 +47,7 @@ const {
   const injected: string[] = [];
   // Per-query results; anything absent stays `undefined` (loading).
   const queryResults = new Map<string, unknown>();
+  const failedSubscriptions = new WeakMap<object, Record<string, unknown>>();
   const appAiSay = vi.fn();
   const appAiJudge = vi.fn();
   const sessionWrites: Deferred[] = [];
@@ -63,6 +67,7 @@ const {
     updateSessionState,
     injected,
     queryResults,
+    failedSubscriptions,
     appAiSay,
     appAiJudge,
   };
@@ -101,8 +106,24 @@ vi.mock("convex/react", () => ({
       : ref === "appAiActions.judge"
         ? appAiJudge
         : vi.fn(async () => []),
-  useQuery: (ref: string, args: unknown) =>
-    args === "skip" ? undefined : queryResults.get(ref),
+  // The host reads app state through useContainedQueryHoldingLast, which is
+  // built on useQueries; a stored Error stands for a failed read.
+  // A failed read stays failed for the life of its subscription (a fresh
+  // `queries` object), as Convex's does, so only a re-subscribe recovers it.
+  useQueries: (queries: Record<string, { query: unknown }>) => {
+    const failed = failedSubscriptions.get(queries);
+    if (failed) return failed;
+    const results = Object.fromEntries(
+      Object.entries(queries).map(([key, { query }]) => [
+        key,
+        queryResults.get(String(getFunctionName(query as never)).replace(":", ".")),
+      ]),
+    );
+    if (Object.values(results).some((value) => value instanceof Error)) {
+      failedSubscriptions.set(queries, results);
+    }
+    return results;
+  },
   useMutation: (ref: string) =>
     ref === "appStates.updateSessionState"
       ? updateSessionState
@@ -130,6 +151,19 @@ vi.mock("@/lib/convex", () => ({
 // Play-history tracking has its own tests (shared/__tests__/appPlaySession.test.ts).
 vi.mock("@/hooks/useAppPlaySession", () => ({ AppPlaySessionTracker: () => null }));
 vi.mock("@/components/AppLoadingSkeleton", () => ({ AppLoadingSkeleton: () => null }));
+// The failed-read state: record what it offers rather than render it.
+const emptyState = vi.hoisted(() => ({
+  props: null as null | {
+    title: string;
+    cta?: { label: string; onPress: () => void };
+  },
+}));
+vi.mock("@/components/ui/EmptyState", () => ({
+  EmptyState: (props: NonNullable<typeof emptyState.props>) => {
+    emptyState.props = props;
+    return null;
+  },
+}));
 
 vi.mock("@/lib/appKitAssets", () => ({
   resolveNativeAppKitSource: async () => undefined,
@@ -179,6 +213,7 @@ async function mountHost(
   props: {
     scope?: CodeArtifactStateScope;
     onAppAiTurn?: () => void;
+    appAiEnabled?: boolean;
   } = {},
 ) {
   const handleRef: { current: CodeArtifactWebViewHandle | null } = {
@@ -191,6 +226,7 @@ async function mountHost(
         ref: handleRef,
         scope: props.scope ?? scope,
         onAppAiTurn: props.onAppAiTurn,
+        appAiEnabled: props.appAiEnabled,
         content: "<!doctype html><html><body></body></html>",
       }),
     );
@@ -210,6 +246,7 @@ afterEach(() => {
   sessionWrites.length = 0;
   injected.length = 0;
   queryResults.clear();
+  emptyState.props = null;
   vi.clearAllMocks();
 });
 
@@ -326,6 +363,36 @@ async function settle() {
     for (let i = 0; i < 5; i++) await Promise.resolve();
   });
 }
+
+describe("CodeArtifactWebView — non-owner view", () => {
+  it("makes no session-state write for a viewer who is not the owner", async () => {
+    const { renderer } = await mountHost({ appAiEnabled: false });
+    vi.useFakeTimers();
+
+    await send({ type: "change", patch: { keep: 1 } });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1000);
+    });
+    await act(async () => {
+      renderer.unmount();
+    });
+
+    expect(updateSessionState).not.toHaveBeenCalled();
+  });
+
+  it("still saves for the owner", async () => {
+    await mountHost({ appAiEnabled: true });
+    vi.useFakeTimers();
+
+    await send({ type: "change", patch: { keep: 1 } });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1000);
+    });
+
+    expect(updateSessionState).toHaveBeenCalledTimes(1);
+    expect(sessionWrites[0].args.patch).toEqual({ keep: 1 });
+  });
+});
 
 describe("CodeArtifactWebView — app AI requests", () => {
   it("answers a character request from the session action and reports the turn", async () => {
@@ -484,5 +551,88 @@ describe("CodeArtifactWebView — character lines", () => {
     expect(received().find((m) => m.type === "init")).toMatchObject({
       characterLine: { id: "line-1", line: "Beep. Hello!", mood: "happy" },
     });
+  });
+});
+
+// ExternalAppHost keeps this host mounted at the app root, outside every
+// screen's error boundary, so a failed app-state read must not throw, and must
+// not pass for "no saved state" either.
+describe("CodeArtifactWebView — a failing app-state read", () => {
+  const savedState = {
+    doc: { score: 7 },
+    actions: [],
+    log: [],
+    version: 3,
+    updatedAt: 1,
+  };
+
+  it("with nothing loaded yet, offers Try again and never starts the app", async () => {
+    queryResults.set("appStates.getSessionState", new Error("server error"));
+    await mountHost();
+
+    expect(received().some((m) => m.type === "init")).toBe(false);
+    expect(sessionWrites).toHaveLength(0);
+    expect(emptyState.props).toMatchObject({
+      title: "This app couldn't load",
+      cta: { label: "Try again" },
+    });
+  });
+
+  it("Try again re-runs the read and starts the app from its answer", async () => {
+    queryResults.set("appStates.getSessionState", new Error("server error"));
+    const { renderer } = await mountHost();
+    const tryAgain = emptyState.props!.cta!.onPress;
+
+    // The server would answer now, but the failed subscription stays failed
+    // (as Convex's does) until it is dropped and made again.
+    queryResults.set("appStates.getSessionState", savedState);
+    await act(async () => {
+      renderer.update(
+        createElement(CodeArtifactWebView, {
+          scope,
+          content: "<!doctype html><html><body></body></html>",
+        }),
+      );
+    });
+    expect(received().some((m) => m.type === "init")).toBe(false);
+
+    emptyState.props = null;
+    await act(async () => {
+      tryAgain();
+    });
+
+    expect(received().find((m) => m.type === "init")).toMatchObject({
+      doc: { score: 7 },
+    });
+    expect(emptyState.props).toBeNull();
+    expect(sessionWrites).toHaveLength(0);
+  });
+
+  it("keeps the last saved state while the read fails", async () => {
+    queryResults.set("appStates.getSessionState", savedState);
+    const { renderer } = await mountHost();
+    expect(received().find((m) => m.type === "init")).toMatchObject({
+      doc: { score: 7 },
+    });
+    const before = received().length;
+
+    queryResults.set("appStates.getSessionState", new Error("server error"));
+    await act(async () => {
+      renderer.update(
+        createElement(CodeArtifactWebView, {
+          scope,
+          content: "<!doctype html><html><body></body></html>",
+        }),
+      );
+    });
+
+    // Nothing re-sent: the page keeps the state it has, and never sees an
+    // empty doc in place of the saved one.
+    expect(received().slice(before).filter((m) => m.type !== "response")).toEqual(
+      [],
+    );
+    expect(sessionWrites).toHaveLength(0);
+    // The app keeps running on its state, so no failure is shown over it.
+    expect(emptyState.props).toBeNull();
   });
 });

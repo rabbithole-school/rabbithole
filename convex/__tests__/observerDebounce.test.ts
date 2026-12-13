@@ -3,6 +3,10 @@ import { afterEach, describe, expect, test, vi } from "vitest";
 import schema from "../schema";
 import { internal } from "../_generated/api";
 import type { Id } from "../_generated/dataModel";
+import {
+  OBSERVER_DEBOUNCE_IDLE_MS as QUIET,
+  OBSERVER_DEBOUNCE_MAX_WAIT_MS as MAX_WAIT,
+} from "../lib/observerShared";
 
 const modules = (
   import.meta as ImportMeta & {
@@ -74,7 +78,7 @@ describe("observer trigger debounce", () => {
     const pending = jobs.filter((job) => job.state.kind === "pending");
     expect(pending).toHaveLength(1);
     expect(jobs.filter((job) => job.state.kind === "canceled")).toHaveLength(2);
-    expect(pending[0].scheduledTime).toBe(t0 + 100_000);
+    expect(pending[0].scheduledTime).toBe(t0 + 40_000 + QUIET);
 
     const session = await t.run((ctx) => ctx.db.get(sessionId));
     expect(session?.observerPendingJobId).toBe(pending[0]._id);
@@ -88,8 +92,8 @@ describe("observer trigger debounce", () => {
     const sessionId = await seedSession(t);
 
     await finalize(t, sessionId);
-    // A direct run (requestRecap) starts 10s in, while the debounced job is
-    // still 50s out — that queued job would only re-read, so it is cancelled.
+    // A direct run (requestRecap) starts 10s in, while the queued job is
+    // minutes out — that queued job would only re-read, so it is cancelled.
     vi.setSystemTime(t0 + 10_000);
     await t.mutation(internal.analysisHelpers.beginObserverRun, { sessionId });
     vi.setSystemTime(t0 + 100_000);
@@ -99,7 +103,7 @@ describe("observer trigger debounce", () => {
     expect(jobs.filter((job) => job.state.kind === "canceled")).toHaveLength(1);
     const pending = jobs.filter((job) => job.state.kind === "pending");
     expect(pending).toHaveLength(1);
-    expect(pending[0].scheduledTime).toBe(t0 + 160_000);
+    expect(pending[0].scheduledTime).toBe(t0 + 100_000 + QUIET);
     const session = await t.run((ctx) => ctx.db.get(sessionId));
     expect(session?.observerPendingSince).toBe(t0 + 100_000);
   });
@@ -111,9 +115,9 @@ describe("observer trigger debounce", () => {
     const sessionId = await seedSession(t);
 
     await finalize(t, sessionId);
-    // convex-test never fires jobs, so at t=65s the t=60s job still reads as
-    // `pending` — exactly what a lagging scheduler looks like to the trigger.
-    vi.setSystemTime(t0 + 65_000);
+    // convex-test never fires jobs, so 5s after it was due the job still reads
+    // as `pending` — exactly what a lagging scheduler looks like to the trigger.
+    vi.setSystemTime(t0 + QUIET + 5_000);
     await finalize(t, sessionId);
     let jobs = await observerJobs(t);
     expect(jobs).toHaveLength(1);
@@ -134,18 +138,22 @@ describe("observer trigger debounce", () => {
     const t = convexTest(schema, modules);
     const sessionId = await seedSession(t);
 
-    for (const elapsed of [0, 50_000, 100_000, 150_000]) {
+    // A turn every 4 minutes never leaves a 5-minute quiet stretch.
+    const MIN = 60_000;
+    for (const elapsed of [0, 4 * MIN, 8 * MIN, 12 * MIN, 16 * MIN]) {
       vi.setSystemTime(t0 + elapsed);
       await finalize(t, sessionId);
     }
     const jobsAtDeadline = await observerJobs(t);
-    expect(jobsAtDeadline).toHaveLength(4);
-    expect(jobsAtDeadline.filter((job) => job.state.kind === "canceled")).toHaveLength(3);
+    // The turn at 8 minutes caps the read at the 10-minute deadline; the turns
+    // at 12 and 16 leave it alone.
+    expect(jobsAtDeadline).toHaveLength(3);
+    expect(jobsAtDeadline.filter((job) => job.state.kind === "canceled")).toHaveLength(2);
     expect(jobsAtDeadline.filter((job) => job.state.kind === "pending")[0].scheduledTime).toBe(
-      t0 + 180_000,
+      t0 + MAX_WAIT,
     );
 
-    for (const elapsed of [200_000, 250_000]) {
+    for (const elapsed of [20 * MIN, 24 * MIN]) {
       vi.setSystemTime(t0 + elapsed);
       await finalize(t, sessionId);
       expect(await observerJobs(t)).toHaveLength(jobsAtDeadline.length);
@@ -154,7 +162,7 @@ describe("observer trigger debounce", () => {
     const jobs = await observerJobs(t);
     const pending = jobs.filter((job) => job.state.kind === "pending");
     expect(pending).toHaveLength(1);
-    expect(pending[0].scheduledTime).toBe(t0 + 180_000);
+    expect(pending[0].scheduledTime).toBe(t0 + MAX_WAIT);
   });
 
   test("beginObserverRun only cancels a pending stamped job", async () => {

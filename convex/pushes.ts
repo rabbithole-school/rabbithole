@@ -859,7 +859,7 @@ async function hydratePush(
     // to remember the rule.
     blocking: isPushBlocking(push, clock),
     endsAt: explicitFocusEnd(push),
-    openUntil: pushOpenUntil(push, clock.timeZone),
+    openUntil: pushOpenUntil(push),
     dueAt: homeworkDueAt(push),
     setAt: push.setAt,
   };

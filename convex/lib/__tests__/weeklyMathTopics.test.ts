@@ -4,7 +4,6 @@ import {
   topicKey,
   weeklyMathTopics,
   type WeeklyMathTopicAttempt,
-  type WeeklyMathTopicErrorEvent,
 } from "../practice/weeklyMathTopics";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -28,21 +27,6 @@ function attempt(
   };
 }
 
-function event(
-  nodeKey: string,
-  itemId: string,
-  createdAt: number,
-  pattern = "REVERSED_OPERANDS",
-): WeeklyMathTopicErrorEvent {
-  return {
-    nodeKey,
-    domain: "whole-number-arithmetic",
-    pattern,
-    itemId,
-    createdAt,
-  };
-}
-
 describe("weeklyMathTopics", () => {
   test("selects repeated misses without classified error events", () => {
     const rows = [
@@ -50,7 +34,7 @@ describe("weeklyMathTopics", () => {
       attempt("grouping", "b", NOW),
     ];
 
-    expect(weeklyMathTopics([], rows, SINCE, NOW)).toMatchObject([
+    expect(weeklyMathTopics(rows, SINCE, NOW)).toMatchObject([
       {
         nodeKey: "grouping",
         tier: "watching",
@@ -71,7 +55,7 @@ describe("weeklyMathTopics", () => {
     ];
 
     expect(
-      weeklyMathTopics([], attempts, SINCE, NOW),
+      weeklyMathTopics(attempts, SINCE, NOW),
     ).toMatchObject([
       {
         nodeKey: "grouping",
@@ -84,7 +68,7 @@ describe("weeklyMathTopics", () => {
     ]);
 
     const twoSittings = [attempts[0], attempts[1], { ...attempts[2], createdAt: NOW - DAY_MS + 60_000 }];
-    expect(weeklyMathTopics([], twoSittings, SINCE, NOW)[0]?.tier).toBe(
+    expect(weeklyMathTopics(twoSittings, SINCE, NOW)[0]?.tier).toBe(
       "watching",
     );
   });
@@ -95,11 +79,11 @@ describe("weeklyMathTopics", () => {
       attempt("grouping", "b", NOW),
     ];
     const lastWeek = new Set([topicKey("whole-number-arithmetic", "grouping")]);
-    expect(weeklyMathTopics([], rows, SINCE, NOW, lastWeek)[0]).toMatchObject({
+    expect(weeklyMathTopics(rows, SINCE, NOW, lastWeek)[0]).toMatchObject({
       tier: "persistent",
       recurred: true,
     });
-    expect(weeklyMathTopics([], rows, SINCE, NOW)[0]?.tier).toBe("watching");
+    expect(weeklyMathTopics(rows, SINCE, NOW)[0]?.tier).toBe("watching");
   });
 
   test("keeps unanswered misses apart as not learned yet until they recur", () => {
@@ -108,13 +92,13 @@ describe("weeklyMathTopics", () => {
       attempt("grouping", "b", NOW - DAY_MS, { answerText: " " }),
       attempt("grouping", "c", NOW, { explanationReason: "dont_know" }),
     ];
-    expect(weeklyMathTopics([], rows, SINCE, NOW)[0]).toMatchObject({
+    expect(weeklyMathTopics(rows, SINCE, NOW)[0]).toMatchObject({
       tier: "notYet",
       notAttempted: true,
       missSittingCount: 3,
     });
     const lastWeek = new Set([topicKey("whole-number-arithmetic", "grouping")]);
-    expect(weeklyMathTopics([], rows, SINCE, NOW, lastWeek)[0]?.tier).toBe(
+    expect(weeklyMathTopics(rows, SINCE, NOW, lastWeek)[0]?.tier).toBe(
       "persistent",
     );
   });
@@ -128,7 +112,7 @@ describe("weeklyMathTopics", () => {
         attempt("grouping", `ok${i}`, NOW - 2 * DAY_MS + 1_000 + i, { correct: true }),
       ),
     ].sort((a, b) => (a.createdAt ?? 0) - (b.createdAt ?? 0));
-    expect(weeklyMathTopics([], rows, SINCE, NOW)[0]).toMatchObject({
+    expect(weeklyMathTopics(rows, SINCE, NOW)[0]).toMatchObject({
       tier: "settled",
       missCount: 3,
       latestAttemptCorrect: false,
@@ -143,14 +127,15 @@ describe("weeklyMathTopics", () => {
       attempt("grouping", "c", first + SPIRAL_GAP_MS + 1),
     ];
 
+    // One sitting, three misses in a row on one topic: a same-sitting run,
+    // which reads persistent (with or without a step-in record).
     expect(
-      weeklyMathTopics([], sameDayAttempts, SINCE, NOW)[0],
-    ).toMatchObject({ tier: "watching", missSittingCount: 1 });
+      weeklyMathTopics(sameDayAttempts, SINCE, NOW)[0],
+    ).toMatchObject({ tier: "persistent", missSittingCount: 1, sameSittingRunCount: 1 });
 
     const nextDayAttempt = attempt("grouping", "c", first + DAY_MS);
     expect(
       weeklyMathTopics(
-        [],
         [sameDayAttempts[0], sameDayAttempts[1], nextDayAttempt],
         SINCE,
         NOW,
@@ -159,6 +144,7 @@ describe("weeklyMathTopics", () => {
       tier: "watching",
       missSittingCount: 2,
       dayCount: 2,
+      sameSittingRunCount: 0,
     });
   });
 
@@ -171,7 +157,7 @@ describe("weeklyMathTopics", () => {
       attempt("grouping", "resolved", NOW, { correct: true }),
     ];
     expect(
-      weeklyMathTopics([], attempts, SINCE, NOW)[0],
+      weeklyMathTopics(attempts, SINCE, NOW)[0],
     ).toMatchObject({
       tier: "settled",
       missCount: 3,
@@ -188,19 +174,19 @@ describe("weeklyMathTopics", () => {
       attempt("grouping", "c", NOW - 60_000),
       attempt("grouping", "helped", NOW, { correct: true, scaffolded: true }),
     ];
-    expect(weeklyMathTopics([], rows, SINCE, NOW)[0]).toMatchObject({
+    expect(weeklyMathTopics(rows, SINCE, NOW)[0]).toMatchObject({
       tier: "persistent",
       latestAttemptCorrect: true,
     });
     const unassisted = [...rows.slice(0, 3), attempt("grouping", "alone", NOW, { correct: true })];
-    expect(weeklyMathTopics([], unassisted, SINCE, NOW)[0]?.tier).toBe("settled");
+    expect(weeklyMathTopics(unassisted, SINCE, NOW)[0]?.tier).toBe("settled");
     // An unaided recovery followed by one helped answer stays settled.
     const recoveredThenHelped = [
       ...rows.slice(0, 3),
       attempt("grouping", "alone", NOW - 30_000, { correct: true }),
       attempt("grouping", "helped", NOW, { correct: true, scaffolded: true }),
     ];
-    expect(weeklyMathTopics([], recoveredThenHelped, SINCE, NOW)[0]?.tier).toBe("settled");
+    expect(weeklyMathTopics(recoveredThenHelped, SINCE, NOW)[0]?.tier).toBe("settled");
   });
 
   test("treats an open three-misses-in-a-row step-in as persistent", () => {
@@ -216,7 +202,7 @@ describe("weeklyMathTopics", () => {
         },
       }),
     ];
-    expect(weeklyMathTopics([], rows, SINCE, NOW)[0]).toMatchObject({
+    expect(weeklyMathTopics(rows, SINCE, NOW)[0]).toMatchObject({
       tier: "persistent",
       missCount: 3,
       breakerCount: 1,
@@ -238,7 +224,7 @@ describe("weeklyMathTopics", () => {
         },
       }),
     ];
-    expect(weeklyMathTopics([], excludedMiss, SINCE, NOW)[0]).toMatchObject({
+    expect(weeklyMathTopics(excludedMiss, SINCE, NOW)[0]).toMatchObject({
       breakerCount: 0,
     });
 
@@ -257,7 +243,7 @@ describe("weeklyMathTopics", () => {
         },
       }),
     ];
-    expect(weeklyMathTopics([], excludedCorrect, SINCE, NOW)[0]).toMatchObject({
+    expect(weeklyMathTopics(excludedCorrect, SINCE, NOW)[0]).toMatchObject({
       breakerCount: 0,
     });
   });
@@ -291,7 +277,7 @@ describe("weeklyMathTopics", () => {
       }),
     ];
 
-    expect(weeklyMathTopics([], rows, SINCE, NOW)[0]).toMatchObject({
+    expect(weeklyMathTopics(rows, SINCE, NOW)[0]).toMatchObject({
       tier: "settled",
       missCount: 3,
       breakerCount: 1,
@@ -328,7 +314,7 @@ describe("weeklyMathTopics", () => {
       }),
     ];
 
-    expect(weeklyMathTopics([], rows, SINCE, NOW)[0]).toMatchObject({
+    expect(weeklyMathTopics(rows, SINCE, NOW)[0]).toMatchObject({
       tier: "persistent",
       missCount: 4,
       breakerCount: 1,
@@ -352,7 +338,7 @@ describe("weeklyMathTopics", () => {
     ];
 
     expect(
-      weeklyMathTopics([], rows, SINCE, NOW).find(
+      weeklyMathTopics(rows, SINCE, NOW).find(
         ({ nodeKey }) => nodeKey === "grouping",
       ),
     ).toMatchObject({
@@ -362,33 +348,9 @@ describe("weeklyMathTopics", () => {
     });
   });
 
-  test("uses classified patterns only as optional explanation", () => {
-    const first = NOW - 2 * DAY_MS;
-    const attempts = [
-      attempt("grouping", "a", first),
-      attempt("grouping", "b", NOW),
-    ];
-    expect(
-      weeklyMathTopics(
-        [
-          event("grouping", "a", first, "REVERSED_OPERANDS"),
-          event("grouping", "unmatched", NOW, "DROPPED_CARRY"),
-        ],
-        attempts,
-        SINCE,
-        NOW,
-      )[0],
-    ).toMatchObject({
-      tier: "watching",
-      pattern: "REVERSED_OPERANDS",
-      patternDescription: expect.any(String),
-    });
-  });
-
   test("ignores retries, future attempts, and one-off misses", () => {
     expect(
       weeklyMathTopics(
-        [],
         [
           attempt("one-off", "a", NOW),
           attempt("retry-only", "b", NOW, { retry: true }),
@@ -419,7 +381,7 @@ describe("weeklyMathTopics", () => {
     ];
 
     expect(
-      weeklyMathTopics([], rows, SINCE, NOW).map(({ nodeKey, tier }) => ({
+      weeklyMathTopics(rows, SINCE, NOW).map(({ nodeKey, tier }) => ({
         nodeKey,
         tier,
       })),
@@ -446,7 +408,7 @@ describe("weeklyMathTopics", () => {
       }),
     ];
 
-    expect(weeklyMathTopics([], rows, SINCE, NOW)[0]?.missExamples).toEqual([
+    expect(weeklyMathTopics(rows, SINCE, NOW)[0]?.missExamples).toEqual([
       {
         stem: "8 + 2 × 3",
         learnerAnswer: "30",

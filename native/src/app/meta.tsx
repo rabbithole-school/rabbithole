@@ -7,9 +7,9 @@ import {
   ScrollView,
   StyleSheet,
   Text,
-  TextInput,
   View,
 } from "react-native";
+import type { ScrollViewInstance, TextInputInstance } from "react-native";
 import * as Haptics from "expo-haptics";
 import { SymbolView } from "expo-symbols";
 
@@ -110,7 +110,7 @@ export function ReflectionChat({
   colors: ReturnType<typeof useColors>;
   styles: ReturnType<typeof makeStyles>;
 }) {
-  const scrollRef = useRef<ScrollView>(null);
+  const scrollRef = useRef<ScrollViewInstance>(null);
   const scrollToEnd = useCallback(() => {
     scrollRef.current?.scrollToEnd({ animated: true });
   }, []);
@@ -304,7 +304,7 @@ function ChatComposer({
   styles: ReturnType<typeof makeStyles>;
 }) {
   const [input, setInput] = useState("");
-  const inputRef = useRef<TextInput>(null);
+  const inputRef = useRef<TextInputInstance>(null);
   const voice = useVoiceDictation();
 
   // A spark chip was tapped: pre-fill the composer with its phrase so the kid

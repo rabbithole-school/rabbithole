@@ -11,8 +11,9 @@
  *   No end (until cleared)     → "No end date"
  *
  * Reads the stored fields only (convex/lib/giveWindow.ts maps each finish
- * onto mode / endsAt / dueAt), and tells open-until from in-class with the one
- * helper, shared/openUntil.ts. Teacher-facing only: scholars never see it.
+ * onto mode / endsAt / dueAt, and the finish onto the stored kind), and tells
+ * open-until from in-class with the one helper, shared/openUntil.ts.
+ * Teacher-facing only: scholars never see it.
  * The mode still picks the badge's icon and color (lib/activityMode.tsx).
  */
 import { dueStatus } from "@/shared/institutionDay";
@@ -56,7 +57,7 @@ export function giveBadge(
       : { kind: "noEnd", text: NO_END_LABEL };
   }
   const sent = entry.setAt != null;
-  if (isOpenUntil(entry, timeZone)) {
+  if (isOpenUntil(entry)) {
     const closesAt = entry.endsAt!;
     // A give that never went out never closed (same rule as the Run page's
     // `openUntilClosedLine`, which only reads sent entries).

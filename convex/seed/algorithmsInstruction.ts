@@ -33,7 +33,7 @@ export const ALGORITHMS_STRAND_LAUNCHPADS: SeedLaunchpad[] = [
       },
       {
         kind: "micro_explain",
-        text: "To compare two programs, count their steps for an input of size n. A loop over n items takes about n steps. A loop inside a loop takes n · n. A loop that halves n takes very few. What matters most is how fast the count grows as n gets big.",
+        text: "To compare two programs, count their steps for an input of size n. A loop over n items takes about n steps. A loop inside a loop, when both run n times, takes n · n. A loop that halves n takes very few. What matters most is how fast the count grows as n gets big.",
       },
       {
         kind: "worked_example",

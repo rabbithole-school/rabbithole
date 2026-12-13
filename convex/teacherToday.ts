@@ -6,10 +6,7 @@ import type { QueryCtx } from "./_generated/server";
 import { activityCounts, digestWatermarkTrails } from "./classDigests";
 import { coreGrid, closureForInstitutionOnDay, currentWeekStartMs } from "./masterSchedule";
 import { currentReportingPeriod } from "./reportingPeriods";
-import {
-  ROSTER_PULSE_WINDOW_DAYS,
-  rosterPulseForScholarIds,
-} from "./scholars";
+import { observerReadsForScholarIds } from "./scholars";
 import { teacherQuery } from "./lib/customFunctions";
 import {
   resolveInstitutionLens,
@@ -29,9 +26,7 @@ import {
   QUEST_STALLED_MS,
   questsForScholar,
 } from "./lib/questLifecycle";
-import { openPracticeFlags } from "./lib/practiceFlags";
 import { STRUGGLING_MISS_THRESHOLD } from "./lib/practice/scheduler";
-import type { ScholarPulse } from "./lib/rosterPulse";
 import { scholarSlug } from "./lib/channels";
 import { effectiveInstitutionTimeZone } from "./lib/institutionTime";
 import {
@@ -122,28 +117,12 @@ async function scopedScholars(
 // The observer's summary is a present-tense snapshot of one moment in a
 // session ("Session just opened…; no substantive engagement yet"). Rendered
 // verbatim weeks later it reads as a live claim about a scholar who may simply
-// not have worked since. Past this age, drop the narrative and fall back to
-// the tag/trend clauses — the same drop-don't-hedge policy as
-// digestWatermarkTrails ("better to drop it than surface a stale claim").
-// Anchored to this lane's existing idle clock: once a session is old enough to
-// be "gone quiet", its analysis is too old to narrate the present.
+// not have worked since. Past this age the reason line leaves it out — the
+// same drop-don't-hedge policy as digestWatermarkTrails ("better to drop it
+// than surface a stale claim"). Anchored to this lane's existing idle clock:
+// once a session is old enough to be "gone quiet", its analysis is too old to
+// narrate the present. Only analyses inside this window are read.
 const STALE_NARRATIVE_MS = QUEST_STALLED_MS;
-
-function attentionReason(pulse: ScholarPulse, now: number): string {
-  // Age the summary by its OWN timestamp, not lastAnalysisAt — the newest
-  // analysis can carry an empty summary, leaving latestSummary on an older row.
-  const narrativeIsFresh =
-    pulse.latestSummaryAt != null &&
-    now - pulse.latestSummaryAt <= STALE_NARRATIVE_MS;
-  if (narrativeIsFresh && pulse.latestSummary) return pulse.latestSummary;
-  if (pulse.concernFlags.length > 0) {
-    return pulse.concernFlags.join("; ");
-  }
-  if (pulse.trend === "down") {
-    return "Recent engagement has been trending down.";
-  }
-  return "Recent engagement needs a look.";
-}
 
 /**
  * How many of a scholar's skills are currently "struggling" (red) — the
@@ -174,39 +153,31 @@ function struggleReasonText(count: number): string {
   return `${STRUGGLING_TITLE_LABEL} on ${count} skill${count === 1 ? "" : "s"}.`;
 }
 
+/**
+ * Today's "Needs a look" lane. A scholar is in it for real work that has
+ * stalled or gone wrong: a stalled Quest, or skills that are struggling. The
+ * observer's latest sentence, when fresh, leads the reason line to say what
+ * the scholar was doing; it never puts a scholar in the lane or moves one up.
+ * (Until Dec 2026 the observer's concern level did both, and one free-text
+ * concern flag was enough to qualify.)
+ */
 async function needsALookRows(
   ctx: QueryCtx,
   scholars: ScopedScholar[],
   now: number,
 ) {
-  const pulses = await rosterPulseForScholarIds(
-    ctx,
-    scholars.map((scholar) => scholar._id),
-    now - ROSTER_PULSE_WINDOW_DAYS * DAY_MS,
-  );
-  const pulseByScholar = new Map(
-    pulses.map((pulse) => [pulse.scholarId, pulse]),
-  );
-
-  const rows: Array<{
-    scholarId: Id<"users">;
-    name: string;
-    reason: string;
+  const flagged: Array<{
+    scholar: ScopedScholar;
+    stalled: boolean;
+    struggleCount: number;
     sessionId?: Id<"sessions">;
-    attentionScore: number;
   }> = [];
 
   for (const scholar of scholars) {
-    const pulse = pulseByScholar.get(String(scholar._id));
     const quests = await questsForScholar(ctx, scholar._id);
     const stalledQuest = quests.find((quest) => isStalledQuest(quest, now));
     const struggleCount = await strugglingSkillCount(ctx, scholar._id);
-    if (
-      (!pulse || pulse.attentionLevel === "ok") &&
-      !stalledQuest &&
-      struggleCount === 0
-    )
-      continue;
+    if (!stalledQuest && struggleCount === 0) continue;
 
     let sessionId: Id<"sessions"> | undefined;
     if (stalledQuest) {
@@ -233,43 +204,57 @@ async function needsALookRows(
         )[0];
       sessionId = latest?._id;
     }
+    flagged.push({
+      scholar,
+      stalled: stalledQuest !== undefined,
+      struggleCount,
+      sessionId,
+    });
+  }
 
-    const pulseReason =
-      pulse && pulse.attentionLevel !== "ok"
-        ? attentionReason(pulse, now)
-        : null;
-    // Compose the reason from whichever signals fired, preserving the existing
-    // pulse/stalled phrasing exactly and appending the struggle clause.
+  // Read the observer only for scholars already in the lane, and only inside
+  // the freshness window, so every summary returned is fresh enough to show.
+  const reads = await observerReadsForScholarIds(
+    ctx,
+    flagged.map(({ scholar }) => scholar._id),
+    now - STALE_NARRATIVE_MS,
+  );
+  const summaryByScholar = new Map(
+    reads.map((read) => [read.scholarId, read.latestSummary]),
+  );
+
+  const rows = flagged.map(({ scholar, stalled, struggleCount, sessionId }) => {
+    const summary = summaryByScholar.get(String(scholar._id)) ?? null;
     const clauses: string[] = [];
-    if (pulseReason) clauses.push(pulseReason);
-    if (stalledQuest) {
+    if (summary) clauses.push(summary);
+    if (stalled) {
       clauses.push(
-        pulseReason
+        summary
           ? "An active session has also gone quiet."
           : "An active session has gone quiet.",
       );
     }
     if (struggleCount > 0) clauses.push(struggleReasonText(struggleCount));
-    const reason = clauses.join(" ");
-
-    rows.push({
+    return {
       scholarId: scholar._id,
       name: scholarName(scholar),
-      reason,
+      reason: clauses.join(" "),
       ...(sessionId ? { sessionId } : {}),
-      // A struggle nudges the sort like an observer concern flag (~1.5 each,
-      // capped) so a "needs review" scholar isn't buried under engagement dips.
-      attentionScore:
-        (pulse?.attentionScore ?? 0) + Math.min(struggleCount, 3) * 1.5,
-    });
-  }
+      stalled,
+      struggleCount,
+    };
+  });
 
+  // Most struggling skills first, then a stalled Quest, then by name.
   rows.sort(
     (a, b) =>
-      b.attentionScore - a.attentionScore ||
+      b.struggleCount - a.struggleCount ||
+      Number(b.stalled) - Number(a.stalled) ||
       a.name.localeCompare(b.name),
   );
-  return rows.map(({ attentionScore: _attentionScore, ...row }) => row);
+  return rows.map(
+    ({ stalled: _stalled, struggleCount: _struggleCount, ...row }) => row,
+  );
 }
 
 async function waitingOnYouRows(
@@ -719,7 +704,7 @@ async function overnightRows(
   title: string;
   coversLookBack: boolean;
   rows: Array<{
-    kind: "practice" | "frontier" | "misconceptions";
+    kind: "practice" | "frontier";
     label: string;
     href: string;
     verb: string;
@@ -731,11 +716,8 @@ async function overnightRows(
     now,
     timeZone,
   );
-  const scholarById = new Map(
-    scholars.map((scholar) => [String(scholar._id), scholar]),
-  );
   const rows: Array<{
-    kind: "practice" | "frontier" | "misconceptions";
+    kind: "practice" | "frontier";
     label: string;
     href: string;
     verb: string;
@@ -794,37 +776,6 @@ async function overnightRows(
       } ${recencyPhrase(frontierLatestAt, now, timeZone)}.`,
       href: "/teacher/math-skills",
       verb: "See skills",
-    });
-  }
-
-  let newlyOpened = 0;
-  let misconceptionLatestAt = 0;
-  const flagScholarIds = new Set<string>();
-  for (const scholar of scholars) {
-    const flags = await openPracticeFlags(ctx, scholar._id, {}, now);
-    for (const { patterns } of flags) {
-      for (const open of patterns) {
-        if (open.openedAt < since) continue;
-        newlyOpened += 1;
-        flagScholarIds.add(String(scholar._id));
-        misconceptionLatestAt = Math.max(misconceptionLatestAt, open.openedAt);
-      }
-    }
-  }
-  if (newlyOpened > 0) {
-    const onlyScholar =
-      flagScholarIds.size === 1
-        ? scholarById.get([...flagScholarIds][0])
-        : null;
-    rows.push({
-      kind: "misconceptions",
-      label: `${newlyOpened} recurring misconception ${
-        newlyOpened === 1 ? "signal opened" : "signals opened"
-      } ${recencyPhrase(misconceptionLatestAt, now, timeZone)}.`,
-      href: onlyScholar
-        ? scholarHref(onlyScholar, "map")
-        : "/teacher/math-skills",
-      verb: onlyScholar ? "Open map" : "See skills",
     });
   }
 

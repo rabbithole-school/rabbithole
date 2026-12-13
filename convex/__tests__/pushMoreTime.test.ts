@@ -223,13 +223,13 @@ describe("give more time (add to the live audience)", () => {
       setAt: Date.now() - 60_000,
       startsAt: Date.now() - 60_000,
       endsAt: Date.now() + HOUR,
+      openUntilKind: false,
       scholarIds: [w.a],
     };
     await setEntry(t, w.assignmentId, focusForA);
     // Homework for B over A's live focus.
     await expect(pushMoreTime(t, w, [w.b])).rejects.toThrow(/live as in-class work/);
-    // Read back with its finish, from the stored `focus` kind (TRA-726).
-    expect(await entryOf(t, w.assignmentId)).toEqual({ ...focusForA, openUntilKind: false });
+    expect(await entryOf(t, w.assignmentId)).toEqual(focusForA);
 
     // Class focus for B over A's live homework.
     const homeworkForA: Entry = {

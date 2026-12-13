@@ -15,6 +15,7 @@
  * Pure helpers only; the gated write lives in convex/spottedFlair.ts.
  */
 
+import { isWorldContract, type BuildContract } from "./buildContract";
 import type { ObserverResult } from "./observerShared";
 
 /**
@@ -98,11 +99,20 @@ export function cleanSpottedFlairText(
  */
 export function spottedFlairListedGoals(args: {
   rubric?: string | null;
-  buildContract?: { gate?: string; invariants?: string[] } | null;
+  buildContract?: {
+    gate?: string;
+    invariants?: string[];
+    world?: string;
+  } | null;
 }): string | null {
   const parts: string[] = [];
   const rubric = args.rubric?.trim();
   if (rubric) parts.push(rubric);
+  // A world's truths are not goals the session pays for elsewhere: they are
+  // the hidden truths a scholar earns flair for finding (`observerHiddenTruths`).
+  if (isWorldContract(args.buildContract)) {
+    return parts.length > 0 ? parts.join("\n") : null;
+  }
   const gate = args.buildContract?.gate?.trim();
   const invariants = (args.buildContract?.invariants ?? [])
     .map((line) => line.trim())
@@ -122,4 +132,80 @@ export function spottedFlairListedGoals(args: {
 /** The flair id: one per scholar turn, so a re-reading observer is a no-op. */
 export function spottedFlairId(sourceMessageId: string): string {
   return `spotted:${sourceMessageId}`;
+}
+
+/**
+ * Found truths (Andy, 2026-11-24). A world-shape app contract
+ * (convex/lib/buildContract.ts) holds one to three cause-and-effect truths the
+ * scholar never sees; the app behaves by them, so a scholar finds them by
+ * trying things. When a scholar puts one in their own words, the observer
+ * awards spotted flair for it, stamped with the truth's index into
+ * `buildContract.invariants`.
+ *
+ * The number of truths bounds them (one per truth per session, at most
+ * three), so the per-session and weekly caps above neither count them nor
+ * block them. The teacher's sentence never reaches the scholar: the flair
+ * stores only the index and the observer's label and note.
+ */
+export type HiddenTruths = {
+  /** What the app is a model of. */
+  world: string;
+  /** The one question the scholar sees (an invitation, so an echo is not a find). */
+  question: string;
+  /** Truths this session has not found, numbered from 1 as the observer reads them. */
+  unfound: Array<{ number: number; text: string }>;
+  /** Truths already found in this session: no second flair, never spotted. */
+  found: string[];
+};
+
+/** Whether a flair entry is a found truth rather than an idea of the scholar's own. */
+export function isFoundTruthFlair(flair: { truthIndex?: number }): boolean {
+  return flair.truthIndex !== undefined;
+}
+
+/** The truths a session's flair has already claimed, removed ones included. */
+export function foundTruthIndices(
+  flairs: ReadonlyArray<{ truthIndex?: number }> | undefined,
+): Set<number> {
+  const found = new Set<number>();
+  for (const flair of flairs ?? []) {
+    if (flair.truthIndex !== undefined) found.add(flair.truthIndex);
+  }
+  return found;
+}
+
+/**
+ * What the observer is told about a world's truths, or null for every other
+ * session, whose observer prompt stays exactly as it was.
+ */
+export function observerHiddenTruths(
+  // Any contract an activity can carry, mission shape (gate, freedoms) included.
+  buildContract: Partial<BuildContract> | null | undefined,
+  found: ReadonlySet<number>,
+): HiddenTruths | null {
+  if (!isWorldContract(buildContract)) return null;
+  const result: HiddenTruths = {
+    world: buildContract?.world?.trim() ?? "",
+    question: buildContract?.question?.trim() ?? "",
+    unfound: [],
+    found: [],
+  };
+  (buildContract?.invariants ?? []).forEach((line, index) => {
+    const text = line.trim();
+    if (!text) return;
+    if (found.has(index)) result.found.push(text);
+    else result.unfound.push({ number: index + 1, text });
+  });
+  return result.unfound.length + result.found.length > 0 ? result : null;
+}
+
+/** The observer's `truth` number → its invariants index, only while unfound. */
+export function unfoundTruthIndex(
+  truths: HiddenTruths | null,
+  truthNumber: number | undefined,
+): number | null {
+  if (!truths || truthNumber === undefined) return null;
+  return truths.unfound.some((truth) => truth.number === truthNumber)
+    ? truthNumber - 1
+    : null;
 }

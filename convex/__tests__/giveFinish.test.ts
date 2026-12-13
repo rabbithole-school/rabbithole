@@ -1,7 +1,7 @@
 import { convexTest, type TestConvex } from "convex-test";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import schema from "../schema";
-import { readSchedule } from "../lib/scheduleStore";
+import { readSchedule, writeSchedule } from "../lib/scheduleStore";
 import { api, internal } from "../_generated/api";
 import type { ActionCtx } from "../_generated/server";
 import type { Doc, Id } from "../_generated/dataModel";
@@ -1356,6 +1356,7 @@ describe("round 2 #4: Run-page answers outrank a linked grid cell too", () => {
         mode: "classFocus",
         startsAt: UTC_TUE_0900 + 24 * 3_600_000,
         endsAt: UTC_TUE_1015 + 24 * 3_600_000,
+        openUntilKind: false,
       });
     });
     return placementId;
@@ -1378,7 +1379,6 @@ describe("round 2 #4: Run-page answers outrank a linked grid cell too", () => {
           scholarIds: planned.scholarIds ?? null,
         },
         Date.now(),
-        TIME_ZONE,
       ),
     });
     expect((await t.run((ctx) => ctx.db.get(placementId)))!.activityId).toBeUndefined();
@@ -1437,9 +1437,56 @@ describe("round 2 #7: editing live work never stores an expired focus", () => {
     });
     const entry = await entryFor(t, w.assignmentId, w.activityA);
     expect(entry.mode).toBe("classFocus");
-    expect(entry.setAt).toBe(TUESDAY_930AM);
+    // Live homework given again in class is a new class occurrence: it
+    // starts now (TRA-638).
+    expect(entry.setAt).toBe(UTC_TUE_1020);
     // No class at 10:20, so it ends with the school day — never 10:15.
     expect(entry.endsAt).toBe(UTC_TUE_END);
+  });
+
+  test("a live untimed focus from Monday, given again in class on Tuesday, starts now", async () => {
+    vi.setSystemTime(UTC_TUE_0902);
+    const t = convexTest(schema, modules);
+    const w = await seedWorld(t, { bellSchedule: true });
+    // Live since Monday with no end: never closed, so it is still live.
+    const monday = UTC_TUE_0902 - 24 * 3_600_000;
+    await t.run(async (ctx) => {
+      const a = (await ctx.db.get(w.assignmentId))!;
+      await writeSchedule(ctx, a, [
+        { activityId: w.activityA, mode: "classFocus", setAt: monday, startsAt: monday },
+      ]);
+    });
+    await w.asTeacher.mutation(api.assignments.scheduleActivity, {
+      assignmentId: w.assignmentId,
+      activityId: w.activityA,
+      startsAt: UTC_TUE_0902,
+      finish: { kind: "inClass" },
+    });
+    const entry = await entryFor(t, w.assignmentId, w.activityA);
+    expect(entry.setAt).toBe(UTC_TUE_0902);
+    expect(entry.endsAt).toBe(UTC_TUE_1015);
+    expect(entry.openUntilKind).toBe(false);
+  });
+
+  test("an in-class give re-timed in its own class keeps its start", async () => {
+    vi.setSystemTime(UTC_TUE_0902);
+    const t = convexTest(schema, modules);
+    const w = await seedWorld(t, { bellSchedule: true });
+    await w.asTeacher.mutation(api.assignments.pushActivity, {
+      assignmentId: w.assignmentId,
+      activityId: w.activityA,
+      finish: { kind: "inClass" },
+    });
+    vi.setSystemTime(UTC_TUE_0902 + 20 * 60_000);
+    await w.asTeacher.mutation(api.assignments.scheduleActivity, {
+      assignmentId: w.assignmentId,
+      activityId: w.activityA,
+      startsAt: UTC_TUE_0902 + 20 * 60_000,
+      finish: { kind: "inClass" },
+    });
+    const entry = await entryFor(t, w.assignmentId, w.activityA);
+    expect(entry.setAt).toBe(UTC_TUE_0902);
+    expect(entry.endsAt).toBe(UTC_TUE_1015);
   });
 });
 
@@ -1670,7 +1717,7 @@ describe("open until a date (stored as class focus that ends on a later day)", (
     expect(entry.mode).toBe("classFocus");
     expect(entry.endsAt).toBe(schoolDayEndAt(SATURDAY, TIME_ZONE));
     expect(entry.dueAt).toBeUndefined();
-    expect(isOpenUntil(entry, TIME_ZONE)).toBe(true);
+    expect(isOpenUntil(entry)).toBe(true);
   });
 
   test("the same day it shows up is refused with a question and writes nothing", async () => {
@@ -1986,7 +2033,7 @@ describe("open until a date (stored as class focus that ends on a later day)", (
     });
     const entry = await entryFor(t, w.assignmentId, w.activityA);
     expect(entry.setAt).toBeUndefined();
-    expect(isOpenUntil(entry, TIME_ZONE)).toBe(false);
+    expect(isOpenUntil(entry)).toBe(false);
     const asScholar = await withUser(t, w.scholar);
     const plate = await asScholar.query(api.scholarPlate.activeForMe, {});
     expect(plate.rows.map((r) => r.activityId)).toEqual([]);
@@ -2148,7 +2195,7 @@ describe("TRA-638: open-until is read from the give's own start", () => {
     expect(entry.endsAt).toBe(BLOCK_END_TUESDAY);
     // A new class occurrence: live since now, so not "Open until Tue".
     expect(entry.setAt).toBe(TUESDAY_930AM);
-    expect(isOpenUntil(entry, TIME_ZONE)).toBe(false);
+    expect(isOpenUntil(entry)).toBe(false);
     // The bell clear job is armed for this occurrence.
     expect(entry.scheduledFnId).toBeDefined();
 
@@ -2177,7 +2224,7 @@ describe("TRA-638: open-until is read from the give's own start", () => {
     });
     const entry = await entryFor(t, w.assignmentId, w.activityA);
     expect(entry.setAt).toBe(hst(MONDAY, "09:30"));
-    expect(isOpenUntil(entry, TIME_ZONE)).toBe(true);
+    expect(isOpenUntil(entry)).toBe(true);
   });
 
   test("Start now on planned open-until work keeps the chosen day, not today's bell", async () => {
@@ -2198,18 +2245,17 @@ describe("TRA-638: open-until is read from the give's own start", () => {
       ...plannedReleaseArgs(
         {
           mode: planned.mode,
-          startsAt: planned.startsAt ?? null,
+          openUntilKind: planned.openUntilKind ?? null,
           endsAt: planned.endsAt ?? null,
           dueAt: planned.dueAt ?? null,
           scholarIds: planned.scholarIds ?? null,
         },
         Date.now(),
-        TIME_ZONE,
       ),
     });
     const entry = await entryFor(t, w.assignmentId, w.activityA);
     expect(entry.setAt).toBe(TUESDAY_930AM);
     expect(entry.endsAt).toBe(schoolDayEndAt(FRIDAY, TIME_ZONE));
-    expect(isOpenUntil(entry, TIME_ZONE)).toBe(true);
+    expect(isOpenUntil(entry)).toBe(true);
   });
 });

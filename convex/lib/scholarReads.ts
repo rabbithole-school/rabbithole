@@ -13,6 +13,7 @@
 // (not internalQuery) lets queries call them directly without
 // ctx.runQuery sub-transactions or api-inference cycles.
 
+import { portfolioWorkTime } from "./scanWorkDate";
 import { withoutUnstartedTileSessions } from "./tileSessions";
 import { v } from "convex/values";
 import { describeLevelsForPrompt } from "./readingLevels";
@@ -28,8 +29,9 @@ import { classifySessionOrigin } from "./sessionOrigin";
 import { mayCreateAppInSession } from "./mission";
 import { sessionSurfaceFor } from "./sessionSurface";
 import { PYTHON_BENCH_FIXED_APP, mayOpenPythonBench } from "./pythonBench";
-import { isEnrolledScholar, isWithdrawn } from "./enrollmentStanding";
+import { isProgramGuest, isWithdrawn } from "./enrollmentStanding";
 import { isFocusShowing } from "../../shared/focusShowing";
+import { editAccessOf } from "../../shared/workshopMode";
 import { extendedEducationTag } from "./scholarParticipationTooling";
 import {
   computeFrontier,
@@ -50,6 +52,9 @@ import { buildStoredServable, buildTemplateServable } from "./practice/servable"
 import { parseItemId } from "./practice/session";
 import { loadScholarMapSummaryWithNodes } from "../practiceSkills";
 import { timeZoneForInstitution } from "./institutionTime";
+import { readScholarAppTime, scholarAppTenant } from "./appTime";
+import { scholarBuiltAppArtifact } from "../scholarBuiltApps";
+import { missionForReaders } from "./buildContract";
 import { scholarInstitutionId } from "./scholarEnrollment";
 import { sessionAnchorsAgree } from "./questStructure";
 import type { StoryKind } from "./practice/storyRegistry";
@@ -74,6 +79,8 @@ import {
 import {
   INTERESTS_LEGEND,
   PARENT_INTERESTS_LEGEND,
+  SELF_INTERESTS_LEGEND,
+  parentVisibleInterests,
   renderInterestsForPrompt,
 } from "./interests";
 import {
@@ -985,7 +992,9 @@ export async function readScholarRoster(
   }
   let extendedEducationOmitted = 0;
   if (!includeProgramGuests) {
-    const enrolled = scholars.filter(isEnrolledScholar);
+    // Hides Extended Education only: a visitor is in a regular class and
+    // stays on the roster, tagged (extendedEducationTag).
+    const enrolled = scholars.filter((scholar) => !isProgramGuest(scholar));
     extendedEducationOmitted = scholars.length - enrolled.length;
     scholars = enrolled;
   }
@@ -1065,7 +1074,12 @@ export async function readScholarGroups(
   const includeProgramGuests = opts.includeProgramGuests ?? false;
   const groups = await ctx.db.query("scholarGroups").collect();
   groups.sort((a, b) => a.name.localeCompare(b.name));
-  type GroupMember = { id: Id<"users">; name: string; extendedEducation?: true };
+  type GroupMember = {
+    id: Id<"users">;
+    name: string;
+    extendedEducation?: true;
+    visitor?: true;
+  };
   const result: Array<{
     id: Id<"scholarGroups">;
     name: string;
@@ -1093,7 +1107,7 @@ export async function readScholarGroups(
         hasHiddenMembers = true;
         continue;
       }
-      if (!includeProgramGuests && !isEnrolledScholar(u)) {
+      if (!includeProgramGuests && isProgramGuest(u)) {
         extendedEducationMembersOmitted++;
         continue;
       }
@@ -1131,6 +1145,18 @@ export async function readScholarGroups(
 }
 
 /**
+ * Whether a mastery observation may reach a Tier-1 reader (a parent, the
+ * scholar). Misconception rows are teacher/admin only, and legacy rows that
+ * encoded an interest as mastery are left out. The one rule every Tier-1 read
+ * of `masteryObservations` applies (readScholarMastery, the parent day read).
+ */
+export function isTier1MasteryObservation(
+  o: Pick<Doc<"masteryObservations">, "evidenceType">,
+): boolean {
+  return o.evidenceType !== "misconception_signal" && o.evidenceType !== "interest_signal";
+}
+
+/**
  * Current (non-superseded) mastery observations grouped by domain.
  *
  * Teacher/admin get the full rows. TIER_1 callers (scholar / parent /
@@ -1156,11 +1182,7 @@ export async function readScholarMastery(
   // encoded interest as mastery.
   const observations = isTeacherRole(role)
     ? allObservations
-    : allObservations.filter(
-        (o) =>
-          o.evidenceType !== "misconception_signal" &&
-          o.evidenceType !== "interest_signal",
-      );
+    : allObservations.filter(isTier1MasteryObservation);
 
   // The scan `source` label is a portfolio item's documentHeading/title, which
   // can name a STAFF-ONLY artifact (e.g. a capture_station capture is
@@ -1228,15 +1250,20 @@ export async function readScholarSignals(
 }
 
 /**
- * Active + pending exploration seeds.
+ * Active + pending exploration seeds, tiered by caller.
  *
- * `rationale` is teacher-private (a teacher's own note, or an observer
- * diagnosis that may name the scholar, the gap, the misconception). Teacher
- * and admin callers get it; every other caller (parent, scholar,
- * lifelong_learner, or no role at all) gets `seedScholarText` in its place,
- * the same line the scholar's own Sky shows, or "" when there is none. The
- * key stays a string so older clients keep the same shape. Same caller-tier
- * check as readScholarMastery's misconception strip.
+ * - Teacher/admin: every live seed with `rationale` (teacher-private: a
+ *   teacher's own note, or an observer diagnosis that may name the scholar,
+ *   the gap, the misconception).
+ * - Scholar / lifelong learner (reading their own): every live seed with
+ *   `seedScholarText` in place of the rationale, the same line their Sky
+ *   shows, or "" when there is none.
+ * - Parent, and any other caller: ACTIVE seeds only (a teacher pinned or the
+ *   scholar engaged with them), as topic and domain. No rationale and no
+ *   scholar-facing text: the constellation generator writes that text from
+ *   the child's own-words interests (interpretiveHelpers.ts), and what a
+ *   child shares at school stays at school. `pending` seeds are generated
+ *   and unvetted, so they are left out.
  */
 export async function readScholarSeeds(
   ctx: QueryCtx,
@@ -1246,14 +1273,26 @@ export async function readScholarSeeds(
   // Same bounded live read the human seed list uses, so an agent never sees a
   // live seed a person can't.
   const seeds = await liveSeedsForScholar(ctx, scholarId);
-  const forTeacher = isTeacherRole(role);
 
-  return seeds.map((s) => ({
-    topic: s.topic,
-    domain: s.domain ?? null,
-    rationale: forTeacher ? s.rationale : (seedScholarText(s) ?? ""),
-    status: s.status,
-  }));
+  if (isTeacherRole(role)) {
+    return seeds.map((s) => ({
+      topic: s.topic,
+      domain: s.domain ?? null,
+      rationale: s.rationale,
+      status: s.status,
+    }));
+  }
+  if (role === ROLES.SCHOLAR || role === ROLES.LIFELONG_LEARNER) {
+    return seeds.map((s) => ({
+      topic: s.topic,
+      domain: s.domain ?? null,
+      rationale: seedScholarText(s) ?? "",
+      status: s.status,
+    }));
+  }
+  return seeds
+    .filter((s) => s.status === "active")
+    .map((s) => ({ topic: s.topic, domain: s.domain ?? null, status: s.status }));
 }
 
 /** Most recent 20 teacher observations. */
@@ -1289,7 +1328,7 @@ export async function readScholarDossier(
 export async function readScholarInterests(
   ctx: QueryCtx,
   scholarId: Id<"users">,
-  audience: "teacher" | "parent",
+  audience: "teacher" | "parent" | "self",
 ) {
   const dossier = await ctx.db
     .query("scholarDossiers")
@@ -1297,6 +1336,17 @@ export async function readScholarInterests(
     .first();
   const interests = dossier?.interests ?? [];
   if (audience === "parent") {
+    // Teacher-added, active, label only — never what the child said or
+    // chose, never their words. `rendered` comes from the same filter.
+    return {
+      legend: PARENT_INTERESTS_LEGEND,
+      interests: parentVisibleInterests(interests),
+      rendered: renderInterestsForPrompt(interests, "parent"),
+    };
+  }
+  if (audience === "self") {
+    // A scholar reading their own interests: no menu picks, no dates, no
+    // session ids, no observer bookkeeping. Their own words are theirs.
     const projected = interests
       .filter(
         (interest) =>
@@ -1311,9 +1361,9 @@ export async function readScholarInterests(
         ...(interest.words ? { words: interest.words } : {}),
       }));
     return {
-      legend: PARENT_INTERESTS_LEGEND,
+      legend: SELF_INTERESTS_LEGEND,
       interests: projected,
-      rendered: renderInterestsForPrompt(interests, "parent"),
+      rendered: renderInterestsForPrompt(interests, "self"),
     };
   }
   return {
@@ -1422,6 +1472,44 @@ export async function readScholarSessions(
   );
 }
 
+/**
+ * The staff aide's read of a scholar-built app's time: the teacher Apps
+ * page's numbers (lib/appTime.ts → readScholarAppTime) in whole minutes, with
+ * the day counting began as an institution-local day, so the model never
+ * converts epoch ms itself. Null when the session is not a scholar-built app
+ * (scholarBuiltApps.ts → scholarBuiltAppArtifact, the Apps page's own rule).
+ */
+async function sessionAppTime(
+  ctx: QueryCtx,
+  session: Doc<"sessions">,
+  activity: Doc<"activities"> | null,
+  now: number,
+) {
+  if (!(await scholarBuiltAppArtifact(ctx, session, activity))) return null;
+  // An app from a school the scholar has left is that school's record.
+  const tenant = await scholarAppTenant(ctx, session.userId);
+  if (!tenant.owns(session.institutionId)) return null;
+  const time = await readScholarAppTime(ctx, session, now);
+  const minutes = (ms: number) => Math.round(ms / 60_000);
+  const split = (part: { buildingMs: number; playingMs: number }) => ({
+    buildingMinutes: minutes(part.buildingMs),
+    playingMinutes: minutes(part.playingMs),
+  });
+  const scholar = await ctx.db.get(session.userId);
+  const timeZone = await timeZoneForInstitution(ctx, scholar?.institutionId);
+  return {
+    last7Days: split(time.last7Days),
+    total: split(time.total),
+    countedSinceLocalDay:
+      time.countedSince === null
+        ? null
+        : dayKeyForTimezone(time.countedSince, timeZone),
+    untrackedOnScreenMinutes: minutes(time.untrackedOnScreenMs),
+    meaning:
+      "Building is the app on screen within a few minutes of the scholar's own App designer (Edit mode) requests and the replies to them; playing is the rest of its touch-tracked time on screen, including Play-mode chat with the tutor. Summed over the app's free-play copies; the last 7 days end now. Older on-screen-only time (untrackedOnScreenMinutes, from builds that recorded no touches, which can include a closed folio) is never added to either.",
+  };
+}
+
 const TRANSCRIPT_WRITING_CHARS = 4000;
 const TRANSCRIPT_APP_CHARS = 3000;
 
@@ -1436,11 +1524,15 @@ const TRANSCRIPT_APP_CHARS = 3000;
  * that doesn't belong to them reads nothing (returns null) so a foreign id
  * can't be turned into a transcript. With no `sessionId`, defaults to the
  * scholar's most recent real session (skipping test-drive / offline).
+ *
+ * `now` is the caller's clock. When it is given and the session holds a
+ * scholar-built app, the result carries `appTime`: building vs playing in
+ * whole minutes (sessionAppTime below).
  */
 export async function readSessionTranscript(
   ctx: QueryCtx,
   scholarId: Id<"users">,
-  opts: { sessionId?: Id<"sessions">; limit?: number } = {},
+  opts: { sessionId?: Id<"sessions">; limit?: number; now?: number } = {},
 ) {
   const limit = Math.min(Math.max(opts.limit ?? 60, 1), 200);
 
@@ -1487,9 +1579,12 @@ export async function readSessionTranscript(
     session,
   );
 
+  // The observer re-reads a session many times and writes a row each time, so
+  // take the newest: the first row describes the opening minute.
   const analysis = await ctx.db
     .query("analyses")
     .withIndex("by_session", (q) => q.eq("sessionId", session!._id))
+    .order("desc")
     .first();
 
   const allMessages = await ctx.db
@@ -1543,6 +1638,10 @@ export async function readSessionTranscript(
     // As in getSessionContext: the Python bench is not a buildable app.
     hasApp: artifacts.some((a) => a.type === "code" && !a.fixedApp),
   });
+  const appTime =
+    opts.now !== undefined
+      ? await sessionAppTime(ctx, session, activity, opts.now)
+      : null;
   const conversational = allMessages.filter(
     (m) => m.role === "user" || m.role === "assistant",
   );
@@ -1567,10 +1666,16 @@ export async function readSessionTranscript(
     // — the aide judging a session needs the design intent.
     activityDescription: activity?.description ?? null,
     activityKind: activity ? effectiveActivityKind(activity) : null,
+    // The activity's mission (its learning contract), under the editor's own
+    // labels; null when it has none. Without it the aide read a mission-less
+    // session as "no mission set" even when the activity carried one.
+    activityMission: activity?.buildContract
+      ? missionForReaders(activity.buildContract)
+      : null,
     // App activities only: whether the scholar could open Edit (and so the
     // Code view) — whatTheScholarSees explains the values.
     ...(activity && isAppActivity(activity)
-      ? { appEditAccess: activity.editAccess ?? null }
+      ? { appEditAccess: editAccessOf(activity.editAccess) }
       : {}),
     sessionMode,
     // Conditioned on the same gate that hands the tutor create_code
@@ -1599,6 +1704,7 @@ export async function readSessionTranscript(
       },
     }),
     documents,
+    ...(appTime ? { appTime } : {}),
     deliverablePrompt: activity?.deliverable?.prompt ?? null,
     deliverableCriteria: criteria,
     activityComplete,
@@ -1945,6 +2051,10 @@ export type ScholarWorkSample = {
   aiCaption: string | null;
   source: Doc<"portfolioItems">["source"];
   createdAt: number;
+  // The day the work was done when it isn't the day it came in: the date
+  // written on the page, or one staff set (noon, school time). Null when the
+  // work is dated by its arrival.
+  workDate: number | null;
   hasAssignment: boolean;
   assignmentTitle: string | null;
   hasActivity: boolean;
@@ -2019,7 +2129,7 @@ export async function readScholarWorkSamples(
   // Program captures live in School → Devices, not the general portfolio.
   const allItems = [...itemsById.values()]
     .filter((item) => item.source !== "capture_station")
-    .sort((a, b) => b._creationTime - a._creationTime);
+    .sort((a, b) => portfolioWorkTime(b) - portfolioWorkTime(a));
 
   // Optional free-text filter. Normalize BOTH sides the same way the ingestion
   // matcher normalizes names, then substring-match — rather than inventing a
@@ -2116,6 +2226,7 @@ export async function readScholarWorkSamples(
         aiCaption: item.aiCaption ?? null,
         source: item.source,
         createdAt: item._creationTime,
+        workDate: item.workDate ?? null,
         hasAssignment: item.assignmentId != null,
         assignmentTitle,
         hasActivity: item.activityId != null,

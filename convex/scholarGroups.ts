@@ -455,11 +455,14 @@ export const remove = scholarAdminMutation({
         }
         const entryWithoutJob = { ...entry };
         delete entryWithoutJob.scheduledFnId;
+        const endsNow = !!entry.setAt && (!entry.endsAt || entry.endsAt > archivedAt);
         schedule.push({
           ...entryWithoutJob,
-          ...(entry.setAt &&
-          (!entry.endsAt || entry.endsAt > archivedAt)
-            ? { endsAt: archivedAt }
+          ...(endsNow ? { endsAt: archivedAt } : {}),
+          // A class focus ended here keeps its finish; an untimed one was in
+          // that class (TRA-726).
+          ...(endsNow && entry.mode === "classFocus"
+            ? { openUntilKind: entry.openUntilKind ?? false }
             : {}),
         });
       }

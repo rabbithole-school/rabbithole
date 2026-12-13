@@ -7,16 +7,14 @@
 //
 // Everything shown is timing and titles; no conversation content.
 
-import { useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useMemo } from "react";
 import { Box, HStack, Stack, Text } from "@chakra-ui/react";
 import type { FunctionReturnType } from "convex/server";
 import type { api } from "@/convex/_generated/api";
 import {
-  LIGHT_CHART_THEME,
   renderDayStripSvg,
   renderInSchoolAveragesSvg,
   renderStackedDaysSvg,
-  type HitBox,
   type StripHit,
 } from "@/shared/screenTimeCharts";
 import {
@@ -27,125 +25,17 @@ import {
 import { formatScreenMinutes } from "@/shared/screenTimeWeek";
 import { minuteOfDayForTimezone } from "@/shared/institutionDay";
 import type { BellSide, PeriodSummary } from "@/shared/screenTimePeriod";
+import {
+  Legend,
+  SvgWithHover,
+  Swatch,
+  WEB_CHART_THEME,
+  dayKeyLabel,
+  usePageTheme,
+  useWidth,
+} from "@/components/screenTime/ChartHost";
 
 type DayTimelineResult = FunctionReturnType<typeof api.deviceActivity.dayTimeline>;
-
-/** The web app is light-only; DARK_CHART_THEME is there for a dark surface. */
-const THEME = LIGHT_CHART_THEME;
-
-/**
- * The theme with the page's own font, so on screen the SVG text matches the
- * page (next/font gives Hanken Grotesk a generated family name).
- */
-function usePageTheme() {
-  // The SVG draws only after the width is measured on the client, so reading
-  // the body's font here never reaches a server render.
-  const [fontFamily] = useState(() =>
-    typeof document === "undefined"
-      ? THEME.fontFamily
-      : getComputedStyle(document.body).fontFamily.replace(/"/g, "'") || THEME.fontFamily,
-  );
-  return useMemo(() => ({ ...THEME, fontFamily }), [fontFamily]);
-}
-
-function useWidth(): [React.RefObject<HTMLDivElement | null>, number] {
-  const ref = useRef<HTMLDivElement | null>(null);
-  const [width, setWidth] = useState(0);
-  useLayoutEffect(() => {
-    const el = ref.current;
-    if (!el) return;
-    const observer = new ResizeObserver(() => setWidth(Math.floor(el.clientWidth)));
-    observer.observe(el);
-    setWidth(Math.floor(el.clientWidth));
-    return () => observer.disconnect();
-  }, []);
-  return [ref, width];
-}
-
-/** An SVG string from a shared builder, with a tooltip over its hit boxes. */
-function SvgWithHover<H extends HitBox>({
-  svg,
-  hits,
-  tooltip,
-}: {
-  svg: string;
-  hits: readonly H[];
-  tooltip: (hit: H) => ReactNode;
-}) {
-  const [hover, setHover] = useState<H | null>(null);
-  return (
-    <Box position="relative" onMouseLeave={() => setHover(null)}>
-      {/* The SVG is built from escaped text by shared/screenTimeCharts.ts. */}
-      <Box lineHeight={0} dangerouslySetInnerHTML={{ __html: svg }} />
-      {hits.map((hit, index) => (
-        <Box
-          key={index}
-          position="absolute"
-          left={`${hit.x}px`}
-          top={`${hit.y}px`}
-          width={`${hit.width}px`}
-          height={`${hit.height}px`}
-          onMouseEnter={() => setHover(hit)}
-        />
-      ))}
-      {hover ? (
-        <Box
-          position="absolute"
-          left={`${hover.x + hover.width / 2}px`}
-          top={`${hover.y}px`}
-          transform="translate(-50%, calc(-100% - 8px))"
-          bg="white"
-          borderWidth="1px"
-          borderColor="gray.200"
-          borderRadius="6px"
-          boxShadow="md"
-          px={3}
-          py={2}
-          zIndex={2}
-          pointerEvents="none"
-          whiteSpace="nowrap"
-          fontFamily="body"
-          fontSize="sm"
-          lineHeight="1.45"
-          color="charcoal.500"
-        >
-          {tooltip(hover)}
-        </Box>
-      ) : null}
-    </Box>
-  );
-}
-
-function Swatch({ color, hatch = false }: { color: string; hatch?: boolean }) {
-  return (
-    <Box
-      as="span"
-      display="inline-block"
-      w="10px"
-      h="10px"
-      borderRadius="2px"
-      bg={color}
-      backgroundImage={
-        hatch
-          ? "repeating-linear-gradient(135deg, transparent 0 2px, white 2px 4px)"
-          : undefined
-      }
-    />
-  );
-}
-
-function Legend({ items }: { items: { label: string; swatch: ReactNode }[] }) {
-  return (
-    <HStack gap={4} wrap="wrap" fontFamily="body" fontSize="sm" color="charcoal.500">
-      {items.map((item) => (
-        <HStack key={item.label} gap={1.5}>
-          {item.swatch}
-          <Text>{item.label}</Text>
-        </HStack>
-      ))}
-    </HStack>
-  );
-}
 
 // ── Day strip ───────────────────────────────────────────────────────────
 
@@ -235,10 +125,10 @@ export function DayStrip({
         items={[
           ...STRETCH_KINDS.map((kind) => ({
             label: STRETCH_KIND_LABELS[kind],
-            swatch: <Swatch color={THEME.kinds[kind]} />,
+            swatch: <Swatch color={WEB_CHART_THEME.kinds[kind]} />,
           })),
-          { label: "Own app left open, no touches (not counted)", swatch: <Swatch color={THEME.leftOpen} hatch /> },
-          { label: "Idle (not on Rabbithole)", swatch: <Swatch color={THEME.idle} /> },
+          { label: "Own app left open, no touches (not counted)", swatch: <Swatch color={WEB_CHART_THEME.leftOpen} hatch /> },
+          { label: "Idle (not on Rabbithole)", swatch: <Swatch color={WEB_CHART_THEME.idle} /> },
         ]}
       />
       <Box ref={ref} w="100%">
@@ -359,7 +249,7 @@ export function ActivityBarsChart({
       <Legend
         items={STRETCH_KINDS.map((kind) => ({
           label: STRETCH_KIND_LABELS[kind],
-          swatch: <Swatch color={THEME.kinds[kind]} />,
+          swatch: <Swatch color={WEB_CHART_THEME.kinds[kind]} />,
         }))}
       />
       <Box ref={ref} w="100%">
@@ -374,13 +264,13 @@ export function ActivityBarsChart({
               const note = bellNote(day);
               return (
                 <>
-                  <Text fontWeight="600" color="navy.500">{dayLabel(day.dayKey)}</Text>
+                  <Text fontWeight="600" color="navy.500">{dayKeyLabel(day.dayKey)}</Text>
                   <Text>
                     {who}: {formatScreenMinutes(total)} {SIDE_PHRASE[side]}
                   </Text>
                   {STRETCH_KINDS.filter((kind) => day.minutes[kind] >= 1).map((kind) => (
                     <HStack key={kind} gap={1.5}>
-                      <Swatch color={THEME.kinds[kind]} />
+                      <Swatch color={WEB_CHART_THEME.kinds[kind]} />
                       <Text>
                         {STRETCH_KIND_LABELS[kind]} {formatScreenMinutes(day.minutes[kind])}
                       </Text>
@@ -395,13 +285,4 @@ export function ActivityBarsChart({
       </Box>
     </Stack>
   );
-}
-
-function dayLabel(dayKey: string): string {
-  const [y, m, d] = dayKey.split("-").map(Number);
-  return new Date(y, m - 1, d).toLocaleDateString("en-US", {
-    weekday: "short",
-    month: "short",
-    day: "numeric",
-  });
 }

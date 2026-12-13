@@ -1,8 +1,11 @@
 // Parent accounts + the parent↔scholar guardianship graph.
 //
 // Two audiences, two gates:
-//   1. Scholar-admins (teacher/admin/operations staff) create/manage parent
-//      accounts and link them to scholars — `scholarAdminMutation/Query`.
+//   1. Scholar-admins (teacher/admin/operations staff) manage parent accounts
+//      — `scholarAdminMutation/Query`. Anything that lets someone sign in as a
+//      parent of a child (linking a guardian, changing a parent's email, a
+//      sign-in link) is teachers and admins only: operations staff don't read
+//      learning records, and a parent's portal shows them.
 //   2. Parents read their OWN children's non-sensitive data —
 //      `authedQuery` + `requireGuardianOf`. These deliberately reuse the
 //      SAME shared read layer (lib/scholarReads.ts) as the aide streams
@@ -15,7 +18,6 @@
 // email set here is pre-verified — see lib/email + auth.ts), passkey
 // optional.
 
-import { withoutUnstartedTileSessions } from "./lib/tileSessions";
 import { loadScheduleRows, readSchedule } from "./lib/scheduleStore";
 import {
   firstClassIdByWork,
@@ -23,7 +25,7 @@ import {
   scheduleWorkKey,
 } from "./lib/homeworkSubject";
 import { openUntilClosesAt } from "../shared/openUntil";
-import { v } from "convex/values";
+import { ConvexError, v } from "convex/values";
 import { talkLevelOf } from "./lib/readingLevels";
 import { isEnrichmentSubject, REPORT_SECTION_KEY, reportTitle } from "./lib/parentReport";
 import { familyPortfolioItems } from "./portfolio";
@@ -36,7 +38,9 @@ import {
 import { internalQuery, internalAction } from "./_generated/server";
 import { internal } from "./_generated/api";
 import {
+  canPreviewFamilyView,
   isGuardianOf,
+  mayHoldParentSignIn,
   requireGuardianOf,
   requireGuardianOrStaffPreview,
   hasGuardianships,
@@ -54,20 +58,19 @@ import { ensureDefaultMembershipForUser, ensureMembership } from "./memberships"
 import { ROLES, isStaffRole, isTeacherRole, isPlatformAdminRole } from "./lib/roles";
 import { normalizeEmail, isValidEmail } from "./lib/email";
 import { sendClaimInviteEmail } from "./lib/claimInviteEmail";
-import {
-  readScholarSignals,
-  readScholarSeeds,
-} from "./lib/scholarReads";
 import { gatherMathPortrait } from "./mathPortrait";
+import { parentReadingWriting } from "./readingWriting";
+import { parentCompetencies } from "./competencyScores";
 import { parentInLens, resolveInstitutionLens, scholarIdsInLens } from "./lib/institutionLens";
-import { isProgramGuest } from "./lib/enrollmentStanding";
-import { EXTENDED_EDUCATION_LABEL } from "../shared/scholarGroupRouting";
+import { isProgramGuest, isVisitor } from "./lib/enrollmentStanding";
+import { EXTENDED_EDUCATION_LABEL, owningGroupForScholar } from "../shared/scholarGroupRouting";
 import { unstartedAssignedRowSurface } from "./scholarPlate";
 import { closuresForInstitution, hasUsableDays } from "./academicCalendar";
 import { tripsForScholar } from "./fieldTrips";
 import { ONBOARDING_UNIT_SLUG } from "./onboardingData";
 import { homeworkPlanWindowStart } from "../shared/homeworkPlanWeeks";
-import { dayKeyForTimezone } from "../shared/institutionDay";
+import { dayKeyForTimezone, dueStatus } from "../shared/institutionDay";
+import { findAssignmentCompletion } from "./lib/activityCompletionCore";
 import {
   hasScholarMembership,
   scholarInstitutionId,
@@ -163,11 +166,37 @@ export async function backfillParentContact(
   if (Object.keys(patch).length) await ctx.db.patch(user._id, patch);
 }
 
+export const PARENT_LINK_REFUSAL =
+  "Only a teacher or school admin who can see this child's records can link a " +
+  "parent to them, because the parent then sees those records too. Ask one of " +
+  "them to add this parent.";
+
+/**
+ * Linking a guardian lets whoever holds that parent's sign-in read the
+ * child's portfolio, reports, Math Skills and Reading & writing, so only a
+ * caller who can already preview the child's family view may do it (Andy,
+ * 2026-11-23). An operations-only staffer, who must not read learning
+ * records, is refused; otherwise they could add a "parent" with their own
+ * email. Unlinking stays open to them: it only takes access away.
+ */
+async function requireMayLinkGuardian(
+  ctx: MutationCtx,
+  user: Doc<"users">,
+  scholarIds: Id<"users">[],
+): Promise<void> {
+  for (const scholarId of scholarIds) {
+    if (!(await canPreviewFamilyView(ctx, user, scholarId))) {
+      throw new ConvexError(PARENT_LINK_REFUSAL);
+    }
+  }
+}
+
 /**
  * Create a parent account (or reuse an existing one matched by email) and
  * link it to one or more scholars. Email is stored normalized + stamped
  * verified (trusted entry — the magic link proves inbox control on first
  * use). Idempotent on the (parent, scholar) pair so re-linking is safe.
+ * Teachers and admins only in effect: see `requireMayLinkGuardian`.
  */
 export const createParent = scholarAdminMutation({
   args: {
@@ -188,6 +217,7 @@ export const createParent = scholarAdminMutation({
       throw new Error("Choose at least one child");
     }
     await requireScholarsAccessible(ctx, ctx.user, args.scholarIds);
+    await requireMayLinkGuardian(ctx, ctx.user, args.scholarIds);
 
     const name = args.name.trim();
     if (!name) throw new Error("Parent name is required");
@@ -255,7 +285,21 @@ export const createParent = scholarAdminMutation({
   },
 });
 
-/** Scholar-admin: edit a parent's name / email / phone / address. */
+export const PARENT_EMAIL_CHANGE_REFUSAL =
+  "A parent's email can only be changed by a teacher or school admin who can " +
+  "see all of that parent's children, because it's the address the parent " +
+  "signs in with. Ask one of them to make this change.";
+
+/**
+ * Scholar-admin: edit a parent's name / email / phone / address.
+ *
+ * The email is the parent's sign-in (magic links go there), so changing it
+ * hands the account to whoever owns the new address. Only a caller who may
+ * hold that parent's sign-in (`mayHoldParentSignIn`: a teacher or admin who
+ * can preview every linked child) may change it. Operations staff still edit
+ * names, phones and addresses. The rule doesn't depend on the parent being
+ * linked right now, since unlinking, editing and relinking would get around it.
+ */
 export const updateParent = scholarAdminMutation({
   args: {
     parentId: v.id("users"),
@@ -275,6 +319,13 @@ export const updateParent = scholarAdminMutation({
     if (!parent || parent.role !== ROLES.PARENT) {
       throw new Error("Parent not found");
     }
+    // Tenancy: same gate as sendClaimInvite / issueParentEnrollLink. The
+    // directory lists every school the caller works at (?inst=), so check
+    // the parent against all of them, not just the caller's home school.
+    const lens = await resolveInstitutionLens(ctx, ctx.user, "all");
+    if (!(await parentInLens(ctx, lens, args.parentId))) {
+      throw new Error("Parent not found");
+    }
     const patch: Record<string, unknown> = {};
     if (args.name !== undefined) {
       const name = args.name.trim();
@@ -291,9 +342,13 @@ export const updateParent = scholarAdminMutation({
       const displayName = [firstName, lastName].filter(Boolean).join(" ");
       if (displayName) patch.name = displayName;
     }
-    if (args.email !== undefined) {
-      const email = normalizeEmail(args.email);
+    // The edit form always sends the email, so only an actual change counts.
+    const email = args.email !== undefined ? normalizeEmail(args.email) : undefined;
+    if (email !== undefined && email !== normalizeEmail(parent.email ?? "")) {
       if (!isValidEmail(email)) throw new Error("Enter a valid email address");
+      if (!(await mayHoldParentSignIn(ctx, ctx.user, args.parentId))) {
+        throw new ConvexError(PARENT_EMAIL_CHANGE_REFUSAL);
+      }
       const clash = await ctx.db
         .query("users")
         .withIndex("by_email", (q) => q.eq("email", email))
@@ -354,8 +409,9 @@ export const sendClaimInvite = scholarAdminMutation({
     }
     // Tenancy: a role wrapper alone is a cross-tenant leak. Same gate as
     // enrollment.issueParentEnrollLink — the parent must sit inside the
-    // caller's institution lens (platform admins stay global).
-    const lens = await resolveInstitutionLens(ctx, ctx.user);
+    // caller's institution lens (platform admins stay global). Any school the
+    // caller works at counts, as in the directory that shows the button.
+    const lens = await resolveInstitutionLens(ctx, ctx.user, "all");
     if (!(await parentInLens(ctx, lens, args.parentId))) {
       throw new Error("Parent not found");
     }
@@ -391,6 +447,14 @@ async function linkGuardianInternal(
   if (!scholar || scholar.role !== ROLES.SCHOLAR) {
     throw new Error("Scholar not found");
   }
+  // A visitor's work is never shared with families, so a visitor has no
+  // linked family (users.setEnrollmentStandingCore refuses the other order).
+  if (isVisitor(scholar)) {
+    throw new Error(
+      `${scholar.name ?? "This scholar"} is a visitor, so a family can't be ` +
+        "linked. Change their Participation to Enrolled first.",
+    );
+  }
   // Being a guardian IS a parent context — ensure the guardian has a `parent`
   // membership so it surfaces in their context list, regardless of their
   // primary role (a staff/admin guardian keeps their staff membership too).
@@ -409,11 +473,13 @@ async function linkGuardianInternal(
   });
 }
 
-/** Scholar-admin: link an existing parent to a scholar. */
+/** Link an existing parent to a scholar (teachers and admins: see
+ * `requireMayLinkGuardian`). */
 export const linkGuardian = scholarAdminMutation({
   args: { parentId: v.id("users"), scholarId: v.id("users") },
   handler: async (ctx, args) => {
     await requireActiveScholarAccess(ctx, ctx.user, args.scholarId);
+    await requireMayLinkGuardian(ctx, ctx.user, [args.scholarId]);
     const parent = await ctx.db.get(args.parentId);
     if (!parent || parent.role !== ROLES.PARENT) {
       throw new Error("Parent not found");
@@ -538,9 +604,8 @@ export const listAllParents = scholarAdminQuery({
                   gradeLevel: scholar.gradeLevel ?? null,
                   image: scholar.image ?? null,
                   username: scholar.username ?? null,
-                  enrollmentStanding: isProgramGuest(scholar)
-                    ? ("program_guest" as const)
-                    : ("enrolled" as const),
+                  enrollmentStanding:
+                    scholar.enrollmentStanding ?? ("enrolled" as const),
                 }
               : null;
           }),
@@ -596,6 +661,11 @@ async function requireEnrolledGuardianChild(
     throw new Error(
       `School record access isn't available for ${EXTENDED_EDUCATION_LABEL} scholars.`,
     );
+  }
+  // A visitor has no linked family (linkGuardianInternal refuses one); this
+  // keeps their learning record out of family reads even if one slipped in.
+  if (isVisitor(scholar)) {
+    throw new Error("School record access isn't available for a visitor.");
   }
   return scholar;
 }
@@ -817,8 +887,8 @@ export const hasGuardianshipsInternal = internalQuery({
 // The reads below each gate on `requireGuardianOf` then delegate to the
 // shared scholar-read layer (lib/scholarReads.ts) — one source of truth
 // for "what an agent surface may read," and zero raw-transcript exposure.
-// childSummary/childSessions keep their own implementations because their
-// shape is parent-specific (and the summary deliberately reads NO
+// childSummary keeps its own implementation because its shape is
+// parent-specific (and the summary deliberately reads NO
 // dossier — that's the invariant requireGuardianOf documents).
 
 export const childSummary = authedQuery({
@@ -886,7 +956,10 @@ export const recordsTab = authedQuery({
       throw new Error("Scholar not found");
     }
     const programGuest = isProgramGuest(scholar);
-    const summary = programGuest ? null : await summaryOf(ctx, scholar);
+    // No school-record summary for a guest or a visitor (a visitor has no
+    // linked family; this holds even if one slipped in).
+    const summary =
+      programGuest || isVisitor(scholar) ? null : await summaryOf(ctx, scholar);
     if (!(await isGuardianOf(ctx, ctx.user._id, scholarId))) {
       return { scholarId, programGuest, summary, family: null };
     }
@@ -1005,143 +1078,85 @@ export const childSharedNarratives = authedQuery({
   },
 });
 
-export const childSessions = authedQuery({
-  args: { scholarId: v.id("users") },
-  handler: async (ctx, args) => {
-    await requireEnrolledGuardianChild(ctx, args.scholarId);
-    const sessions = await ctx.db
-      .query("sessions")
-      .withIndex("by_user_and_archived", (q) =>
-        q.eq("userId", args.scholarId).eq("isArchived", false),
-      )
-      .order("desc")
-      .take(20);
-
-    const result = [];
-    // An unused tile session is not a session yet (lib/tileSessions.ts).
-    // No transcript reads here: the portal's "Recent work" card shows the
-    // title, unit, date and summary, all on the session row. A per-session
-    // message count used to be read here for a field nothing displayed, which
-    // made the card's cost grow with every message the child wrote.
-    for (const p of await withoutUnstartedTileSessions(ctx, sessions)) {
-      let unitTitle: string | null = null;
-      if (p.unitId) {
-        const unit = await ctx.db.get(p.unitId);
-        unitTitle = unit?.title ?? null;
-      }
-      result.push({
-        title: p.title,
-        unitTitle,
-        pulseScore: p.pulseScore ?? null,
-        createdAt: p._creationTime,
-        analysisSummary: p.analysisSummary ?? null,
-      });
-    }
-    return result;
-  },
-});
-
-export const childMastery = authedQuery({
-  args: { scholarId: v.id("users") },
-  handler: async (ctx, args) => {
-    await requireEnrolledGuardianChild(ctx, args.scholarId);
-
-    const observations = await ctx.db
-      .query("masteryObservations")
-      .withIndex("by_scholar_current", (q) =>
-        q.eq("scholarId", args.scholarId).eq("isSuperseded", false),
-      )
-      .collect();
-
-    // An honest, non-sugar-coated portrait of what the child does and does NOT
-    // yet understand — per domain, split into two grounded narratives:
-    //   • understands → current understanding at whatever depth the evidence shows
-    //   • notYet      → a "not-yet-built understanding" (the child ↔ a concept,
-    //                   NEVER the child ↔ other children). A `misconception_signal`
-    //                   is the one reliable "doesn't understand yet" marker the
-    //                   observer emits; an addressed misconception is no longer a
-    //                   current gap, so it drops out.
-    // Parent-safe prose only: the observer's `evidenceSummary` / `misconceptionNote`
-    // (already the parent-tier contract), never the raw `transcriptExcerpt`.
-    type Understands = { concept: string; level: number; evidence: string };
-    type NotYet = { concept: string; evidence: string; note: string | null };
-    const byDomain: Record<
-      string,
-      { understands: Understands[]; notYet: NotYet[] }
-    > = {};
-
-    for (const o of observations) {
-      if (o.evidenceType === "interest_signal") continue;
-      const isMisconception = o.evidenceType === "misconception_signal";
-      if (isMisconception && o.misconceptionStatus === "addressed") continue;
-      const bucket = (byDomain[o.domain] ??= { understands: [], notYet: [] });
-      if (isMisconception) {
-        bucket.notYet.push({
-          concept: o.conceptLabel,
-          evidence: o.evidenceSummary,
-          note: o.misconceptionNote ?? null,
-        });
-      } else {
-        bucket.understands.push({
-          concept: o.conceptLabel,
-          level: o.masteryLevel,
-          evidence: o.evidenceSummary,
-        });
-      }
-    }
-
-    // Deepest, most-secure understanding first within each domain.
-    for (const groups of Object.values(byDomain)) {
-      groups.understands.sort((a, b) => b.level - a.level);
-    }
-    return byDomain;
-  },
-});
-
-export const childSignals = authedQuery({
-  args: { scholarId: v.id("users") },
-  handler: async (ctx, args) => {
-    await requireEnrolledGuardianChild(ctx, args.scholarId);
-    return await readScholarSignals(ctx, args.scholarId);
-  },
-});
-
 // A guardian-safe Math Skills portrait — the SAME per-domain grade level the
 // teacher subtab shows, gated to this parent's own child, plus what the parent
-// Math page draws from it: the overall level and this term's learned pace (the
-// two stat tiles), each area's new learning this term ("New this term"), and
+// Math page draws from it: the overall level (the stat tile), each area's new
+// learning this term ("New this term"), and
 // each area's three most recently demonstrated skills (never the full list).
+// It also carries all of math's Common Core standards shown, by grade, and
+// the skills shown beyond them, for the page's Common Core line and grid.
 // Non-sensitive by construction: levels and skill names off the practice
 // engine, no raw transcripts, no learner↔learner comparison.
 export const childMathPortrait = authedQuery({
-  args: { scholarId: v.id("users") },
+  args: {
+    scholarId: v.id("users"),
+    /** Ignored: the hidden family preview (`?v=3`) sent it before every
+     *  family got its page. Accepted so a tab loaded before this deploy keeps
+     *  working; remove after the next release. */
+    preview: v.optional(v.boolean()),
+  },
   handler: async (ctx, args) => {
     await requireEnrolledGuardianChild(ctx, args.scholarId);
-    return await gatherMathPortrait(ctx.db, args.scholarId, {
+    const portrait = await gatherMathPortrait(ctx.db, args.scholarId, {
       withOverall: true,
       withRecentSkills: true,
+      withStandards: true,
     });
+    // Parents see no pace (decision board, 2026-12-10): a month-to-month rate
+    // is noisy, and the teachers are the filter when they write reports. The
+    // page keeps only the day the term's window starts, for its "this term,
+    // since …" line.
+    if (!portrait.overall) return portrait;
+    const { pace, ...overall } = portrait.overall;
+    return { ...portrait, overall: { ...overall, pace: null, termSinceDay: pace?.windowStartsDay ?? null } };
   },
 });
 
-export const childSeeds = authedQuery({
-  args: { scholarId: v.id("users") },
+// The parent "Reading & writing" tab's one read. The tab shows the uncommon
+// words the child used in Rabbithole for the first time this term
+// (`scholarNewWords`, ingested daily) and, for a child who practises
+// regularly, their phonics practice on the BunnyPad. No word totals:
+// readability formulas and word counts follow the assignment more than the
+// child, so they are left out. The shape is built in convex/readingWriting.ts,
+// which the parent aide's get_scholar_reading_writing reads too.
+//
+// The result also carries `competencies`: the Humanities framework's
+// top-level areas and Writing's traits with their levels from the competency
+// scorer (convex/competencyScores.ts → parentCompetencies), what the child
+// does well and is working on (with any quoted span of the child's words
+// stripped), and the titles and dates of the pieces behind each level.
+// Nothing else from those rows. The parent aide reads the same result
+// (readingWriting.forParentAide).
+export const childReadingWriting = authedQuery({
+  args: {
+    scholarId: v.id("users"),
+    /** Ignored, as on childMathPortrait; remove after the next release. */
+    preview: v.optional(v.boolean()),
+  },
   handler: async (ctx, args) => {
-    await requireEnrolledGuardianChild(ctx, args.scholarId);
-    // Always the parent audience, including a staff "View as parent"
-    // preview: the family sees the scholar's own seed text, never the
-    // teacher-private rationale.
-    return await readScholarSeeds(ctx, args.scholarId, ROLES.PARENT);
+    const scholar = await requireEnrolledGuardianChild(ctx, args.scholarId);
+    // Words and dates only, for the family and for staff previewing the
+    // family view alike (founder's ruling, 2026-11-22). A featured word's
+    // sentence is the child's own chat verbatim, and the portal's contract is
+    // "summaries yes, raw transcripts no" (top of this file), so it is never
+    // returned here. Staff see sentences on the scholar profile instead.
+    // t11-ok: picks the open term, a 28-day baseline and the 28-day practice
+    // count; all move by days, and the rows this reads are what make the
+    // page change.
+    const base = await parentReadingWriting(ctx, scholar, Date.now());
+    return { ...base, competencies: await parentCompetencies(ctx, scholar) };
   },
 });
 
 // ── The homework plan (Homework tab + parent aide) ──────────────────────
 
 /**
- * One item of a child's homework plan as a parent sees it. Deliberately the
- * PLAN, never STATUS (TRA-574): no done, late or started marks and no
- * completion data of any kind ride this shape, so none can leak through a UI
- * that forgets to hide it. Finished work is listed like everything else.
+ * One item of a child's homework plan as the Homework tab shows it.
+ * Deliberately the PLAN, never STATUS (TRA-574): no done, late or started
+ * marks and no completion data of any kind ride this shape, so none can leak
+ * through a UI that forgets to hide it. Finished work is listed like
+ * everything else. The parent aide alone adds a status per item
+ * (`getChildHomeworkPlan`), so it can answer "what's overdue?".
  */
 const homeworkPlanItemValidator = v.object({
   key: v.string(),
@@ -1155,11 +1170,6 @@ const homeworkPlanItemValidator = v.object({
   awayFromBunnyPad: v.boolean(),
   /** The unit's emoji, the same glyph the child's own Homework row leads with. */
   emoji: v.union(v.string(), v.null()),
-});
-
-const homeworkPlanValidator = v.object({
-  timeZone: v.string(),
-  items: v.array(homeworkPlanItemValidator),
 });
 
 export type HomeworkPlan = {
@@ -1217,6 +1227,26 @@ export async function homeworkPlanForScholar(
    *  is before the default window's last-week Monday. */
   fromDayKey?: string,
 ): Promise<HomeworkPlan> {
+  const plan = await homeworkPlanWithGives(ctx, scholar, nowMs, fromDayKey);
+  return {
+    timeZone: plan.timeZone,
+    items: plan.items.map(({ assignmentId: _a, activityId: _b, ...item }) => item),
+  };
+}
+
+type HomeworkPlanGive = HomeworkPlan["items"][number] & {
+  assignmentId: Id<"assignments">;
+  activityId: Id<"activities">;
+};
+
+/** `homeworkPlanForScholar` with each item's give ids kept, for the aide's
+ *  status read below. Never returned to a client as is. */
+async function homeworkPlanWithGives(
+  ctx: QueryCtx,
+  scholar: Doc<"users">,
+  nowMs: number,
+  fromDayKey?: string,
+): Promise<{ timeZone: string; items: HomeworkPlanGive[] }> {
   const timeZone = await timeZoneForInstitution(
     ctx,
     await scholarInstitutionId(ctx, scholar._id),
@@ -1233,7 +1263,7 @@ export async function homeworkPlanForScholar(
     .withIndex("by_slug", (q) => q.eq("slug", ONBOARDING_UNIT_SLUG))
     .first();
   const teacherNames = new Map<Id<"users">, string | null>();
-  const items: HomeworkPlan["items"] = [];
+  const items: HomeworkPlanGive[] = [];
   const seen = new Set<string>();
 
   for (const assignment of await ctx.db.query("assignments").collect()) {
@@ -1247,7 +1277,7 @@ export async function homeworkPlanForScholar(
     );
     for (const entry of await readSchedule(ctx, assignment)) {
       if (entry.setAt == null) continue;
-      const openUntil = openUntilClosesAt(entry, timeZone);
+      const openUntil = openUntilClosesAt(entry);
       if (entry.mode !== "homework" && openUntil == null) continue;
       if (
         entry.scholarIds != null &&
@@ -1296,6 +1326,8 @@ export async function homeworkPlanForScholar(
         teacherNames.set(assignment.teacherId, teacher?.name?.trim() || null);
       }
       items.push({
+        assignmentId: assignment._id,
+        activityId: entry.activityId,
         key,
         title: activity.title,
         subject,
@@ -1307,7 +1339,7 @@ export async function homeworkPlanForScholar(
       });
     }
   }
-  const closes = (item: HomeworkPlan["items"][number]) =>
+  const closes = (item: HomeworkPlanGive) =>
     item.dueAt ?? item.openUntil ?? Number.MAX_SAFE_INTEGER;
   items.sort(
     (a, b) =>
@@ -1384,19 +1416,109 @@ export const childHomeworkPlan = authedQuery({
 });
 
 /**
- * The parent aide's read (get_school_calendar adds the plan for a parent).
+ * The name of a child's homeroom group (the age-based main group,
+ * shared/scholarGroupRouting.owningGroupForScholar), for the parent aide's
+ * practice read: with no math practice recorded, the aide can tell the
+ * youngest class, whose lighter BunnyPad day makes that expected, from the
+ * rest. Callers authorize first (`makeScholarReadTools` resolves a name only
+ * inside the parent's own guardianship set).
+ */
+export const getChildHomeroomName = internalQuery({
+  args: { scholarId: v.id("users") },
+  returns: v.union(v.string(), v.null()),
+  handler: async (ctx, args) => {
+    const institutionId = await scholarInstitutionId(ctx, args.scholarId);
+    if (!institutionId) return null;
+    const groups = await ctx.db
+      .query("scholarGroups")
+      .withIndex("by_institution", (q) => q.eq("institutionId", institutionId))
+      .collect();
+    return owningGroupForScholar(groups, args.scholarId)?.name ?? null;
+  },
+});
+
+/**
+ * Where one homework item stands, for the parent aide (the Homework tab stays
+ * plan only). "finished" is the scholar's own Now-tab rule: an
+ * assignment-scoped completion (`findAssignmentCompletion`, the read behind
+ * `completedByMe`). "overdue" is the Now tab's Late rule: homework not
+ * finished whose due day has passed in the school's time zone (`dueStatus`).
+ * Open-until work is never late. Work done away from the BunnyPad (an
+ * offline activity) can be marked done by the scholar or the teacher, but
+ * paper work often isn't, so an unmarked one is "not marked": Rabbithole
+ * can't tell, and it is never called overdue.
+ */
+export type HomeworkItemStatus =
+  | "finished"
+  | "not finished"
+  | "overdue"
+  | "not marked";
+
+export function homeworkItemStatus(
+  item: Pick<HomeworkPlan["items"][number], "dueAt" | "openUntil" | "awayFromBunnyPad">,
+  finished: boolean,
+  nowMs: number,
+  timeZone: string,
+): HomeworkItemStatus {
+  if (finished) return "finished";
+  if (item.awayFromBunnyPad) return "not marked";
+  if (
+    item.openUntil == null &&
+    dueStatus(item.dueAt, nowMs, timeZone)?.status === "overdue"
+  ) {
+    return "overdue";
+  }
+  return "not finished";
+}
+
+const homeworkItemStatusValidator = v.union(
+  v.literal("finished"),
+  v.literal("not finished"),
+  v.literal("overdue"),
+  v.literal("not marked"),
+);
+
+/**
+ * The parent aide's read (get_school_calendar adds the plan for a parent):
+ * the Homework tab's plan, with where each item stands (`homeworkItemStatus`).
  * Authorization is one level up: `makeScholarReadTools` resolves a name only
  * inside the parent's own guardianship set.
  */
 export const getChildHomeworkPlan = internalQuery({
   args: { scholarId: v.id("users") },
-  returns: v.union(homeworkPlanValidator, v.null()),
+  returns: v.union(
+    v.object({
+      timeZone: v.string(),
+      items: v.array(
+        v.object({
+          ...homeworkPlanItemValidator.fields,
+          status: homeworkItemStatusValidator,
+        }),
+      ),
+    }),
+    v.null(),
+  ),
   handler: async (ctx, args) => {
     const scholar = await ctx.db.get(args.scholarId);
     if (!scholar || scholar.role !== ROLES.SCHOLAR || isProgramGuest(scholar)) {
       return null;
     }
     // t11-ok: an internal read only the aide's tool action calls, once per turn.
-    return await homeworkPlanForScholar(ctx, scholar, Date.now());
+    const nowMs = Date.now();
+    const plan = await homeworkPlanWithGives(ctx, scholar, nowMs);
+    const items = [];
+    for (const { assignmentId, activityId, ...item } of plan.items) {
+      const completion = await findAssignmentCompletion(
+        ctx,
+        scholar._id,
+        assignmentId,
+        activityId,
+      );
+      items.push({
+        ...item,
+        status: homeworkItemStatus(item, completion != null, nowMs, plan.timeZone),
+      });
+    }
+    return { timeZone: plan.timeZone, items };
   },
 });

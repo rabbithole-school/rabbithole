@@ -4,6 +4,7 @@ import { useMemo } from "react";
 import { useMutation, useQuery } from "convex/react";
 import { api } from "@/convex/_generated/api";
 import type { Id } from "@/convex/_generated/dataModel";
+import type { EnrollmentStanding } from "@/convex/lib/enrollmentStanding";
 import { useActiveInstitution } from "@/hooks/useActiveInstitution";
 
 // Shared "load + cache the roster" layer behind <ScholarPicker /> and the
@@ -26,7 +27,7 @@ export type RosterScholar = {
   groupIds: string[];
   /** True if in the current teacher's "my scholars" affinity. */
   isMine: boolean;
-  enrollmentStanding: "enrolled" | "program_guest";
+  enrollmentStanding: EnrollmentStanding;
 };
 
 export type RosterGroup = {

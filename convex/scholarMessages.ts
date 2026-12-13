@@ -2252,7 +2252,9 @@ async function startMentorThreadsAs(
 // The one way a SCHOLAR opens a conversation: a general thread with ONE
 // teacher (or school admin) at their own live school, named on it so the
 // header says who it's with and they get the batched email. Never a mentor,
-// another school's staff, a system account, or a guardian. A program guest
+// another school's staff, a system or read-only account (a service account
+// such as claude-readonly holds a teacher membership but can never answer),
+// or a guardian. A program guest
 // writes only to their program teachers (owners of a group they're in), the
 // same people a guest's family may message (parentMessages.ts). Open door as
 // always: every teacher at the school can read it. Text only to start; the
@@ -2295,7 +2297,7 @@ async function scholarMayWriteTo(
   institutionId: Id<"institutions">,
   programTeachers: Set<Id<"users">> | null,
 ): Promise<boolean> {
-  if (!person || person.isSystem === true) return false;
+  if (!person || person.isSystem === true || person.readOnly === true) return false;
   if (person.role === ROLES.SCHOLAR || person.role === ROLES.PARENT) return false;
   if (programTeachers && !programTeachers.has(person._id)) return false;
   return await teachesAtInstitution(ctx, person._id, institutionId);
@@ -3040,7 +3042,9 @@ export async function scholarMessageForSlackCopy(
  * message tables. Null unless it is a live message from either side of a
  * `mentor` thread whose scholar still belongs to it, not one typed in Slack.
  * `opensSlackThread` says whether the conversation has no root in
- * `channelId` yet; `staffWriterIds` are the opener and every staff author.
+ * `channelId` yet; `staffWriterIds` are the opener and every staff author;
+ * `recipientNames` are the adults named on it, the names the scholar's own
+ * header shows (staffParticipantsOf).
  */
 export async function mentorMessageForSlackCopy(
   ctx: Ctx,
@@ -3054,6 +3058,7 @@ export async function mentorMessageForSlackCopy(
   body: string;
   attachmentCount: number;
   staffWriterIds: Id<"users">[];
+  recipientNames: string[];
   opensSlackThread: boolean;
 } | null> {
   const message = await ctx.db.get(messageId);
@@ -3085,6 +3090,9 @@ export async function mentorMessageForSlackCopy(
     body: message.body,
     attachmentCount: attachments.filter((file) => file.retractedAt === undefined).length,
     staffWriterIds: await threadStaffWriterIds(ctx, thread),
+    recipientNames: (
+      await staffParticipantsOf(ctx, await participantRows(ctx, thread._id), scholar)
+    ).map((participant) => participant.name),
     opensSlackThread: !roots.some((root) => root.channelId === channelId),
   };
 }

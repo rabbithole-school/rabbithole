@@ -185,11 +185,23 @@ describe("native practice.tsx machine ownership", () => {
       coachStart,
     );
     const coach = executorSource.slice(coachStart, coachEnd);
-    expect(coach.indexOf("host.onCoach();")).toBeLessThan(
-      coach.indexOf('type: "server:coachOpened"'),
+    // The persistent opener records coach_escalated BEFORE it opens the chat
+    // (the server's framing check depends on it); the step-in opens first.
+    const stepInAt = coach.indexOf("host.onCoach();");
+    const opener = coach.slice(0, stepInAt);
+    expect(opener).toContain('command.entry === "persistent"');
+    expect(opener.indexOf("await writeBreakerLifecycle(")).toBeLessThan(
+      opener.indexOf('host.onCoach("persistent");'),
     );
-    expect(coach.indexOf('type: "server:coachOpened"')).toBeLessThan(
-      coach.indexOf("await persistBreakerLifecycle("),
+    expect(opener.indexOf('host.onCoach("persistent");')).toBeLessThan(
+      opener.indexOf('type: "server:coachOpened"'),
+    );
+    const stepIn = coach.slice(stepInAt);
+    expect(stepIn.indexOf("host.onCoach();")).toBeLessThan(
+      stepIn.indexOf('type: "server:coachOpened"'),
+    );
+    expect(stepIn.indexOf('type: "server:coachOpened"')).toBeLessThan(
+      stepIn.indexOf("await persistBreakerLifecycle("),
     );
   });
 
@@ -304,4 +316,132 @@ describe("native practice.tsx machine ownership", () => {
     const layoutEffects = source.match(/\buseLayoutEffect\(/g) ?? [];
     expect(layoutEffects.length).toBe(1);
   });
+
+describe("native practice.tsx persistent opener", () => {
+  it("an opener whose step could not be saved offers Keep practicing beside Try again", () => {
+    const recovery = source.indexOf("That step couldn’t be saved yet. Your work is still here.") >= 0
+      ? source.indexOf("That step couldn’t be saved yet. Your work is still here.")
+      : source.indexOf("That step couldn&apos;t be saved yet. Your work is still here.");
+    expect(recovery).toBeGreaterThanOrEqual(0);
+    const block = source.slice(recovery, recovery + 2000);
+    expect(block).toContain('type: "ui:retryBreakerLifecycle"');
+    expect(block).toContain('breaker.entry === "persistent"');
+    expect(block).toContain('type: "ui:breakerStop"');
+    expect(block).toContain('breakerControlLabel("continue")');
+  });
+
+  it("a tutor error keeps the opener's chat open, like the step-in's (no silent close)", () => {
+    const send = source.indexOf("const onHandoffSend = useCallback(");
+    expect(send).toBeGreaterThanOrEqual(0);
+    const body = source.slice(send, source.indexOf("}, [", send));
+    expect(body).not.toContain("ui:breakerStop");
+    expect(body).toContain("Couldn't reach the tutor — check your connection.");
+  });
+
+  it("a breaker item saved offline finishes the breaker (its close card), never the run", () => {
+    // The queued CTA in CtaLane: on a breaker's own item it sends
+    // ui:breakerClose (onRecoveryDone = finishBreakerItem), so the opener's
+    // "Saved." close line shows; `advance` would end the run instead.
+    const queued = source.indexOf("const guardedQueuedNext = useGuardedPracticeAction(");
+    expect(queued).toBeGreaterThanOrEqual(0);
+    expect(source.slice(queued, queued + 200)).toContain("recoveryMode ? onRecoveryDone : onNext");
+    expect(source).toContain("onRecoveryDone={finishBreakerItem}");
+    expect(source).toContain("recoveryMode={onBreakerItem}");
+  });
+
+  it("sends the opener flag under the ONE shared rule", () => {
+    expect(source).toContain("...persistentOpenerArg({");
+    expect(source).not.toMatch(/persistentOpener:\s*true/);
+  });
+
+  it("parses every tutor response through the shared handoffTurnOutcome", () => {
+    const send = source.indexOf("const onHandoffSend = useCallback(");
+    const body = source.slice(send, source.indexOf("}, [", send));
+    expect(body).toContain("handoffTurnOutcome(");
+    expect(body).not.toContain('typeof data.reply === "string"');
+  });
+
+  it("the opener's \"I've got it\" waits for the shared persistentChatFreshOffered rule", () => {
+    expect(source).toContain("persistentChatFreshOffered(handoff)");
+  });
+
+  it("keeps the opener's last tutor reply on screen until the scholar taps on", () => {
+    const send = source.indexOf("const onHandoffSend = useCallback(");
+    const body = source.slice(send, source.indexOf("}, [", send));
+    expect(body).toContain("turn.ended && breakerChatEndsOnReply(handoff.entryMode)");
+    const ended = source.search(/!show(Handoff)?Composer && handoff\.entryMode === "persistent" \? \(/);
+    expect(ended).toBeGreaterThanOrEqual(0);
+    const block = source.slice(ended, ended + 700);
+    expect(block).toContain("onPress={onFreshVariant}");
+    expect(block).toMatch(/I(&apos;|\\u2019)ve got it — try a fresh one/);
+  });
+
+  it("the worked step offers its own answer's operator keys", () => {
+    expect(source).toContain("operatorKeys={stepOperatorKeys(active)}");
+    const controls = readFileSync(
+      resolve(repoRoot, "native/src/components/practice/NativePracticeControls.tsx"),
+      "utf8",
+    );
+    expect(controls).toContain("onChange(applyStepOperatorKey(value, key))");
+    // Shown with the pad AND with a hardware keyboard (whose "-" is only a sign).
+    expect(controls.split("{extraKeyRows}").length - 1).toBe(2);
+  });
+
+  it("scrolls the chat to its newest content as it grows", () => {
+    expect(source).toContain("if (handoff) scrollRef.current?.scrollToEnd(");
+    expect(source).toContain("onContentSizeChange={() => scrollRef.current?.scrollToEnd({ animated: false })}");
+  });
+
+  it("shows the opener's worked-step result above its chat", () => {
+    const at = source.indexOf('{handoff?.entryMode === "persistent" && hintRungs.length > 0 ? (');
+    expect(at).toBeGreaterThanOrEqual(0);
+    expect(source.slice(at, at + 200)).toContain("<HintLadderSteps");
+  });
+
+  it("a worked-step field keeps keyboard focus: no Return catcher beside it", () => {
+    // HardwareReturnAdvance mounts an off-screen focused field when its button
+    // enables, which took focus from the answer field after the first key.
+    const checks = source.split('label="Check this step"').slice(1);
+    expect(checks).toHaveLength(2);
+    for (const after of checks) {
+      const props = after.slice(0, after.indexOf("/>"));
+      expect(props).not.toContain("captureReturn");
+    }
+    // Return still checks from the field itself.
+    for (const head of source.split('label="Check this step"').slice(0, 2)) {
+      expect(head.slice(-900)).toMatch(/onSubmit=\{(check|onCheck)\}/);
+    }
+  });
+
+  it("the opener rides the load's own run:loaded, behind its id check", () => {
+    expect(executorSource).toContain("opener: loaded.opener,");
+    expect(executorSource).not.toContain("dispatch(openerHydrationEvent(");
+  });
+
+  it("a thrown fresh-problem request is a failure the card retries, bounded by a timeout", () => {
+    const at = executorSource.indexOf('case "serveBreakerFresh": {');
+    const body = executorSource.slice(at, executorSource.indexOf('case "serveBreakerEasy": {', at));
+    expect(body).toContain("withPracticeSubmitTimeout(");
+    expect(body).toContain('dispatch({ type: "server:breakerFreshFailed", id: command.id });');
+  });
+
+  it("bounds the tutor chat request so a stall reaches the existing catch", () => {
+    const send = source.indexOf("const onHandoffSend = useCallback(");
+    const body = source.slice(send, source.indexOf("}, [", send));
+    expect(body).toContain("await withAbortTimeout((signal) =>");
+    expect(body).toContain("HANDOFF_FETCH_TIMEOUT_MS);");
+    expect(body).toContain("Couldn't reach the tutor — check your connection.");
+  });
+
+  it("derives the easy exit under a breaker's fresh item from breakerControls", () => {
+    expect(source).toContain(
+      'breakerControls(breaker.flow, true, breaker.entry).peers.includes("easyFinish")',
+    );
+  });
+
+  it("drops the retry nudge under the opener's one fresh problem (it offers no retry)", () => {
+    expect(source).toContain("openerFreshItem={");
+    expect(source).toContain("if (openerFreshItem && !nearMiss) return null;");
+  });
+});
 });

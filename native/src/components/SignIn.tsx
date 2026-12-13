@@ -7,9 +7,9 @@ import {
   ScrollView,
   StyleSheet,
   Text,
-  TextInput,
   View,
 } from "react-native";
+import type { TextInputInstance } from "react-native";
 import { LinearGradient } from "expo-linear-gradient";
 import { StatusBar } from "expo-status-bar";
 import { useAuthActions } from "@convex-dev/auth/react";
@@ -46,7 +46,7 @@ export const DEV_LOGIN_AVAILABLE = __DEV__ && DEV_LOGIN_SECRET.length > 0;
 
 export function SignIn({ notice }: { notice?: string }) {
   const { signIn } = useAuthActions();
-  const passwordRef = useRef<TextInput>(null);
+  const passwordRef = useRef<TextInputInstance>(null);
 
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
@@ -215,7 +215,7 @@ export function SignIn({ notice }: { notice?: string }) {
           </View>
 
           <Text style={styles.footer}>
-            An open-source Socratic tutor
+            A Socratic tutor, built in the open
           </Text>
         </ScrollView>
       </KeyboardAvoidingView>

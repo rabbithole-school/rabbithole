@@ -55,9 +55,11 @@ const STAFF_TOOL_LABELS: Record<string, string> = {
   get_observations: "Reading observations",
   get_scholar_observations: "Reading observations",
   get_scholar_sessions: "Reading recent sessions",
+  get_scholar_recent_days: "Reading their recent school days",
   get_session_transcript: "Reading session transcript",
   get_scholar_web_activity: "Reading external practice activity",
   get_scholar_practice: "Reading practice progress",
+  get_scholar_reading_writing: "Reading new words and phonics practice",
   get_scholar_math_checkin: "Reading the math check-in",
   get_scholar_math_plan: "Reading the Math plan",
   set_scholar_math_plan: "Updating the Math plan",
@@ -105,6 +107,12 @@ const STAFF_TOOL_LABELS: Record<string, string> = {
   get_external_app_access: "Reading app access",
   get_audit_log: "Reading the audit log",
   get_platform_health: "Checking scheduled job health",
+  get_admissions_counts: "Counting admissions activity",
+  get_books_totals: "Reading books totals",
+  list_books_ledger_lines: "Reading ledger lines",
+  list_books_amount_matches: "Finding an amount in the books",
+  get_books_ledger_entry: "Reading a books entry",
+  get_admissions_pipeline_counts: "Counting the admissions pipeline",
   find_staff_account: "Looking up a staff account",
   create_external_app: "Creating external app",
   update_external_app: "Updating external app",
@@ -136,7 +144,6 @@ const STAFF_TOOL_LABELS: Record<string, string> = {
   edit_google_deck: "Editing Google Slides deck",
   // Curriculum building (lib/aideTools.ts, lib/activityKindTools.ts)
   create_unit: "Creating unit",
-  create_scholar_quest: "Creating quest",
   delete_empty_unit: "Deleting empty unit",
   archive_unit: "Archiving or restoring unit",
   create_scholar_seed: "Creating exploration seed",
@@ -338,6 +345,16 @@ const STAFF_TOOL_LABELS: Record<string, string> = {
   read_campaign_brief: "Reading campaign brief",
   revise_website_pr: "Revising website PR",
 };
+
+/**
+ * Every tool id this file labels, scholar- or staff-facing. The sim's
+ * tool-text cleanup (curriculumJudge.sanitizeToolText) uses it to tell a
+ * tool call the tutor wrote as text from code it wrote for a scholar.
+ */
+export const LABELED_TOOL_IDS: ReadonlySet<string> = new Set([
+  ...Object.keys(SCHOLAR_TOOL_LABELS),
+  ...Object.keys(STAFF_TOOL_LABELS),
+]);
 
 function hasScholarToolLabel(
   name: string,

@@ -315,6 +315,7 @@ export const leafStandardsForMapping = internalQuery({
       notation: string;
       description: string;
       subject: string;
+      gradeLevels: string[];
     }[] = [];
 
     for (const doc of docs) {
@@ -335,6 +336,7 @@ export const leafStandardsForMapping = internalQuery({
             notation: s.notation,
             description: s.description,
             subject: s.subject,
+            gradeLevels: s.gradeLevels,
           });
         }
       }

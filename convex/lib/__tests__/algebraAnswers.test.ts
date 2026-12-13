@@ -375,7 +375,6 @@ describe("the form nudge (right value, not yet in the form asked)", () => {
     expect(grade.shouldRecordMastery).toBe(false);
     expect(grade.shouldRecordPracticeAttempt).toBe(false);
     expect(grade.shouldRecordLatency).toBe(false);
-    expect(grade.shouldClassifyError).toBe(false);
     expect(grade.revealedAnswer).toBeUndefined();
     expect(grade.formOutcome).toBeUndefined();
   });

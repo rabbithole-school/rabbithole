@@ -143,9 +143,7 @@ function pulse(overrides: Partial<RoundsWeekPulse> = {}): RoundsWeekPulse {
   return {
     latestSummary: null,
     latestSummaryAt: null,
-    latestIntervention: null,
     analyzedSessions: 0,
-    sampleCount: 0,
     ...overrides,
   };
 }
@@ -180,18 +178,6 @@ describe("roundsHeadline", () => {
     });
     expect(headline.quiet).toBe(false);
     expect(headline.text).toBe("Led the fraction-strip demo for the group.");
-  });
-
-  it("surfaces an observer concern when no major note was written", () => {
-    const headline = roundsHeadline({
-      ...EMPTY,
-      pulse: pulse({
-        latestIntervention: "Consider pairing on the harder set.",
-        analyzedSessions: 2,
-      }),
-    });
-    expect(headline.text).toBe("Consider pairing on the harder set.");
-    expect(headline.quiet).toBe(false);
   });
 
   it("names real mastery movement before practice or an observer summary", () => {

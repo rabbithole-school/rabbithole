@@ -12,7 +12,7 @@
  */
 import Anthropic from "@anthropic-ai/sdk";
 import { MODELS } from "../../../convex/lib/models";
-import { buildKidSystem } from "../../../convex/lib/curriculumSimShared";
+import { buildKidSystem, toKidMessages } from "../../../convex/lib/curriculumSimShared";
 import type { ScholarProfile, SimActivity, SimTurn } from "./types";
 
 const anthropic = new Anthropic();
@@ -32,20 +32,9 @@ export const STUCK = "[[STUCK]]";
 // The kid-roleplay system prompt (the "voice") is single-sourced from
 // convex/lib/curriculumSimShared.ts so the eval sims and the product Preflight
 // sims always talk the same way — see that file's buildKidSystem. (DONE/STUCK
-// above mirror the shared sentinels.)
-
-/** tutor→user, scholar→assistant (the kid is the "assistant" of its own loop). */
-function toMessages(turns: SimTurn[]) {
-  const messages: Array<{ role: "user" | "assistant"; content: string }> = [];
-  for (const t of turns) {
-    const role = t.role === "tutor" ? "user" : "assistant";
-    const last = messages[messages.length - 1];
-    if (last && last.role === role) last.content += `\n\n${t.content}`;
-    else messages.push({ role, content: t.content });
-  }
-  // Sessions always open with a tutor turn, so this starts with a user message.
-  return messages;
-}
+// above mirror the shared sentinels.) The kid's view of the transcript is
+// shared too (toKidMessages): tool-call text becomes a marker and the tutor's
+// private dossier notes are dropped, as a scholar would see it.
 
 export type SimReply = { text: string; stop: "goal" | "stuck" | null };
 
@@ -67,7 +56,8 @@ export async function generateScholarTurn(
     model: simModel,
     max_tokens: 400,
     system: buildKidSystem(profile, activity),
-    messages: toMessages(turns),
+    // Sessions always open with a tutor turn, so this starts with a user message.
+    messages: toKidMessages(turns),
   });
   const usage = res.usage as unknown as Record<string, number | undefined>;
   simTokens.input += usage.input_tokens ?? 0;
@@ -76,7 +66,9 @@ export async function generateScholarTurn(
     .filter((b) => b.type === "text")
     .map((b) => (b.type === "text" ? b.text : ""))
     .join("");
-  return parseControl(text);
+  const reply = parseControl(text);
+  // An empty reply would be empty user content in the tutor's next request.
+  return { ...reply, text: reply.text || "…" };
 }
 
 /** Deterministic stand-in so the wiring + report render without an API key. */

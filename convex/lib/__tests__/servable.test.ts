@@ -279,11 +279,6 @@ describe("gradeSubmission matrix (each item kind × each submission kind × thre
         expect(g.shouldRecordPracticeAttempt).toBe(policy.recordPracticeAttempt);
         expect(g.shouldRecordLatency).toBe(policy.recordLatency);
 
-        // Error classification: gated to a non-manipulative, non-dontKnow miss,
-        // AND the policy opting in.
-        const wantClassify = policy.classifyErrorPatterns && !c.correct && !isManipulative && !isDontKnow;
-        expect(g.shouldClassifyError).toBe(wantClassify);
-
         // Explanation reason: only a dontKnow miss, only when the policy stamps it.
         expect(g.explanationReason).toBe(
           policy.explanation === "dontKnowReason" && isDontKnow ? "dont_know" : undefined,
@@ -378,8 +373,5 @@ describe("PLACEMENT_POLICY (U-3) — locked-measurement reveal + no drill side e
     expect(g.shouldRecordMastery).toBe(false);
     expect(g.shouldRecordPracticeAttempt).toBe(false);
     expect(g.shouldRecordLatency).toBe(false);
-    expect(g.shouldClassifyError).toBe(false);
-    // No error classifier on a placement miss, either.
-    expect(gradeSubmission(templateInt!, { kind: "typed", raw: "-1" }, PLACEMENT_POLICY).shouldClassifyError).toBe(false);
   });
 });

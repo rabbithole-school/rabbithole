@@ -79,6 +79,8 @@ export type ClaudeDispatchResult =
         | "in_flight"
         | "slack_error";
       detail?: string;
+      /** A `slack_error` after which the message may still have landed. */
+      ambiguous?: boolean;
     };
 
 export function claudeDispatchMetadata(deliveryId: string): SlackMessageMetadata {
@@ -259,12 +261,34 @@ async function runClaudeDispatch(
     return { posted: false, reason: "slack_not_configured" };
   }
 
+  return await postClaudeMessageOnce(ctx, {
+    token,
+    deliveryId: args.deliveryId,
+    source: args.source,
+    channelId: boundChannel,
+    text: buildClaudeDispatchMessage(args),
+  });
+}
+
+/**
+ * Post `text` top-level in `channelId`, at most once per `deliveryId`: the
+ * reservation, the reconcile against the channel and the ledger row that every
+ * message to Claude goes through. The caller has already decided the message
+ * may go to that channel (the redaction guard for an automatic brief, the
+ * asker's click for a question passed on from a DM). `text`
+ * must open with the real `<@…>` mention of Claude.
+ */
+export async function postClaudeMessageOnce(
+  ctx: Pick<ActionCtx, "runMutation">,
+  args: { token: string; deliveryId: string; source: string; channelId: string; text: string },
+): Promise<ClaudeDispatchResult> {
+  const { token } = args;
   const reservation: Reservation = await ctx.runMutation(
     internal.claudeDispatch.reserve,
     {
       deliveryId: args.deliveryId,
       source: args.source,
-      slackChannelId: boundChannel,
+      slackChannelId: args.channelId,
     },
   );
   if (reservation.kind === "posted") {
@@ -283,9 +307,9 @@ async function runClaudeDispatch(
     });
     if (!history.ok) {
       console.error(
-        `[claudeDispatch] NOT DISPATCHED: could not read the claude-dispatch channel to resolve an earlier attempt (${history.error ?? "unknown error"}). It will be retried.`,
+        `[claudeDispatch] NOT DISPATCHED: could not read the channel to resolve an earlier attempt (${history.error ?? "unknown error"}). It will be retried.`,
       );
-      return { posted: false, reason: "slack_error", detail: history.error };
+      return { posted: false, reason: "slack_error", detail: history.error, ambiguous: true };
     }
     const prior = messageWithDeliveryMetadata(
       history.messages,
@@ -305,7 +329,7 @@ async function runClaudeDispatch(
   // syntax and must reach Slack as a real mention.
   const posted = await postMessage(token, {
     channel: reservation.channelId,
-    text: buildClaudeDispatchMessage(args),
+    text: args.text,
     metadata: claudeDispatchMetadata(args.deliveryId),
   });
   if (!posted.ok || !posted.ts) {
@@ -317,7 +341,12 @@ async function runClaudeDispatch(
     console.error(
       `[claudeDispatch] NOT DISPATCHED: Slack refused the post (${posted.error ?? "no ts returned"})${posted.ambiguous ? "; it may have landed, so the next run reconciles before posting" : ""}.`,
     );
-    return { posted: false, reason: "slack_error", detail: posted.error };
+    return {
+      posted: false,
+      reason: "slack_error",
+      detail: posted.error,
+      ...(posted.ambiguous ? { ambiguous: true } : {}),
+    };
   }
   await ctx.runMutation(internal.claudeDispatch.markPosted, {
     deliveryId: args.deliveryId,

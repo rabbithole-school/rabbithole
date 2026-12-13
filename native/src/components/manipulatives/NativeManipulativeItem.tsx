@@ -62,7 +62,10 @@ import {
   type StyleProp,
   type TextStyle,
 } from "react-native";
-import { ScrollView } from "react-native-gesture-handler";
+// Gesture Handler 3's ScrollView/FlatList are built on its hook API, and
+// manipulative pans `blocksExternalGesture(scrollRef)` with the builder API;
+// relations don't cross the two. The Legacy wrappers keep that link working.
+import { LegacyScrollView as ScrollView } from "react-native-gesture-handler";
 import { SpeakableLabel } from "@/components/SpeakableLabel";
 import Animated from "react-native-reanimated";
 import { AppTextInput } from "@/components/AppTextInput";

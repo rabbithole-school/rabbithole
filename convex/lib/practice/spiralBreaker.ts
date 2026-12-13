@@ -172,6 +172,25 @@ export function breakerFlowFromLifecycle(
   return flow;
 }
 
+/**
+ * Whether a stored lifecycle is the persistent-skill opener rather than the
+ * three-miss step-in (`practiceAttempts.breakerLifecycle.entry`, schema.ts).
+ * Every reader that finds, resumes, counts or alerts on step-ins asks this
+ * first and ignores the opener.
+ */
+export function isPersistentEntry(
+  lifecycle: { entry?: "persistent" } | undefined,
+): boolean {
+  return lifecycle?.entry === "persistent";
+}
+
+/** The three-miss step-in lifecycle on an attempt, or undefined (none, or an opener). */
+export function stepInLifecycle<L extends { entry?: "persistent" }>(
+  lifecycle: L | undefined,
+): L | undefined {
+  return lifecycle && !isPersistentEntry(lifecycle) ? lifecycle : undefined;
+}
+
 /** Whether an attempt belongs to a lane whose outcomes define breaker streaks. */
 export function isBreakerLaneAttempt(attempt: SpiralAttempt): boolean {
   return (

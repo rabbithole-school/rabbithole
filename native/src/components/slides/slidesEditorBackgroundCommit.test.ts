@@ -66,7 +66,7 @@ vi.mock("react-native-gesture-handler", async () => {
       Exclusive: gesture,
     },
     GestureDetector: ({ children }: Props) => children ?? null,
-    ScrollView: ({ children, ...props }: Props) =>
+    LegacyScrollView: ({ children, ...props }: Props) =>
       react.createElement("scroll-view", props, children),
   };
 });

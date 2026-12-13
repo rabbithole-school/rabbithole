@@ -143,7 +143,6 @@ async function seedWorld(t: ReturnType<typeof convexTest>) {
     });
     await ctx.db.insert("analyses", {
       sessionId,
-      engagementScore: 0.35,
       onTaskScore: 0.4,
       concernFlags: ["Needs a fresh entry point"],
       summary: "The latest session has lost momentum.",
@@ -242,16 +241,6 @@ async function seedWorld(t: ReturnType<typeof convexTest>) {
       updatedAt: NOW,
       frontierAdvancedAt: NOW - 4 * 60 * 1000,
     });
-    for (let index = 0; index < 3; index += 1) {
-      await ctx.db.insert("practiceErrorEvents", {
-        scholarId: homeScholarId,
-        nodeKey: "regrouping",
-        domain: "whole-number-arithmetic",
-        pattern: "DROPPED_CARRY",
-        itemId: `error-${index}`,
-        createdAt: NOW - (3 - index) * 60 * 1000,
-      });
-    }
 
     return {
       teacherId,
@@ -264,6 +253,68 @@ async function seedWorld(t: ReturnType<typeof convexTest>) {
       lessonId,
       unitId,
     };
+  });
+}
+
+/** A practice skill the scholar keeps missing (missStreak at the threshold). */
+async function seedStruggle(
+  t: ReturnType<typeof convexTest>,
+  scholarId: Id<"users">,
+  skillKey: string,
+) {
+  await t.run(async (ctx) => {
+    await ctx.db.insert("practiceMastery", {
+      scholarId,
+      skillKey,
+      domain: "whole-number-arithmetic",
+      repetition: 2,
+      halfLifeDays: 2,
+      frontier: false,
+      source: "practice",
+      missStreak: STRUGGLING_MISS_THRESHOLD,
+      updatedAt: NOW,
+    });
+  });
+}
+
+/**
+ * A Quest the scholar wrote and started, untouched for six days: an active
+ * Quest past QUEST_STALLED_MS (five days). Returns its session, the one the
+ * Needs-a-look row should link to.
+ */
+async function seedStalledQuest(
+  t: ReturnType<typeof convexTest>,
+  scholarId: Id<"users">,
+  teacherId: Id<"users">,
+) {
+  return t.run(async (ctx) => {
+    const unitId = await ctx.db.insert("units", {
+      teacherId,
+      title: "Tide pool Quest",
+      isActive: true,
+      authorScholarId: scholarId,
+    });
+    const lessonId = await ctx.db.insert("lessons", {
+      unitId,
+      title: "Tide pool lesson",
+      order: 0,
+    });
+    const activityId = await ctx.db.insert("activities", {
+      lessonId,
+      title: "Tide pool activity",
+      kind: "online",
+      systemPrompt: "Explore.",
+      order: 0,
+    });
+    return ctx.db.insert("sessions", {
+      userId: scholarId,
+      unitId,
+      lessonId,
+      activityId,
+      title: "Tide pool session",
+      isArchived: false,
+      lastMessageAt: NOW - 6 * DAY_MS,
+    });
   });
 }
 
@@ -334,13 +385,10 @@ describe("teacherToday.todayForTeacher", () => {
     );
     // A normal seeded day is not a school closure.
     expect(result.closure).toBeNull();
-    expect(result.needsALook[0]).toEqual(
-      expect.objectContaining({
-        scholarId: world.homeScholarId,
-        name: "Home Scholar",
-        reason: "The latest session has lost momentum.",
-      }),
-    );
+    // The home scholar's analysis carries a concern flag, but nothing has
+    // stalled and no skill is struggling, so the lane is empty: a concern flag
+    // alone no longer puts a scholar in Needs a look (Dec 2026).
+    expect(result.needsALook).toEqual([]);
     expect(new Set(result.waitingOnYou.map((row) => row.kind))).toEqual(
       new Set(["seeds", "deliverables", "digest"]),
     );
@@ -354,7 +402,7 @@ describe("teacherToday.todayForTeacher", () => {
       }),
     );
     expect(new Set(result.overnight.map((row) => row.kind))).toEqual(
-      new Set(["practice", "frontier", "misconceptions"]),
+      new Set(["practice", "frontier"]),
     );
     // NOW is Monday 10:00 HST — mid-day, so the rail is "So far today", not a
     // hardcoded "Overnight", and each row's phrase is derived from its real age
@@ -541,10 +589,10 @@ describe("teacherToday.todayForTeacher", () => {
     ).toContain("The latest session has lost momentum.");
 
     // Ten days after: the same summary would render as a false present-tense
-    // claim, so the row falls back to the concern tags — while the struggle
-    // clause (a genuinely live signal) survives. A fresh analysis whose summary
-    // is EMPTY must not launder the old summary as current (the narrative ages
-    // by latestSummaryAt, not lastAnalysisAt).
+    // claim, so the row drops it and keeps only the struggle clause (a
+    // genuinely live signal). A fresh analysis whose summary is EMPTY must not
+    // launder the old summary as current (the narrative ages by its own
+    // timestamp, not by the newest analysis).
     vi.setSystemTime(NOW);
     await t.run(async (ctx) => {
       const session = await ctx.db
@@ -554,7 +602,6 @@ describe("teacherToday.todayForTeacher", () => {
       if (!session) throw new Error("expected seeded session");
       await ctx.db.insert("analyses", {
         sessionId: session._id,
-        engagementScore: 0.35,
         onTaskScore: 0.4,
         concernFlags: [],
         summary: "   ",
@@ -567,23 +614,19 @@ describe("teacherToday.todayForTeacher", () => {
     const staleRow = whileStale.needsALook.find(
       (row) => row.scholarId === world.homeScholarId,
     );
-    expect(staleRow).toBeDefined();
-    expect(staleRow?.reason).not.toContain(
-      "The latest session has lost momentum.",
-    );
-    expect(staleRow?.reason).toContain("Needs a fresh entry point");
-    expect(staleRow?.reason).toContain("Needs review on 1 skill.");
+    expect(staleRow?.reason).toBe("Needs review on 1 skill.");
   });
 
-  test("archived and offline sessions' analyses do not narrate the pulse", async () => {
+  test("archived and offline sessions' analyses do not narrate the reason", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(NOW);
     const t = convexTest(schema, modules);
     const world = await seedWorld(t);
+    await seedStruggle(t, world.homeScholarId, "regrouping");
     const asTeacher = await withUser(t, world.teacherId);
 
-    // Archive the session behind the seeded analysis; its summary (and its
-    // concern flags) should stop feeding the pulse entirely.
+    // Archive the session behind the seeded analysis; its summary should stop
+    // narrating the row.
     await t.run(async (ctx) => {
       const session = await ctx.db
         .query("sessions")
@@ -599,9 +642,7 @@ describe("teacherToday.todayForTeacher", () => {
     const row = result.needsALook.find(
       (r) => r.scholarId === world.homeScholarId,
     );
-    expect(row?.reason ?? "").not.toContain(
-      "The latest session has lost momentum.",
-    );
+    expect(row?.reason).toBe("Needs review on 1 skill.");
 
     // An offline session's analysis is excluded the same way.
     await t.run(async (ctx) => {
@@ -614,7 +655,6 @@ describe("teacherToday.todayForTeacher", () => {
       });
       await ctx.db.insert("analyses", {
         sessionId,
-        engagementScore: 0.3,
         onTaskScore: 0.3,
         concernFlags: ["Offline concern"],
         summary: "Offline session summary.",
@@ -627,25 +667,24 @@ describe("teacherToday.todayForTeacher", () => {
     const offlineRow = afterOffline.needsALook.find(
       (r) => r.scholarId === world.homeScholarId,
     );
-    expect(offlineRow?.reason ?? "").not.toContain("Offline session summary.");
-    expect(offlineRow?.reason ?? "").not.toContain("Offline concern");
+    expect(offlineRow?.reason).toBe("Needs review on 1 skill.");
   });
 
-  test("appends the struggle clause to an existing Needs a look reason", async () => {
+  test("a struggle brings a scholar in, led by the observer's fresh summary", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(NOW);
     const t = convexTest(schema, modules);
     const world = await seedWorld(t);
     const asTeacher = await withUser(t, world.teacherId);
 
-    // The home scholar is already flagged with a stalled-session reason.
+    // The observer's concern flag and summary alone don't bring the home
+    // scholar in.
     const before = await asTeacher.query(api.teacherToday.todayForTeacher, {
       institutionScope: "home-school",
     });
-    const baseReason = before.needsALook.find(
-      (row) => row.scholarId === world.homeScholarId,
-    )?.reason;
-    expect(baseReason).toBe("The latest session has lost momentum.");
+    expect(
+      before.needsALook.some((row) => row.scholarId === world.homeScholarId),
+    ).toBe(false);
 
     await t.run(async (ctx) => {
       await ctx.db.insert("practiceMastery", {
@@ -670,6 +709,78 @@ describe("teacherToday.todayForTeacher", () => {
     ).toBe("The latest session has lost momentum. Needs review on 1 skill.");
   });
 
+  test("orders the lane by struggling skills, never by the observer", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(NOW);
+    const t = convexTest(schema, modules);
+    const world = await seedWorld(t);
+    // The home scholar carries the observer's concern flag and one struggle;
+    // the unaffiliated scholar has no analysis at all but two struggles, so
+    // they lead despite sorting later by name.
+    await seedStruggle(t, world.homeScholarId, "regrouping");
+    await seedStruggle(t, world.unaffiliatedHomeScholarId, "regrouping");
+    await seedStruggle(t, world.unaffiliatedHomeScholarId, "place-value");
+    const asTeacher = await withUser(t, world.teacherId);
+
+    const result = await asTeacher.query(api.teacherToday.todayForTeacher, {
+      institutionScope: "home-school",
+    });
+    expect(result.needsALook.map((row) => row.scholarId)).toEqual([
+      world.unaffiliatedHomeScholarId,
+      world.homeScholarId,
+    ]);
+  });
+
+  test("a stalled Quest alone brings a scholar in, linked to its session", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(NOW);
+    const t = convexTest(schema, modules);
+    const world = await seedWorld(t);
+    // No analysis and no struggling skill: only the Quest has gone quiet.
+    const questSessionId = await seedStalledQuest(
+      t,
+      world.unaffiliatedHomeScholarId,
+      world.teacherId,
+    );
+    const asTeacher = await withUser(t, world.teacherId);
+
+    const result = await asTeacher.query(api.teacherToday.todayForTeacher, {
+      institutionScope: "home-school",
+    });
+    expect(result.needsALook).toEqual([
+      {
+        scholarId: world.unaffiliatedHomeScholarId,
+        name: "Unaffiliated Home Scholar",
+        reason: "An active session has gone quiet.",
+        sessionId: questSessionId,
+      },
+    ]);
+  });
+
+  test("at equal struggle counts a stalled Quest goes first", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(NOW);
+    const t = convexTest(schema, modules);
+    const world = await seedWorld(t);
+    // One struggle each; only the unaffiliated scholar's Quest has stalled, so
+    // they lead even though their name sorts later.
+    await seedStruggle(t, world.homeScholarId, "regrouping");
+    await seedStruggle(t, world.unaffiliatedHomeScholarId, "regrouping");
+    await seedStalledQuest(t, world.unaffiliatedHomeScholarId, world.teacherId);
+    const asTeacher = await withUser(t, world.teacherId);
+
+    const result = await asTeacher.query(api.teacherToday.todayForTeacher, {
+      institutionScope: "home-school",
+    });
+    expect(result.needsALook.map((row) => row.scholarId)).toEqual([
+      world.unaffiliatedHomeScholarId,
+      world.homeScholarId,
+    ]);
+    expect(result.needsALook[0].reason).toBe(
+      "An active session has gone quiet. Needs review on 1 skill.",
+    );
+  });
+
   test("suppresses a ready digest whose analysis watermark trails current source", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(NOW);
@@ -682,6 +793,17 @@ describe("teacherToday.todayForTeacher", () => {
       await ctx.db.insert("analyses", {
         sessionId: session!._id,
         summary: "Leilani used a drawing to resolve the paradox.",
+      });
+      await ctx.db.insert("practiceMastery", {
+        scholarId: world.homeScholarId,
+        skillKey: "regrouping",
+        domain: "whole-number-arithmetic",
+        repetition: 2,
+        halfLifeDays: 2,
+        frontier: false,
+        source: "practice",
+        missStreak: STRUGGLING_MISS_THRESHOLD,
+        updatedAt: NOW,
       });
       // A ready cohort digest generated BEFORE that analysis: its watermark
       // (far in the past) now trails current source, so its "cut off"
@@ -709,7 +831,7 @@ describe("teacherToday.todayForTeacher", () => {
 
     // needsALook reflects the newest (resolved) observer read…
     expect(result.needsALook[0]?.reason).toBe(
-      "Leilani used a drawing to resolve the paradox.",
+      "Leilani used a drawing to resolve the paradox. Needs review on 1 skill.",
     );
     // …and Today does NOT surface the contradicted "cut off" digest headline.
     expect(
@@ -733,6 +855,7 @@ describe("teacherToday.todayForTeacher", () => {
       }),
     ).rejects.toThrow();
 
+    await seedStruggle(t, world.homeScholarId, "regrouping");
     await t.run(async (ctx) => {
       await ctx.db.insert("practiceMastery", {
         scholarId: world.otherScholarId,

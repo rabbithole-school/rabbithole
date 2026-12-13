@@ -6,6 +6,7 @@
  */
 import { useCallback, useEffect, useMemo, useRef } from "react";
 import { Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
+import type { ScrollViewInstance } from "react-native";
 import { fonts, useColors } from "@/theme";
 import type { ScholarHomeTab } from "../../vendor/shared/scholarHomeNow";
 
@@ -26,7 +27,7 @@ export function ScholarHomeTabs({
   // each pill's x-offset and scroll it back into view when the active tab
   // changes. This is presentation only — no indicator bar; the active pill's
   // own fill already encodes which tab is selected.
-  const scrollRef = useRef<ScrollView>(null);
+  const scrollRef = useRef<ScrollViewInstance>(null);
   const pillOffsets = useRef<Record<string, number>>({});
   useEffect(() => {
     const x = pillOffsets.current[activeTab];

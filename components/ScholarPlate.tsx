@@ -242,9 +242,10 @@ export function ScholarPlate({
     };
     let hiddenIs = 0;
     if (!result) return { map, hiddenIs };
+    // The remote view has no tabs; a sent app belongs to the Apps tab.
     const tabRows = tabKey
       ? filterRowsForTab(result.rows, tabKey)
-      : result.rows;
+      : result.rows.filter((row) => row.appSent !== true);
     // The scholar's own tabs leave homework to the Homework section on Now
     // (shared/homeworkList.ts), its one home. The teacher's remote view (no
     // tabKey) still lists it here, since it has no Now tab.

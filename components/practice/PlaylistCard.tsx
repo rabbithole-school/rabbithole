@@ -73,6 +73,7 @@ import { practiceDomainLabel, strandHeadlineFor } from "@/shared/practiceDomainL
 import { derivePlaylistDoneness, playlistMastheadDateline } from "@/shared/playlistDoneness";
 import {
   deriveStartCta,
+  domainSwitcherPick,
   effectiveDomainSet,
   expandMoreLabel,
   nextTileSelection,
@@ -1324,8 +1325,20 @@ export function PlaylistCard({
         }))}
         practiceScope={mathPlan?.practiceScope}
         onSelect={(domain) => {
-          onSelectDomain?.(domain);
           setDomainSwitcherOpen(false);
+          // A domain not started yet opens through its tile (its check-in);
+          // see domainSwitcherPick. Mirrors native PracticePlaylistCard.
+          const pick = domainSwitcherPick(domain, {
+            cards: availableChoices ?? [],
+            startedDomains: startedDomains ?? [],
+            tileRowShown: showTileRow,
+          });
+          if (pick.kind === "tile") {
+            onSelectStretch?.(false);
+            onSelectChoice(pick.card);
+            return;
+          }
+          onSelectDomain?.(domain);
         }}
       />
     </Surface>

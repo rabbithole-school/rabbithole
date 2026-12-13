@@ -98,6 +98,84 @@ describe("mcpServiceAccounts", () => {
     expect(me.isServiceAccount).toBe(true);
   });
 
+  // The Finance service account reads the school's books as totals
+  // (booksTotals.ts), so who can mint its token is who can hand out the books.
+  describe("the finance service account", () => {
+    async function financeWorld() {
+      const t = convexTest(schema, modules);
+      const primary = await seedTestInstitution(t, { slug: "primary-school", isPrimary: true });
+      const other = await seedTestInstitution(t, { slug: "other-school", isPrimary: false });
+      const platformAdmin = await t.run((ctx) =>
+        ctx.db.insert("users", { name: "Platform Admin", username: "root", role: "platform_admin", institutionId: primary }),
+      );
+      const { userId: schoolAdmin } = await seedSchoolAdmin(t, "leilani", primary);
+      return { t, primary, other, platformAdmin, schoolAdmin };
+    }
+    const activeGrants = (t: T, userId: Id<"users">) =>
+      t.run(async (ctx) =>
+        (await ctx.db.query("staffCapabilityGrants").collect())
+          .filter((g) => g.granteeUserId === userId && g.revokedAt === undefined)
+          .map((g) => g.capability),
+      );
+
+    test("a platform admin issues it for the primary school: read-only, finance access only, its own user", async () => {
+      const { t, primary, platformAdmin } = await financeWorld();
+      const as = await withUser(t, platformAdmin);
+      // Asking for a token that can make changes still gets a read-only one.
+      const issued = await as.mutation(api.mcpServiceAccounts.issueToken, { scope: "primary-school", kind: "finance", readOnly: false });
+      expect(issued.token.startsWith("rhsa_finance_")).toBe(true);
+      expect(issued.readOnly).toBe(true);
+      await as.mutation(api.mcpServiceAccounts.issueToken, { scope: "primary-school", kind: "staff" });
+
+      const rows = await tokenRows(t);
+      const finance = rows.find((row) => row.kind === "finance")!;
+      const staff = rows.find((row) => row.kind === "staff")!;
+      expect(finance.userId).not.toBe(staff.userId);
+      expect(finance.readOnly).toBe(true);
+
+      const svc = await t.run((ctx) => ctx.db.get(finance.userId));
+      expect(svc).toMatchObject({ isSystem: true, readOnly: true, role: "staff", institutionId: primary });
+      expect(await activeGrants(t, finance.userId)).toEqual(["finance:read"]);
+      // And the Staff account gains no finance access from sitting beside it.
+      expect(await activeGrants(t, staff.userId)).toEqual(["school:operations"]);
+
+      // It redeems like any service token, as that one user.
+      const redeemed = await t.mutation(internal.mcpServiceAccounts.redeemToken, { tokenHash: await sha256Hex(issued.token) });
+      expect(redeemed?.userId).toBe(finance.userId);
+      const me = await (await withUser(t, finance.userId)).query(api.mcp.whoami, {});
+      expect(me).toMatchObject({ role: "staff", schoolOperations: false, isServiceAccount: true, readOnly: true });
+    });
+
+    test("a school admin can't issue it, and isn't shown it", async () => {
+      const { t, schoolAdmin, platformAdmin } = await financeWorld();
+      const as = await withUser(t, schoolAdmin);
+      await expect(as.mutation(api.mcpServiceAccounts.issueToken, { kind: "finance" })).rejects.toThrow(
+        "Only a platform admin can issue a finance token",
+      );
+      expect(await tokenRows(t)).toEqual([]);
+      expect((await as.query(api.mcpServiceAccounts.list, {})).map((row) => row.kind)).toEqual(["teacher", "staff"]);
+      const asPlatform = await withUser(t, platformAdmin);
+      expect((await asPlatform.query(api.mcpServiceAccounts.list, { scope: "primary-school" })).map((row) => row.kind)).toEqual([
+        "teacher",
+        "staff",
+        "finance",
+      ]);
+    });
+
+    test("no other school has one, even for a platform admin", async () => {
+      const { t, platformAdmin } = await financeWorld();
+      const as = await withUser(t, platformAdmin);
+      await expect(
+        as.mutation(api.mcpServiceAccounts.issueToken, { scope: "other-school", kind: "finance" }),
+      ).rejects.toThrow("only for the primary school");
+      expect(await tokenRows(t)).toEqual([]);
+      expect((await as.query(api.mcpServiceAccounts.list, { scope: "other-school" })).map((row) => row.kind)).toEqual([
+        "teacher",
+        "staff",
+      ]);
+    });
+  });
+
   test("redeemToken mints the token's one session, reuses it, and refuses wrong or revoked tokens", async () => {
     const t = convexTest(schema, modules);
     const { userId: admin } = await seedSchoolAdmin(t, "leilani");
@@ -250,10 +328,16 @@ describe("mcpServiceAccounts", () => {
       ctx.db.insert("users", { name: "Lehua", username: "lehua_test", role: "teacher", institutionId }),
     );
     await grantInstitutionMembership(t, teacherId, institutionId, "teacher");
+    // Nor a read-only service account (claude-readonly) holding a teacher seat.
+    const readOnlyId = await t.run((ctx) =>
+      ctx.db.insert("users", { username: "readonly_test", role: "teacher", readOnly: true }),
+    );
+    await grantInstitutionMembership(t, readOnlyId, institutionId, "teacher");
     const asParent = await withUser(t, parentId);
     const recipients = await asParent.query(api.parentMessages.listParentRecipientTeachers, { scholarId });
     expect(recipients.map((r) => r._id)).toContain(teacherId);
     expect(recipients.map((r) => r._id)).not.toContain(row.userId);
+    expect(recipients.map((r) => r._id)).not.toContain(readOnlyId);
   });
 
   test("issuing twice reuses one service user; both tokens stay redeemable and listed", async () => {

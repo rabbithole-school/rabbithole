@@ -1,5 +1,5 @@
 import { v } from "convex/values";
-import { isWithdrawn } from "./lib/enrollmentStanding";
+import { countsInStaffRoundup } from "./lib/enrollmentStanding";
 import { internal } from "./_generated/api";
 import type { Doc } from "./_generated/dataModel";
 import {
@@ -185,13 +185,8 @@ export const collectEvidenceForScholar = internalQuery({
         },
         details: {
           sessionId: String(row.sessionId),
-          engagement: row.engagementScore,
-          onTask: row.onTaskScore,
           concernFlags: row.concernFlags ?? [],
           summary: truncateEvidenceText(row.summary),
-          suggestedIntervention: truncateEvidenceText(
-            row.suggestedIntervention,
-          ),
         },
       })),
       ...alerts.map((row) => ({
@@ -237,7 +232,11 @@ export const collectEvidenceForScholar = internalQuery({
   },
 });
 
-/** Enrolled scholars only; Extended Education guests have a separate context. */
+/**
+ * The scholars a staff roundup may name (`countsInStaffRoundup`): enrolled,
+ * still at the school, not the test account. Extended Education guests have a
+ * separate context.
+ */
 export const eligibleScholarsForWeek = internalQuery({
   args: { institutionId: v.id("institutions") },
   handler: async (ctx, args) => {
@@ -251,8 +250,7 @@ export const eligibleScholarsForWeek = internalQuery({
       .collect();
     return scholars
       .filter(
-        (scholar) =>
-          scholar.enrollmentStanding !== "program_guest" && !isWithdrawn(scholar),
+        (scholar) => countsInStaffRoundup(scholar),
       )
       .sort(
         (a, b) =>

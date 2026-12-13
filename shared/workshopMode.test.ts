@@ -4,6 +4,7 @@ import {
   canResetAppState,
   defaultChatOpen,
   defaultWorkshopMode,
+  editAccessOf,
   editControlFor,
   effectiveWorkshopMode,
   formatClockTime,
@@ -107,14 +108,25 @@ describe("messageVisibleInMode", () => {
 describe("effectiveWorkshopMode", () => {
   test("an edit request is honored only when access is allowed", () => {
     expect(effectiveWorkshopMode("edit", "allowed")).toBe("edit");
-    expect(effectiveWorkshopMode("edit", "locked")).toBe("play");
     expect(effectiveWorkshopMode("edit", "hidden")).toBe("play");
   });
 
   test("a play request always runs as play, regardless of access", () => {
     expect(effectiveWorkshopMode("play", "allowed")).toBe("play");
-    expect(effectiveWorkshopMode("play", "locked")).toBe("play");
     expect(effectiveWorkshopMode("play", "hidden")).toBe("play");
+  });
+});
+
+describe("editAccessOf", () => {
+  test("a stored policy reads as the teacher's choice: build or play only", () => {
+    expect(editAccessOf("never")).toBe("never");
+    expect(editAccessOf("always")).toBe("always");
+    expect(editAccessOf(undefined)).toBe("always");
+    expect(editAccessOf(null)).toBe("always");
+  });
+
+  test("the retired afterCompletion reads as always", () => {
+    expect(editAccessOf("afterCompletion")).toBe("always");
   });
 });
 
@@ -123,13 +135,6 @@ describe("editControlFor", () => {
     expect(editControlFor("allowed")).toEqual({
       showControl: true,
       editUnlocked: true,
-    });
-  });
-
-  test("locked shows the control with Edit locked", () => {
-    expect(editControlFor("locked")).toEqual({
-      showControl: true,
-      editUnlocked: false,
     });
   });
 
@@ -285,13 +290,6 @@ describe("playSurfaceFor", () => {
     });
   });
 
-  test("a scholar with Edit locked until completion sees the app only", () => {
-    expect(playSurfaceFor({ ...scholarPlaying, access: "locked" })).toEqual({
-      showResetAppState: false,
-      showViewerChrome: false,
-    });
-  });
-
   test("a scholar playing their own build keeps Reset and the chrome", () => {
     expect(playSurfaceFor({ ...scholarPlaying, access: "allowed" })).toEqual({
       showResetAppState: true,
@@ -335,7 +333,7 @@ describe("canResetAppState", () => {
 
   test("a play-only scholar and a non-owner may not", () => {
     expect(
-      canResetAppState({ access: "locked", isStaff: false, isSessionOwner: true }),
+      canResetAppState({ access: "hidden", isStaff: false, isSessionOwner: true }),
     ).toBe(false);
     expect(
       canResetAppState({ access: "allowed", isStaff: true, isSessionOwner: false }),
@@ -351,6 +349,7 @@ describe("isPlayOnlyApp", () => {
   test("a build activity is not Play-only", () => {
     expect(isPlayOnlyApp({ hasStarter: true, editAccess: "always" })).toBe(false);
     expect(isPlayOnlyApp({ hasStarter: true })).toBe(false);
+    // LEGACY "afterCompletion" reads as "always".
     expect(
       isPlayOnlyApp({ hasStarter: true, editAccess: "afterCompletion" }),
     ).toBe(false);
@@ -379,11 +378,8 @@ describe("defaultChatOpen", () => {
     ).toBe(false);
   });
 
-  test("a Build app (allowed) or a locked app keeps the chat closed", () => {
+  test("a Build app (allowed) keeps the chat closed", () => {
     expect(defaultChatOpen({ ...playOnlyCharacter, access: "allowed" })).toBe(
-      false,
-    );
-    expect(defaultChatOpen({ ...playOnlyCharacter, access: "locked" })).toBe(
       false,
     );
   });

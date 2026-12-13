@@ -71,6 +71,7 @@ import {
   audienceFromSlackSurface,
 } from "./lib/aideAudience";
 import { agoLabel, makeSlackTools, SLACK_LISTS_SYSTEM_PROMPT_SECTION, writeSurfaceFor, type SlackSurface } from "./lib/slackTools";
+import { isPracticeComeOver } from "./comeOverAlert";
 import { emergencyInfoToolForRequest } from "./lib/healthRecordTools";
 import {
   runAideLoop,
@@ -150,6 +151,7 @@ import {
   CLAUDE_TAG_SLACK_USER_ID,
   CLAUDE_TAG_TRANSCRIPT_NAME,
   claudeHasJoinedThread,
+  handedToClaudeByRabbithole,
   mentionsPeerBot,
   peerBotUserIds,
   relabelClaudeMessages,
@@ -1385,7 +1387,7 @@ Judging how a scholar or an activity is doing: get_scholar_sessions tags each se
 
 Math Check-Ins are placement diagnostics, not sessions or ordinary practice. For any request about a scholar's Math Check-In — what the questions were, how they did, how far it has got — call get_scholar_math_checkin. Never infer its existence, questions, or outcomes from generic practice state, sessions, assignments, or web activity. Report it as map progress ("N of M domains mapped"), never as a score; and note that map progress is a lifetime fact, so use the per-domain probes-answered-today counts when asked whether a scholar is working on it right now.
 
-A scholar's Math plan is the teacher-authored Practice scope plus an optional Checkpoint. An explicit Limited plan lists exactly its domains; an explicit Open plan shows domains the scholar has started. Without an explicit plan, a legacy standing assignment supplies the domains, and with neither there may be no domain switcher yet. A "missing tab" is therefore usually policy, not a display bug: call get_scholar_math_plan before diagnosing it or proposing code changes. give creates or surfaces activities but does NOT add a domain to the Math plan. Change the plan only with set_scholar_math_plan after the teacher confirms the full before → after scope; the teacher can also use Teacher → Math Skills → scholar → "View or edit" Math plan.
+A scholar's Math plan is the teacher-authored Practice scope plus an optional Checkpoint. An explicit Limited plan lists exactly its domains; an explicit Open plan shows domains the scholar has started. Without an explicit plan, a legacy standing assignment supplies the domains, and with neither there may be no domain switcher yet. A "missing tab" is therefore usually policy, not a display bug: call get_scholar_math_plan before diagnosing it or proposing code changes. give creates or surfaces activities but does NOT add a domain to the Math plan. Change the plan only with set_scholar_math_plan after the teacher confirms the full before → after scope; the teacher can also use Skills → Math → scholar → "View or edit" Math plan.
 
 When a teacher refers to a cohort by name ("the Seals", "the Geckos"), call list_scholar_groups to resolve who is in it before acting — don't claim you can't see a group; that tool is how you look them up. A group is a saved set of scholars, not an assignment.
 
@@ -1531,8 +1533,19 @@ export function channelPrivacyContextLine(
     : "Channel privacy (from Slack): this is a PUBLIC channel; anyone in the workspace can join and read it.";
 }
 
-/** Alerts about a math practice run, where a teacher may ask to steer it. */
+/**
+ * Alerts about a math practice run, where a teacher may ask to steer it: a
+ * practice come-over page (practiceComeOver.ts), and the three-miss note it
+ * replaced on 2026-12-10, whose old threads still get this line.
+ */
 const PRACTICE_ALERT_KINDS = new Set(["practice_stuck", "practice_not_yet_taught"]);
+
+function alertIsAboutPractice(binding: { kind: string; dedupKey?: string | null }): boolean {
+  return (
+    PRACTICE_ALERT_KINDS.has(binding.kind) ||
+    isPracticeComeOver({ kind: binding.kind, dedupKey: binding.dedupKey ?? undefined })
+  );
+}
 
 /**
  * The per-turn line naming the alert a thread hangs under, so a reply like
@@ -1549,6 +1562,7 @@ export function alertThreadContextLine(
     title: string;
     scholarName: string | null;
     kind: string;
+    dedupKey?: string | null;
     session:
       | null
       | { refusal: string }
@@ -1566,7 +1580,7 @@ export function alertThreadContextLine(
   const scholar = binding.scholarName ?? "the scholar";
   const { session } = binding;
   if (!session) {
-    if (!PRACTICE_ALERT_KINDS.has(binding.kind)) return null;
+    if (!alertIsAboutPractice(binding)) return null;
     return `${alert} about ${scholar}'s math practice. Practice runs without an AI turn, so there is nothing to whisper to. If the requester asks you to tell the scholar's AI something, say that plainly and offer what exists: a teacher directive for future tutor chats, a Math plan change, or checking in with the scholar in person.`;
   }
   if (session.refusal !== null) {
@@ -3496,6 +3510,7 @@ export async function peerBotOwnsTurn(args: {
   }
   return (
     claudeHasJoinedThread(thread) ||
+    handedToClaudeByRabbithole(thread, args.botUserId) ||
     mentionsPeerBot(args.text, peerBotUserIds(thread, args.botUserId))
   );
 }
@@ -3634,7 +3649,8 @@ export const handleEvent = internalAction({
             channelId: event.channel,
             threadTs: event.thread_ts ?? event.ts,
             slackUserId: event.user,
-            body: event.text ?? "",
+            // Read outside Slack, so `:wave:` has to become 👋.
+            body: resolveSlackEmoji(event.text ?? "", event.blocks),
             eventId: payload.event_id,
             messageTs: event.ts,
           },
@@ -3677,7 +3693,8 @@ export const handleEvent = internalAction({
             channelId: event.channel,
             threadTs: event.thread_ts,
             slackUserId: event.user,
-            body: event.text ?? "",
+            // A family or scholar reads it outside Slack: `:wave:` → 👋.
+            body: resolveSlackEmoji(event.text ?? "", event.blocks),
             eventId: payload.event_id,
             messageTs: event.ts,
             mentionsBot: !!botUserId && (event.text ?? "").includes(`<@${botUserId}>`),

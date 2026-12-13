@@ -423,9 +423,10 @@ describe("units.myIndependentStudyUnits — home surfacing", () => {
 
 describe("units.aideDeleteEmptyUnit — the aide's self-undo", () => {
   // Reproduces the prod incident this tool exists for (2026-07-31): the aide
-  // mis-scoped a cohort unit to a single scholar with create_scholar_quest,
-  // realized one turn later, and had no way to take it back — so the stray
-  // Quest sat on a real child's board. The undo must clear it completely.
+  // mis-scoped a cohort unit to a single scholar with the old
+  // create_scholar_quest tool (since removed), realized one turn later, and had
+  // no way to take it back — so the stray Quest sat on a real child's board.
+  // The undo must clear it completely.
   async function scholarUnitWithTeacher() {
     const t = convexTest(schema, modules);
     const institutionId = await seedInstitution(t);
@@ -530,6 +531,34 @@ describe("units.aideDeleteEmptyUnit — the aide's self-undo", () => {
         }),
       ),
     ).rejects.toThrow(/Not empty.*offer seed.*Retract the quest/);
+    expect(await t.run(async (ctx) => ctx.db.get(unitId))).not.toBeNull();
+  });
+
+  test("refuses a Quest a teacher offered — it has no lessons yet, but its conversation points at it", async () => {
+    const { t, teacherId, unitId } = await scholarUnitWithTeacher();
+    // The unit offer_scholar_quest makes (questProposals.offerQuestAs): no
+    // lesson, session or seed until the scholar starts it.
+    await t.run(async (ctx) =>
+      ctx.db.patch(unitId, {
+        questApproval: {
+          state: "offered",
+          kind: "app",
+          revision: 1,
+          advisorId: teacherId,
+          offeredBy: teacherId,
+          offeredAt: Date.now(),
+        },
+      }),
+    );
+
+    await expect(
+      t.run(async (ctx) =>
+        ctx.runMutation(internal.units.aideDeleteEmptyUnit, {
+          callerUserId: teacherId,
+          unitId,
+        }),
+      ),
+    ).rejects.toThrow(/Not empty.*a Quest offer.*Retract the quest/);
     expect(await t.run(async (ctx) => ctx.db.get(unitId))).not.toBeNull();
   });
 

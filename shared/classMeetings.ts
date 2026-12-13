@@ -96,10 +96,9 @@ export type RequestedWindow =
  * The mapping from a requested window to one end time (the step-3 backfill
  * rule, and what every writer stamps):
  *
- *   focus        → its endsAt, fade. An "open until" give is stored as a
- *                  focus ending on a later day (shared/openUntil.ts
- *                  `isOpenUntil`), and it fades too, so it needs no arm of
- *                  its own.
+ *   focus        → its endsAt, fade. An "open until" give (the `openUntil`
+ *                  kind, shared/openUntil.ts `isOpenUntil`) is timed the
+ *                  same way and fades too, so it needs no arm of its own.
  *   untilCleared → end of the school-local day of `setAt`, fade. This is
  *                  what the showing predicate already does, so kids see no
  *                  change.

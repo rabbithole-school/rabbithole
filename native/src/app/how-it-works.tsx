@@ -62,7 +62,7 @@ const POINTS: {
   {
     icon: "lock.open",
     title: "Nothing is hidden",
-    body: "The exact instructions your tutor follows are published openly. Rabbithole is open-source — anyone can read how it works, including you and your family.",
+    body: "The exact instructions your tutor follows are published openly. Anyone can read Rabbithole's code, including you and your family.",
   },
 ];
 

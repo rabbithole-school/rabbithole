@@ -10,11 +10,18 @@
  * messages (Messages), this week's homework drawn by the Homework tab's own
  * week block, the next day off (Calendar), and the BunnyPad's freeze
  * (BunnyPad). A staff preview shows only the blocks it may read.
+ *
+ * A summary strip leads with two cards: Math (`mathHomeCard`, the Math page's
+ * own rules over `parents.childMathPortrait`) and Reading & writing
+ * (`readingHomeCard`, the page's roll-up count over
+ * `parents.childReadingWriting`). Green on them means only "at or above
+ * grade level", carried by one dot per card. Both reads are open to a staff
+ * preview.
  */
 import type { ReactNode } from "react";
 import Link from "next/link";
 import { useQuery } from "convex/react";
-import { Box, Heading, HStack, Text, VStack } from "@chakra-ui/react";
+import { Box, Flex, Heading, HStack, SimpleGrid, Spinner, Text, VStack } from "@chakra-ui/react";
 
 import { api } from "@/convex/_generated/api";
 import type { Id } from "@/convex/_generated/dataModel";
@@ -23,6 +30,9 @@ import { useNow } from "@/hooks/useNow";
 import { formatBedtimeClock } from "@/shared/bedtime";
 import { ParentHomeworkThisWeek } from "./ParentHomeworkTab";
 import { rangeLabel } from "./ParentCalendarTab";
+import { readingHomeCard } from "./parentReadingWritingDisplay";
+import { mathHomeCard, type HomeCardText } from "@/components/practice/parentMathDisplay";
+import { gradeEquivalentFromRank } from "@/shared/gradeEquivalent";
 
 function LinkRow({
   label,
@@ -77,6 +87,99 @@ function SectionHeading({
       </Link>
     </HStack>
   );
+}
+
+/**
+ * A summary card: the area's name and a link to its tab, a large plain
+ * headline, a line beside a dot (green only at or above grade level, gray
+ * otherwise), and a gray line at the bottom. The dot is the card's only color.
+ */
+function SummaryCard({
+  title,
+  href,
+  text,
+}: {
+  title: string;
+  href: string;
+  /** undefined while the read is in flight. */
+  text: HomeCardText | undefined;
+}) {
+  return (
+    <Surface p={0} overflow="hidden" display="flex" flexDirection="column">
+      <SectionHeading href={href} action="Details">
+        {title}
+      </SectionHeading>
+      {/* Held at the loaded card's height, so nothing below jumps. */}
+      <VStack align="stretch" gap={1.5} px={4} pb={4} pt={1} minH="108px" flex="1">
+        {text === undefined ? (
+          <Flex justify="center" align="center" flex="1">
+            <Spinner size="sm" color="violet.400" />
+          </Flex>
+        ) : (
+          <>
+            <Text fontFamily="heading" fontSize="2xl" fontWeight="700" color="charcoal.800" lineHeight="1.15">
+              {text.headline}
+              {text.headlineNote && (
+                <Text as="span" fontSize="sm" fontWeight="500" color="fg.muted" ml={2}>
+                  {text.headlineNote}
+                </Text>
+              )}
+            </Text>
+            {text.dot && (
+              <HStack gap={2} align="center">
+                <Box
+                  w="8px"
+                  h="8px"
+                  borderRadius="full"
+                  flexShrink={0}
+                  bg={text.dot.atOrAboveGrade ? "green.600" : "gray.400"}
+                  aria-hidden
+                />
+                <Text fontFamily="body" fontSize="sm" color="charcoal.700">
+                  {text.dot.text}
+                </Text>
+              </HStack>
+            )}
+            {text.sub && (
+              <Text fontFamily="body" fontSize="sm" color="fg.muted" mt="auto">
+                {text.sub}
+              </Text>
+            )}
+          </>
+        )}
+      </VStack>
+    </Surface>
+  );
+}
+
+function MathSummaryCard({ scholarId, href }: { scholarId: Id<"users">; href: string }) {
+  const portrait = useQuery(api.parents.childMathPortrait, { scholarId });
+  return <SummaryCard title="Math" href={href} text={portrait ? mathHomeCard(portrait) : undefined} />;
+}
+
+function ReadingSummaryCard({
+  scholarId,
+  firstName,
+  now,
+  href,
+}: {
+  scholarId: Id<"users">;
+  firstName: string;
+  now: number;
+  href: string;
+}) {
+  const data = useQuery(api.parents.childReadingWriting, { scholarId });
+  const competencies = data?.competencies;
+  const text = competencies
+    ? readingHomeCard(
+        firstName,
+        now,
+        competencies.enrolledGradeRank,
+        gradeEquivalentFromRank(competencies.enrolledGradeRank, new Date(now)),
+        competencies.areas,
+      )
+    : undefined;
+  return <SummaryCard title="Reading & writing" href={href} text={text} />;
 }
 
 export function ParentHomeTab({
@@ -141,6 +244,16 @@ export function ParentHomeTab({
       <Heading as="h1" size="lg" fontFamily="heading" color="navy.500">
         {firstName}&apos;s week
       </Heading>
+
+      <SimpleGrid columns={{ base: 1, md: 2 }} gap={4}>
+        <MathSummaryCard scholarId={scholarId} href={tabHref("math")} />
+        <ReadingSummaryCard
+          scholarId={scholarId}
+          firstName={firstName}
+          now={now}
+          href={tabHref("reading")}
+        />
+      </SimpleGrid>
 
       {formsBanner}
 

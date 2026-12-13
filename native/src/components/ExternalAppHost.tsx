@@ -4,7 +4,7 @@
 // survive close→reopen without creating one-off routes.
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
-import { useAction, useMutation, useQuery } from "convex/react";
+import { useAction, useMutation } from "convex/react";
 import { useConvexAuth } from "@convex-dev/auth/react";
 import {
   ActivityIndicator,
@@ -29,6 +29,10 @@ import CookieManager, { type Cookie, type Cookies } from "@preeternal/react-nati
 
 import { api, type Id } from "@/lib/convex";
 import { useNow } from "@/hooks/useNow";
+import {
+  useContainedQuery,
+  useContainedQueryHoldingLast,
+} from "@/hooks/useContainedQuery";
 import {
   closeEmbeddedWebContent,
   nativeCustomAppHeartbeatArgs,
@@ -504,10 +508,19 @@ export function ExternalAppHost() {
     mounted.hostRequest.kind === "customApp"
       ? mounted.hostRequest.token
       : null;
-  const resolvedCustomApp = useQuery(
+  // This host is mounted once at the root and KEEPS its last app mounted after
+  // the scholar closes it, so these reads stay live on Home too, outside
+  // Home's ContainmentBoundary. A plain useQuery rethrows a server error in
+  // render, which here aborts the whole app. Contained instead. While a read
+  // is failing, the last good answer for this token stands, so an open app
+  // is not swapped to its URL and back. A token that never resolved opens by
+  // its URL, as for a token that resolves to no static app.
+  const customApp = useContainedQueryHoldingLast(
     api.customApps.resolveByToken,
     customAppToken ? { token: customAppToken } : "skip",
   );
+  const resolvedCustomApp =
+    customApp.error && customApp.data === undefined ? null : customApp.data;
   const resolveCustomAppForHost = useAction(
     api.appAssetHostActions.resolveCustomAppForHost,
   );
@@ -627,12 +640,15 @@ export function ExternalAppHost() {
   // Re-arms across institution-local midnight, matching the launcher — an
   // autofill must not outlive the push that authorised it.
   const credentialMinuteNow = Math.floor(useNow(60_000) / 60_000) * 60_000;
-  const creds = useQuery(
+  // Contained like resolveByToken above, and the likelier of the two to fail:
+  // it runs again every minute for as long as the last app stays mounted. A
+  // failed read only means no saved-login autofill.
+  const creds = useContainedQuery(
     api.scholarApps.credentialsForApp,
     credentialAppId && isAuthenticated
       ? { appId: credentialAppId, now: credentialMinuteNow }
       : "skip",
-  );
+  ).data;
   const userSelector =
     creds?.usernameSelector ??
     "input[type=email],input[name*=user i],input[name*=email i],input[type=text]";

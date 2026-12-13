@@ -144,7 +144,6 @@ describe("REHEARSE_POLICY records nothing", () => {
     expect(REHEARSE_POLICY.recordMastery).toBe(false);
     expect(REHEARSE_POLICY.recordPracticeAttempt).toBe(false);
     expect(REHEARSE_POLICY.recordLatency).toBe(false);
-    expect(REHEARSE_POLICY.classifyErrorPatterns).toBe(false);
     expect(REHEARSE_POLICY.explanation).toBe("none");
   });
 
@@ -154,7 +153,6 @@ describe("REHEARSE_POLICY records nothing", () => {
       expect(grade.shouldRecordMastery).toBe(false);
       expect(grade.shouldRecordPracticeAttempt).toBe(false);
       expect(grade.shouldRecordLatency).toBe(false);
-      expect(grade.shouldClassifyError).toBe(false);
       expect(grade.explanationReason).toBeUndefined();
     }
   });

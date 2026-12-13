@@ -248,6 +248,109 @@ describe("reportHelpUsed", () => {
   });
 });
 
+describe("reportHelpUsed — kind: guess", () => {
+  async function fluentScholarWithCorrectAnswer(username: string) {
+    const t = sharedSeeded();
+    const scholarId = await seedScholar(t, username);
+    const scholar = await withUser(t, scholarId);
+    await t.run((ctx) =>
+      ctx.db.insert("practiceMastery", {
+        scholarId,
+        skillKey: SKILL,
+        domain: DOMAIN,
+        repetition: 2,
+        halfLifeDays: 4,
+        lastPracticedAt: Date.now() - 1_000,
+        lastAttemptAt: Date.now() - 1_000,
+        frontier: false,
+        source: "practice",
+        updatedAt: Date.now() - 1_000,
+      }),
+    );
+    const verdict = await scholar.mutation(api.practiceSkills.submitAnswer, {
+      scholarId,
+      itemId: ITEM_ID,
+      answer: correctAnswer(),
+    });
+    expect(verdict.correct).toBe(true);
+    return { t, scholarId, scholar, attemptId: verdict.attemptId! };
+  }
+
+  test("a lucky guess withdraws fluency and serves one fresh item, recorded as a guess", async () => {
+    const { t, scholarId, scholar, attemptId } =
+      await fluentScholarWithCorrectAnswer("guess_happy");
+
+    const result = await scholar.mutation(api.practiceSkills.reportHelpUsed, {
+      scholarId,
+      attemptId,
+      kind: "guess",
+      seed: 101,
+    });
+    expect(result.recorded).toBe(true);
+    expect(result.items).toHaveLength(1);
+    expect(result.items[0]).toMatchObject({ skillKey: SKILL });
+
+    const attempt = await t.run((ctx) => ctx.db.get(attemptId));
+    expect(attempt).toMatchObject({ selfReportedGuess: true, scaffolded: true });
+    expect(attempt?.selfReportedHelp).toBeUndefined();
+    const after = await masteryFor(t, scholarId);
+    expect(after!.source).toBe(SCAFFOLDED_SOURCE);
+    expect(isFluent(after!)).toBe(false);
+  });
+
+  test("switching from help to guess re-labels the admission without a second retry", async () => {
+    const { t, scholarId, scholar, attemptId } =
+      await fluentScholarWithCorrectAnswer("guess_switch");
+
+    const help = await scholar.mutation(api.practiceSkills.reportHelpUsed, {
+      scholarId,
+      attemptId,
+      seed: 102,
+    });
+    expect(help.items).toHaveLength(1);
+    const undoRecord = (await t.run((ctx) => ctx.db.get(attemptId)))?.helpAdmissionUndo;
+
+    const guess = await scholar.mutation(api.practiceSkills.reportHelpUsed, {
+      scholarId,
+      attemptId,
+      kind: "guess",
+      seed: 103,
+    });
+    expect(guess).toEqual({ recorded: true, items: [] });
+
+    const attempt = await t.run((ctx) => ctx.db.get(attemptId));
+    expect(attempt?.selfReportedGuess).toBe(true);
+    expect(attempt?.selfReportedHelp).toBeUndefined();
+    // The switch leaves what the first press changed exactly as it was.
+    expect(attempt?.scaffolded).toBe(true);
+    expect(attempt?.helpAdmissionUndo).toEqual(undoRecord);
+    expect((await masteryFor(t, scholarId))!.source).toBe(SCAFFOLDED_SOURCE);
+  });
+
+  test("taking back a guess restores the fluency it withdrew", async () => {
+    const { t, scholarId, scholar, attemptId } =
+      await fluentScholarWithCorrectAnswer("guess_undo");
+    await scholar.mutation(api.practiceSkills.reportHelpUsed, {
+      scholarId,
+      attemptId,
+      kind: "guess",
+      seed: 104,
+    });
+
+    expect(
+      await scholar.mutation(api.practiceSkills.undoHelpUsed, { scholarId, attemptId }),
+    ).toEqual({ undone: true });
+
+    const attempt = await t.run((ctx) => ctx.db.get(attemptId));
+    expect(attempt?.selfReportedGuess).toBeUndefined();
+    expect(attempt?.selfReportedHelp).toBeUndefined();
+    expect(attempt?.scaffolded).toBeUndefined();
+    const restored = await masteryFor(t, scholarId);
+    expect(restored!.source).toBe("practice");
+    expect(isFluent(restored!)).toBe(true);
+  });
+});
+
 describe("undoHelpUsed", () => {
   test("takes the admission back and restores the fluency it withdrew", async () => {
     const t = sharedSeeded();

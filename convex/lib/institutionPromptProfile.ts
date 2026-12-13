@@ -3,7 +3,7 @@
  *
  * The tutor / soul / observer / reflection / rubric prompts (scholar-facing) AND
  * the staff/parent aide surfaces (curriculum bot, teacher aide, parent chat,
- * Slack, unit designer, end-of-day check-in) resolve their identity through
+ * Slack, unit designer) resolve their identity through
  * one profile instead of carrying school-specific literals.
  * Every scholar has an institution (`users.institutionId` → `institutions`,
  * which carries `name` + `timeZone`), and every adult resolves an institution
@@ -58,6 +58,10 @@ export type InstitutionPromptProfile = {
    *  parents. Absent or null omits the line, so no school's parents get a
    *  borrowed link. */
   technologyPageUrl?: string | null;
+  /** The primary school's youngest class, which spends the least of its day
+   *  on the BunnyPad, so the parent aide expects less data for it. Absent or
+   *  null leaves the class unnamed. */
+  youngestClassName?: string | null;
 };
 
 export const DEFAULT_INSTITUTION_PROMPT_PROFILE =

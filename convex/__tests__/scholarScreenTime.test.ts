@@ -12,7 +12,12 @@ import { internal } from "../_generated/api";
 import type { Id } from "../_generated/dataModel";
 import type { ActionCtx } from "../_generated/server";
 import { getFunctionName } from "convex/server";
-import { averageTotals, makeScreenTimeTools } from "../lib/screenTimeTools";
+import {
+  averageTotals,
+  makeScreenTimeTools,
+  MAX_TIMELINE_STRETCHES,
+  screenTimeTimeline,
+} from "../lib/screenTimeTools";
 import { recomputeScholarDay } from "../screenTimeDays";
 import { ROLES } from "../lib/roles";
 import {
@@ -533,5 +538,52 @@ describe("dailyUsageForAide with a timeline", () => {
       timeline: true,
     });
     expect(result.days.every((day) => day.timeline === undefined)).toBe(true);
+  });
+
+});
+
+describe("screenTimeTimeline cap", () => {
+  const MIN = 60_000;
+  const base = Date.parse("2026-09-08T18:00:00Z");
+  const at = (minute: number) => base + minute * MIN;
+  const stretch = (startMin: number, endMin: number) => ({
+    start: at(startMin),
+    end: at(endMin),
+    kind: "rest" as const,
+  });
+  const read = (stretches: ReturnType<typeof stretch>[]) =>
+    screenTimeTimeline(
+      {
+        totalMinutes: 0,
+        schoolHours: [],
+        stretches,
+        leftOpen: [],
+      } as unknown as Parameters<typeof screenTimeTimeline>[0],
+      TIME_ZONE,
+    );
+
+  test("empty stretches are dropped before the cap, so real afternoon time is listed", () => {
+    // 200 zero-length stretches, then 30 real one-minute stretches.
+    const empties = Array.from({ length: 200 }, (_, i) => stretch(i, i));
+    const real = Array.from({ length: 30 }, (_, i) => stretch(300 + i, 301 + i));
+    const out = read([...empties, ...real]);
+    expect(out.stretches).toHaveLength(30);
+    expect(out).not.toHaveProperty("moreStretches");
+  });
+
+  test("when real stretches are still cut, the output says how many and why", () => {
+    const real = Array.from({ length: MAX_TIMELINE_STRETCHES + 7 }, (_, i) =>
+      stretch(i * 2, i * 2 + 1),
+    );
+    const out = read(real) as unknown as {
+      stretches: unknown[];
+      moreStretches: number;
+      moreStretchesNote: string;
+    };
+    expect(out.stretches).toHaveLength(MAX_TIMELINE_STRETCHES);
+    expect(out.moreStretches).toBe(7);
+    expect(out.moreStretchesNote).toMatch(/7 later stretches are not listed/);
+    expect(out.moreStretchesNote).toMatch(/readable length/);
+    expect(out.moreStretchesNote).not.toMatch(/fail|error|could not/i);
   });
 });

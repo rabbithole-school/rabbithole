@@ -37,6 +37,7 @@ import {
   findPlaceholders,
   isEnrichmentSubject,
   isDrafting,
+  isSelSubject,
   reportBody,
   reportTitle,
   subjectKey,
@@ -139,6 +140,22 @@ export function ScholarReportDetail({
       router.push(withPeriod(`?n=${String(id)}`));
     } catch (e) {
       toaster.error({ title: "Couldn't start the draft", description: serverErrorMessage(e) });
+    } finally {
+      setBusySubject(null);
+    }
+  };
+
+  // The SEL report is written from the teacher's ratings, so its first step
+  // opens the report to rate rather than drafting from nothing.
+  const openReport = useMutation(api.courseNarratives.open);
+  const handleRate = async (subject: string) => {
+    if (!periodId) return;
+    setBusySubject(subject);
+    try {
+      const id = await openReport({ scholarId, periodId, subject });
+      router.push(withPeriod(`?n=${String(id)}`));
+    } catch (e) {
+      toaster.error({ title: "Couldn't open the report", description: serverErrorMessage(e) });
     } finally {
       setBusySubject(null);
     }
@@ -249,24 +266,46 @@ export function ScholarReportDetail({
                     return (
                       <Flex key={subject} align="center" gap={2.5} bg="gray.50" borderRadius="md" px={3} py={2} borderWidth="1px" borderColor="gray.100">
                         <SectionStatusIcon state="empty" size={15} />
-                        <Text flex={1} fontFamily="heading" fontWeight="600" fontSize="sm" color="navy.600">
-                          {reportTitle(subject)}
-                        </Text>
+                        <Box flex={1} minW={0}>
+                          <Text fontFamily="heading" fontWeight="600" fontSize="sm" color="navy.600">
+                            {reportTitle(subject)}
+                          </Text>
+                          {isSelSubject(subject) && (
+                            <Text fontSize="xs" color="charcoal.400" fontFamily="body">
+                              Rate the six areas, then draft from your ratings.
+                            </Text>
+                          )}
+                        </Box>
                         <Text fontSize="sm" color="charcoal.400" fontFamily="heading">
                           Not started
                         </Text>
-                        <Button
-                          size="xs"
-                          variant="outline"
-                          colorPalette="violet"
-                          fontFamily="heading"
-                          fontSize="sm"
-                          onClick={() => handleDraftOne(subject)}
-                          loading={busySubject === subject}
-                          disabled={!periodId || busySubject !== null}
-                        >
-                          <Sparkle size={12} /> Draft
-                        </Button>
+                        {isSelSubject(subject) ? (
+                          <Button
+                            size="xs"
+                            variant="outline"
+                            colorPalette="violet"
+                            fontFamily="heading"
+                            fontSize="sm"
+                            onClick={() => handleRate(subject)}
+                            loading={busySubject === subject}
+                            disabled={!periodId || busySubject !== null}
+                          >
+                            <NotePencil size={12} /> Rate
+                          </Button>
+                        ) : (
+                          <Button
+                            size="xs"
+                            variant="outline"
+                            colorPalette="violet"
+                            fontFamily="heading"
+                            fontSize="sm"
+                            onClick={() => handleDraftOne(subject)}
+                            loading={busySubject === subject}
+                            disabled={!periodId || busySubject !== null}
+                          >
+                            <Sparkle size={12} /> Draft
+                          </Button>
+                        )}
                       </Flex>
                     );
                   }

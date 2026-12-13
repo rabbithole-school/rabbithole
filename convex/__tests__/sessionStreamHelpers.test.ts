@@ -9,6 +9,7 @@ import {
   appendTurnContext,
   layoutTutorRequest,
   TURN_CONTEXT_PREFIX,
+  TUTOR_TAIL_CACHE_BODY,
   injectPendingWhisper,
   rubricCheckInstruction,
   kickoffInstruction,
@@ -1250,6 +1251,63 @@ describe("layoutTutorRequest — breakpoints and placement on every request path
       return [r.messages[0], r.messages[1], last[0]];
     };
     expect(upToBreakpoint(b)).toEqual(upToBreakpoint(a));
+  });
+
+  test("app session: the code moves after the history, into the trailing system message", () => {
+    const r = layoutTutorRequest({
+      ...parts,
+      messages: history,
+      midConversationSystem: true,
+      documentsAfterHistory: true,
+    });
+    expect(r.system.map((b) => [b.text, !!b.cache_control])).toEqual([["STABLE", true]]);
+    expect(breakpoints(r)).toBe(2);
+    expect(r.messages[3]).toEqual({ role: "system", content: "DOCS\n\nSESSION STATE" });
+  });
+
+  test("app session: an edit to the code leaves the cached system and history untouched", () => {
+    const before = layoutTutorRequest({
+      ...parts,
+      messages: history,
+      midConversationSystem: true,
+      documentsAfterHistory: true,
+    });
+    const after = layoutTutorRequest({
+      ...parts,
+      documents: "DOCS (revision 2: the lava is faster)",
+      messages: history,
+      midConversationSystem: true,
+      documentsAfterHistory: true,
+    });
+    expect(after.system).toEqual(before.system);
+    const upToBreakpoint = (r: typeof before) => {
+      const last = r.messages[2].content as Array<Record<string, unknown>>;
+      return [r.messages[0], r.messages[1], last[0]];
+    };
+    expect(upToBreakpoint(after)).toEqual(upToBreakpoint(before));
+    // The prior layout put the edited code ahead of the history: every turn
+    // after an edit re-wrote the history to the cache.
+    const old = (documents: string) =>
+      layoutTutorRequest({ ...parts, documents, messages: history, midConversationSystem: true });
+    expect(old("DOCS (revision 2: the lava is faster)").system).not.toEqual(old("DOCS").system);
+  });
+
+  test("app session: the code stays in system when no system message can be sent", () => {
+    const noMid = layoutTutorRequest({
+      ...parts,
+      messages: history,
+      midConversationSystem: false,
+      documentsAfterHistory: true,
+    });
+    expect(cachedTexts(noMid)).toEqual(["STABLE", "DOCS"]);
+    const endsOnAssistant = layoutTutorRequest({
+      ...parts,
+      messages: [...history, { role: "assistant", content: "…" }],
+      midConversationSystem: true,
+      documentsAfterHistory: true,
+    });
+    expect(cachedTexts(endsOnAssistant)).toEqual(["STABLE", "DOCS"]);
+    expect(TUTOR_TAIL_CACHE_BODY).toEqual({ cache_control: { type: "ephemeral" } });
   });
 });
 

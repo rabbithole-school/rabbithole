@@ -420,7 +420,7 @@ describe("move_class_days writes", () => {
     });
     await w.t.run((ctx) => writeSchedule(ctx, scienceAssignment, [{
       activityId: tideActivity, mode: "classFocus",
-      startsAt: at("2026-11-12", "09:00"), endsAt: at("2026-11-12", "10:15"), scholarIds: [],
+      startsAt: at("2026-11-12", "09:00"), endsAt: at("2026-11-12", "10:15"), openUntilKind: false, scholarIds: [],
     }]));
     const science = (await w.t.run((ctx) => ctx.db.query("classes").collect()))
       .find((c) => c.subject === "Science")!;

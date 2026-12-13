@@ -3,6 +3,7 @@ import {
   OBSERVER_TOOL,
   buildObserverRequest,
   buildObserverUserMessage,
+  buildObserverUserMessageBlocks,
   buildObserverTranscript,
   buildObserverTranscriptBlocks,
   createObserverMessage,
@@ -10,7 +11,6 @@ import {
   groundSessionSignalEvidence,
   parseObserverResponse,
   scholarWordCount,
-  typedScholarWordCount,
   type ObserverContentBlock,
   type ObserverHistoryMessage,
 } from "../observerShared";
@@ -500,11 +500,90 @@ describe("observer app-state evidence", () => {
   });
 });
 
+describe("observer writing boxes", () => {
+  const context = (
+    artifactData?: Parameters<typeof buildObserverUserMessage>[4]["artifactData"],
+  ) => ({
+    scholarName: "Avery",
+    scholarId: "scholar-1",
+    title: "Tide Pool Report",
+    unitContext: null,
+    origin: { kind: "assigned" as const, label: "Teacher-assigned activity." },
+    artifactData,
+  });
+  const paragraph =
+    "The sea star holds on to the rock with tiny tube feet, so when the tide goes out it stays wet in the low pool.";
+
+  test("a session worked only in the writing box shows the scholar's writing", () => {
+    // The tutor replied to box edits; the scholar never typed in the chat.
+    const blocks = buildObserverUserMessageBlocks(
+      [
+        { id: "t1", sourceRole: "assistant", role: "assistant", content: "Your opening names the animal. Where does it live when the tide is out?" },
+        { id: "t2", sourceRole: "assistant", role: "assistant", content: "You added the tube feet. What do they do for it?" },
+      ],
+      new Map(),
+      [],
+      [],
+      [],
+      context([
+        {
+          title: "My paragraph",
+          content: paragraph,
+          type: "text",
+        },
+      ]),
+    );
+    const text = textOf(blocks);
+    expect(text).toContain("## Writing boxes (1)");
+    expect(text).toContain("The scholar's own writing");
+    expect(text).toContain('### "My paragraph"');
+    expect(text).toContain(paragraph);
+    // The writing sits in the preamble, above the transcript.
+    expect(text.indexOf(paragraph)).toBeLessThan(text.indexOf("## Transcript"));
+  });
+
+  test("a box with no type (older rows) counts as a writing box", () => {
+    expect(
+      buildObserverUserMessage("TUTOR: hi", [], [], [], context([
+        { title: "Notes", content: "Gears trade speed for force." },
+      ])),
+    ).toContain("Gears trade speed for force.");
+  });
+
+  test("apps, the Python bench and empty boxes are left out", () => {
+    const message = buildObserverUserMessage("TUTOR: hi", [], [], [], context([
+      { title: "Game", content: "<html><body>app</body></html>", type: "code" },
+      {
+        title: "Python bench",
+        content: "<html>bench</html>",
+        type: "code",
+        fixedApp: "python-bench",
+      },
+      { title: "Empty box", content: "   \n ", type: "text" },
+      { title: "Map", content: "{}", type: "map" },
+    ]));
+    expect(message).not.toContain("## Writing boxes");
+    expect(message).not.toContain("<html>");
+  });
+
+  test("no documents leaves the message unchanged", () => {
+    const without = buildObserverUserMessage("TUTOR: hi", [], [], [], context());
+    expect(without).not.toContain("Writing boxes");
+    expect(buildObserverUserMessage("TUTOR: hi", [], [], [], context(null))).toBe(without);
+    expect(buildObserverUserMessage("TUTOR: hi", [], [], [], context([]))).toBe(without);
+  });
+
+  test("a long box is cut to a bounded length", () => {
+    const message = buildObserverUserMessage("TUTOR: hi", [], [], [], context([
+      { title: "Essay", content: "word ".repeat(5_000), type: "text" },
+    ]));
+    expect(message).toContain("[truncated]");
+    expect(message.length).toBeLessThan(6_000);
+  });
+});
+
 describe("parseObserverResponse", () => {
   const fullPulse = {
-    engagementScore: 0.9,
-    complexityLevel: 0.8,
-    onTaskScore: 0.7,
     topics: ["bridges"],
     learningIndicators: ["asked a why-question"],
     concernFlags: [],
@@ -620,7 +699,6 @@ describe("parseObserverResponse", () => {
       studentInitiated: false,
       transcriptExcerpt: "sound travels through all of them but different",
       sourceMessageId: "eval-message-9",
-      pcmDimension: "core",
     };
 
     test("keeps all scored rows when confidenceScore was emitted as confidence", () => {
@@ -696,7 +774,6 @@ describe("parseObserverResponse", () => {
 
   test("passes through a fully-formed result", () => {
     const input = {
-      inferredReadingLevel: "5",
       pulse: fullPulse,
       observations: [
         {
@@ -723,7 +800,6 @@ describe("parseObserverResponse", () => {
       seeds: [{ suggestionType: "frontier", topic: "arches", rationale: "r" }],
     };
     const result = parseObserverResponse([{ type: "tool_use", input }]);
-    expect(result?.inferredReadingLevel).toBe("5");
     expect(result?.observations).toHaveLength(1);
     expect(result?.sessionSignals[0].signalType).toBe("metacognition");
     expect(result?.sessionSignals[0].sourceMessageId).toBe("scholar-message-1");
@@ -749,9 +825,6 @@ describe("parseObserverResponse", () => {
       },
     ]);
     expect(result?.pulse).toEqual({
-      engagementScore: 0.5,
-      complexityLevel: 0.5,
-      onTaskScore: 0.5,
       topics: [],
       learningIndicators: [],
       concernFlags: [],
@@ -777,22 +850,6 @@ describe("parseObserverResponse", () => {
     expect(result?.sessionSignals).toEqual([]);
     expect(result?.crossDomainConnections).toEqual([]);
     expect(result?.seeds).toEqual([]);
-  });
-
-  test("omitted inferredReadingLevel becomes undefined", () => {
-    const result = parseObserverResponse([
-      {
-        type: "tool_use",
-        input: {
-          pulse: fullPulse,
-          observations: [],
-          sessionSignals: [],
-          crossDomainConnections: [],
-          seeds: [],
-        },
-      },
-    ]);
-    expect(result?.inferredReadingLevel).toBeUndefined();
   });
 
   test("passes through socialRelianceAlert when present", () => {
@@ -953,23 +1010,18 @@ describe("OBSERVER_TOOL schema — interests is a top-level output", () => {
     expect(Object.keys(props.sessionSignals as Record<string, unknown>)).not.toContain("interests");
     expect(OBSERVER_TOOL.input_schema.required).toContain("interests");
   });
-});
 
-describe("typedScholarWordCount (TRA-513)", () => {
-  test("counts only what the scholar typed", () => {
-    const row = (
-      over: Partial<ObserverHistoryMessage> & { content: string },
-    ): ObserverHistoryMessage => ({ role: "user", sourceRole: "user", ...over });
-    expect(
-      typedScholarWordCount([
-        row({ content: "one two three", inputModality: "typed" }),
-        row({ content: "four five", inputModality: undefined }), // legacy row counts as typed
-        row({ content: "dictated words that are not typing", inputModality: "spoken" }),
-        row({ content: "check my answer", inputModality: "app" }),
-        row({ content: "alt text of a generated image", generatedImage: true }),
-        row({ content: "the tutor said this", role: "assistant", sourceRole: "assistant" }),
-      ]),
-    ).toBe(5);
+  test("no longer asks for the fields nothing read (Dec 2026)", () => {
+    const props = OBSERVER_TOOL.input_schema.properties;
+    expect(Object.keys(props)).not.toContain("inferredReadingLevel");
+    expect(Object.keys(props.pulse.properties)).not.toContain("engagementScore");
+    expect(Object.keys(props.pulse.properties)).not.toContain("complexityLevel");
+    expect(Object.keys(props.observations.items.properties)).not.toContain("pcmDimension");
+    expect(Object.keys(props.crossDomainConnections.items.properties)).not.toContain(
+      "pcmDimension",
+    );
+    // Session signals keep their PCM tag: the end-of-day check-in reads it.
+    expect(Object.keys(props.sessionSignals.items.properties)).toContain("pcmDimension");
   });
 });
 

@@ -11,7 +11,7 @@
 
 import { useQuery } from "convex/react";
 import { useState } from "react";
-import { Box, Grid, HStack, Progress, Stack, Table, Text } from "@chakra-ui/react";
+import { Box, Grid, HStack, Progress, Stack, Text } from "@chakra-ui/react";
 import { api } from "@/convex/_generated/api";
 import { PageHeader } from "@/components/ui/PageHeader";
 import { Surface } from "@/components/ui/Surface";
@@ -148,38 +148,6 @@ export function PracticeInstrumentsPanel() {
                 <StatCard label="p75" value={ms(data.latency.p75)} />
                 <StatCard label="Max" value={ms(data.latency.max)} />
               </Grid>
-            )}
-          </SectionSurface>
-
-          <SectionSurface
-            title="Error-pattern base rates"
-            subtitle="Classified wrong answers, last 14 days, grouped by buggy-algorithm pattern."
-          >
-            {data.errorPatterns.length === 0 ? (
-              <Text color="charcoal.400" fontSize="sm">
-                No classified errors in the last 14 days.
-              </Text>
-            ) : (
-              <Box overflowX="auto">
-                <Table.Root size="sm">
-                  <Table.Header>
-                    <Table.Row>
-                      <Table.ColumnHeader fontFamily="heading">Pattern</Table.ColumnHeader>
-                      <Table.ColumnHeader fontFamily="heading" textAlign="end">Count</Table.ColumnHeader>
-                      <Table.ColumnHeader fontFamily="heading" textAlign="end">Scholars affected</Table.ColumnHeader>
-                    </Table.Row>
-                  </Table.Header>
-                  <Table.Body>
-                    {data.errorPatterns.map((row) => (
-                      <Table.Row key={row.pattern}>
-                        <Table.Cell fontFamily="body">{row.pattern}</Table.Cell>
-                        <Table.Cell textAlign="end">{row.count}</Table.Cell>
-                        <Table.Cell textAlign="end">{row.scholarCount}</Table.Cell>
-                      </Table.Row>
-                    ))}
-                  </Table.Body>
-                </Table.Root>
-              </Box>
             )}
           </SectionSurface>
 

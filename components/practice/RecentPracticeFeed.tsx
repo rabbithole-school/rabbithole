@@ -32,7 +32,6 @@ type RecentAttempt = {
   dontKnow?: boolean;
   retry?: boolean;
   lane?: string;
-  errorPattern?: string;
   workImageUrl?: string;
 };
 
@@ -106,8 +105,8 @@ function AttemptMark({
 }
 
 /** One slim feed row: mark + skill + time, with a one-line stem preview.
- *  The full Q&A (their answer, the expected one, the error pattern, their
- *  working) lives behind a click — `RecentMissEntry` renders it in a dialog. */
+ *  The full Q&A (their answer, the expected one, their working) lives
+ *  behind a click — `RecentMissEntry` renders it in a dialog. */
 function AttemptRow({ attempt, onOpen }: { attempt: RecentAttempt; onOpen: () => void }) {
   return (
     <Button
@@ -238,7 +237,6 @@ export function RecentPracticeFeed({
                       answerText: displayAnswer(selected.answerText),
                       expectedAnswer: selected.expectedAnswer,
                       workImageUrl: selected.workImageUrl,
-                      errorPattern: selected.errorPattern,
                     }}
                   />
                   {(selected.retry || selected.lane) && (

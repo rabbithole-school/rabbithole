@@ -9,9 +9,6 @@ import { parseObserverResponse, resolveChatAlerts } from "../lib/observerShared"
  */
 describe("parseObserverResponse — stuckAlert", () => {
   const minimalPulse = {
-    engagementScore: 0.4,
-    complexityLevel: 0.5,
-    onTaskScore: 0.4,
     topics: [],
     learningIndicators: [],
     concernFlags: [],
@@ -70,9 +67,6 @@ describe("parseObserverResponse — stuckAlert", () => {
  */
 describe("parseObserverResponse — overwhelmAlert", () => {
   const minimalPulse = {
-    engagementScore: 0.4,
-    complexityLevel: 0.5,
-    onTaskScore: 0.4,
     topics: [],
     learningIndicators: [],
     concernFlags: [],

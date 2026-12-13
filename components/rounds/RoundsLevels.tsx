@@ -12,10 +12,6 @@
  *                      canonical rendering is the profile growth chart (Write
  *                      lane); we state the
  *                      latest value and point there instead of drawing a second.
- *
- * The AI's writing estimate is a third thing, and it is deliberately NOT here:
- * it is info-only on the scholar profile's Write row (TRA-513), and nothing in
- * a meeting can act on it.
  */
 
 import { Badge, HStack, Stack, Text } from "@chakra-ui/react";

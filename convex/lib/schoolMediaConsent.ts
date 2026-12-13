@@ -1,6 +1,6 @@
 import type { Doc, Id } from "../_generated/dataModel";
 import type { MutationCtx, QueryCtx } from "../_generated/server";
-import { isProgramGuest } from "./enrollmentStanding";
+import { isProgramGuest, isVisitor } from "./enrollmentStanding";
 import { EXTENDED_EDUCATION_LABEL } from "../../shared/scholarGroupRouting";
 
 type ConsentCtx = Pick<QueryCtx, "db"> | Pick<MutationCtx, "db">;
@@ -9,7 +9,10 @@ type MediaConsentStatus =
   | "missing_enrolled_consent"
   | "missing_visiting_student_form"
   | "missing_visiting_student_release"
-  | "declined_visiting_student_release";
+  | "declined_visiting_student_release"
+  // A visitor (lib/enrollmentStanding.ts) is not enrolled and has no consent
+  // of any kind on file.
+  | "visitor";
 
 export function portfolioItemContainsIdentifiableMedia(
   item: Pick<Doc<"portfolioItems">, "source" | "fileMimeType">,
@@ -36,6 +39,7 @@ export async function schoolMediaConsentStatus(
 ): Promise<MediaConsentStatus> {
   const scholar = await ctx.db.get(scholarId);
   if (!scholar || scholar.role !== "scholar") return "missing_enrolled_consent";
+  if (isVisitor(scholar)) return "visitor";
   if (isProgramGuest(scholar)) {
     const submission = await ctx.db
       .query("guardianFormSubmissions")
@@ -94,6 +98,16 @@ export async function portfolioFamilySharingEligibility(
   const consentStatuses = await Promise.all(
     scholarIds.map((scholarId) => schoolMediaConsentStatus(ctx, scholarId)),
   );
+  // A visitor's work stays out of family sharing altogether, media or not:
+  // they are not one of the school's scholars, and the families who would
+  // receive it are the enrolled ones.
+  if (consentStatuses.includes("visitor")) {
+    return {
+      allowed: false,
+      blocker:
+        "A visitor is tagged in this work. Visitors aren't enrolled, so work with them in it isn't shared with families.",
+    };
+  }
   if (consentStatuses.includes("missing_visiting_student_form")) {
     return {
       allowed: false,

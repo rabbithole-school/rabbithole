@@ -6,7 +6,7 @@
  */
 
 import { useEffect, useRef } from "react";
-import type { TextInput } from "react-native";
+import type { TextInputInstance } from "react-native";
 
 import { AppTextInput } from "@/components/AppTextInput";
 import { KeyCaptureView, isKeyCaptureAvailable } from "@/lib/keyCapture";
@@ -37,7 +37,7 @@ export function TextKeyCapture({
   flatAnswerType?: PadAnswerType;
   allowUnit?: boolean;
 }) {
-  const ref = useRef<TextInput>(null);
+  const ref = useRef<TextInputInstance>(null);
   useEffect(() => {
     if (!enabled) return;
     const t = setTimeout(() => ref.current?.focus(), 0);

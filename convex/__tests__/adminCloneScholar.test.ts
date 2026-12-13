@@ -600,6 +600,28 @@ describe("adminCloneScholar", () => {
         scholarId: targetUserId,
         lastMessageAt: Date.now(),
       });
+      const newWordId = await ctx.db.insert("scholarNewWords", {
+        scholarId: targetUserId,
+        word: "herbivore",
+        tier: "uncommon",
+        firstUsedAt: Date.now(),
+        sentence: "The herbivore ate the leaves.",
+        sessionId,
+      });
+      const newWordsIngestId = await ctx.db.insert("scholarNewWordsIngest", {
+        scholarId: targetUserId,
+        ingestedThrough: Date.now(),
+      });
+      // A clone made before the error-pattern flags were deleted can still
+      // hold a legacy row; the purge clears it.
+      const legacyErrorEventId = await ctx.db.insert("practiceErrorEvents", {
+        scholarId: targetUserId,
+        nodeKey: "subtract_3digit_regroup",
+        domain: "whole-number-arithmetic",
+        pattern: "SMALLER_FROM_LARGER",
+        itemId: "legacy-item",
+        createdAt: Date.now(),
+      });
       return {
         sessionId,
         analysisId,
@@ -608,6 +630,9 @@ describe("adminCloneScholar", () => {
           notificationPrefs: notificationPrefsId,
           googleAccounts: googleAccountId,
           webauthnChallenges: webauthnChallengeId,
+          scholarNewWords: newWordId,
+          scholarNewWordsIngest: newWordsIngestId,
+          practiceErrorEvents: legacyErrorEventId,
         },
         exemptRows: {
           documentAccessLog: documentAccessLogId,
@@ -639,6 +664,9 @@ describe("adminCloneScholar", () => {
       expect(Object.keys(generated.purgedRows).sort()).toEqual([
         "googleAccounts",
         "notificationPrefs",
+        "practiceErrorEvents",
+        "scholarNewWords",
+        "scholarNewWordsIngest",
         "webauthnChallenges",
       ]);
       for (const rowId of Object.values(generated.purgedRows)) {

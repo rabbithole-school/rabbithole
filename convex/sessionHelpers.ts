@@ -1846,8 +1846,8 @@ export const getSessionContext = internalQuery({
       mission,
       scholarBuildKickoff,
       freePlay: appContext.builderStance && session.freePlay === true,
-      // A finished activity: the builder's MUST BE TRUE items become rules
-      // the scholar may change, and nothing in the parking lot waits.
+      // A finished activity: on a tutor turn nothing in the parking lot
+      // waits. The builder ignores it (finishing changes no rules).
       activityComplete: await sessionActivityDone(ctx, session),
       isTestDrive: !!session.isTestDrive,
       sessionMode: session.sessionMode ?? null,
@@ -2018,6 +2018,9 @@ export const getSessionContext = internalQuery({
       // conversational alert. Used by that gate alone (see schema.ts →
       // sessions.alertEvidenceThrough).
       alertEvidenceThrough: session.alertEvidenceThrough ?? null,
+      // Newest scholar turn the last observer pass with a model answer read.
+      // Lets a run with nothing new skip its model call (observer.ts).
+      observerReadThrough: session.observerReadThrough ?? null,
     };
   },
 });
@@ -4895,9 +4898,10 @@ export function buildSystemPromptParts(
   mission: SessionMission | null = null,
   // A Play turn: the caller's Edit verdict (http.ts turnPolicy), so the Play
   // lead-in never sends a scholar to an Edit they cannot open.
-  playEditAccess: "allowed" | "locked" | "hidden" = "allowed",
+  playEditAccess: "allowed" | "hidden" = "allowed",
   // The scholar has finished this activity (sessions.activityCompletedAt):
-  // the builder's MUST BE TRUE items become rules the scholar may change.
+  // the tutor's parking-lot section says nothing waits. The builder's
+  // steering does not read it: sending an app changes no rules.
   activityComplete: boolean = false,
   // The builder's "Something to figure out" question (sessions.provocation);
   // rendered beside the parking lot on builder turns offered set_provocation.
@@ -5147,7 +5151,6 @@ export function buildSystemPromptParts(
                 vibecodeStarterUsedAt != null ||
                 (artifactData ?? []).some((doc) => doc.type === "code"),
               freePlay,
-              activityComplete,
               buildContract: lessonActivityContext?.buildContract ?? null,
               mission,
               offersProvocation,

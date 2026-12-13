@@ -30,6 +30,7 @@ import {
   frontierGradeValue,
   fluentCount,
   fluentSkillLabelsNewestFirst,
+  fluentSkillsNewestFirst,
   gradeLabelFromValueOrNull,
   isLearnedSkill,
   monthBoundaries,
@@ -43,8 +44,20 @@ import {
   type MathLevel,
 } from "./lib/practice/frontierGrade";
 import { gradeRank } from "../shared/gradeRange";
+import { generateItem } from "./lib/practice/templates";
+import {
+  mathStandards,
+  skillsBeyondStandards,
+  type AreaSkillsBeyondStandards,
+  collectStandards,
+  standardNames,
+  type GradeStandards,
+} from "./lib/practice/standardsShown";
 import { dayKeyForTimezone } from "../shared/institutionDay";
 import { timeZoneForInstitution } from "./lib/institutionTime";
+import { PaceClock } from "./lib/paceWindow";
+import { scholarInstitutionId } from "./lib/scholarEnrollment";
+import { primaryInstitutionId } from "./lib/primaryInstitution";
 
 /** How many monthly trajectory points to reconstruct (inclusive of "now"). */
 const TRAJECTORY_MONTHS = 6;
@@ -87,11 +100,12 @@ export interface DomainPortrait {
    *  (`withFluentSkillLabels`): the parent aide's internal read. The client
    *  queries never send it, so neither portal screen's payload changes. */
   fluentSkillLabels?: string[];
-  /** The newest {@link RECENT_SKILLS_SHOWN} of those labels, newest fluent
+  /** The newest {@link RECENT_SKILLS_SHOWN} of those skills, newest fluent
    *  first: the parent Math page's "Recently demonstrated" list. Computed here
    *  so the page never receives the full list. Only present when the caller
-   *  asks (`withRecentSkills`): the parent portal read. */
-  recentFluentSkillLabels?: string[];
+   *  asks (`withRecentSkills`): the parent portal read. Each carries a sample
+   *  problem only with `withStandards` (the parent reads). */
+  recentFluentSkills?: { nodeKey: string; label: string; example?: string }[];
   /** Months of curriculum the scholar LEARNED in this area this term: the
    *  area's `learnedPace(...).learnedMonths` over the current reporting period,
    *  from the same learned set as `overall.pace` (skills already known and
@@ -112,13 +126,25 @@ export interface MathPortrait {
   asOfMs: number;
   /** One level across every domain, with the enrolled grade to read it
    *  against. Only present when the caller asks (`withOverall`): the teacher
-   *  read and the parent portal read (`parents.childMathPortrait`, for the
-   *  page's two stat tiles). The parent aide never sends it. */
+   *  read, the parent portal read (`parents.childMathPortrait`, for the
+   *  table's "Across all math" row) and the in-app parent aide. */
   overall?: {
     level: MathLevel | null;
     enrolledGradeRank: number | null;
+    /** All of math's Common Core standards by grade, newest first, with each
+     *  standard's code, name and whether it is shown (lib/practice/
+     *  standardsShown.ts). Only with `withStandards`: the parent reads. */
+    standards?: GradeStandards[];
+    /** Skills the scholar has shown that no Common Core standard covers, per
+     *  area (the curriculum goes past the standards). Only with
+     *  `withStandards`: the parent reads. */
+    beyondStandards?: AreaSkillsBeyondStandards[];
+    /** The day the term's window starts (`pace.windowStartsDay`), on the
+     *  parent read only, which carries no pace (`parents.childMathPortrait`). */
+    termSinceDay?: string | null;
     /** New learning this term against the standard pace, or null when the
-     *  scholar's school has no current reporting period. */
+     *  scholar's school has no current reporting period. Always null on the
+     *  parent read: parents see no pace. */
     pace: (LearnedPace & {
       periodLabel: string;
       /** The reporting period's own start. */
@@ -150,6 +176,10 @@ export async function gatherMathPortrait(
     withFluentSkillLabels?: boolean;
     withOverall?: boolean;
     withRecentSkills?: boolean;
+    /** All of math's Common Core standards shown, by grade. Needs `withOverall` (it reads
+     *  the whole catalog that loads). The parent Math page and the parent
+     *  aide set it; the teacher read and the report drafter skip the cost. */
+    withStandards?: boolean;
     rows?: Doc<"practiceMastery">[];
   } = {},
 ): Promise<MathPortrait> {
@@ -180,7 +210,10 @@ export async function gatherMathPortrait(
   // The scholar and their current term, read once for the overall level, the
   // pace and each area's new learning.
   const scholar = opts.withOverall ? await db.get(scholarId) : null;
-  const period = opts.withOverall ? await currentReportingPeriod(db, scholar?.institutionId, now) : null;
+  // The learner's school, membership included, for the term, its class days
+  // and the time zone alike.
+  const institutionId = opts.withOverall ? await scholarInstitutionId({ db }, scholarId) : undefined;
+  const period = opts.withOverall ? await currentReportingPeriod(db, institutionId, now) : null;
 
   const domains: DomainPortrait[] = [];
   // The whole catalog, for the overall level: its denominator is every
@@ -197,7 +230,14 @@ export async function gatherMathPortrait(
           const startMs = paceWindowStart(period.startsAt, scholar?._creationTime);
           const endMs = Math.min(now, period.endsAt);
           const learned = await learnedSkillKeys(db, scholarId, rows, catalog.grades, startMs, endMs);
-          return { period, startMs, endMs, learned };
+          // Months of school on the class-day clock (shared/schoolMonths.ts),
+          // so winter break doesn't read as a slow month.
+          const schoolMonths = await new PaceClock({ db }, now).schoolMonthsBetween(
+            institutionId,
+            startMs,
+            endMs,
+          );
+          return { period, startMs, endMs, learned, schoolMonths };
         })()
       : null;
   // Curriculum order = insertion order of the registered-label map.
@@ -261,7 +301,7 @@ export async function gatherMathPortrait(
         ? { fluentSkillLabels: fluentSkillLabelsNewestFirst(domainRows, labelByKey) }
         : {}),
       ...(opts.withRecentSkills
-        ? { recentFluentSkillLabels: fluentSkillLabelsNewestFirst(domainRows, labelByKey, RECENT_SKILLS_SHOWN) }
+        ? { recentFluentSkills: fluentSkillsNewestFirst(domainRows, labelByKey, RECENT_SKILLS_SHOWN) }
         : {}),
       ...(term
         ? {
@@ -275,6 +315,47 @@ export async function gatherMathPortrait(
   }
 
   if (!catalog) return { domains, monthsCovered: TRAJECTORY_MONTHS, asOfMs: now };
+  // All of math's Common Core standards, pooled across areas, for every grade
+  // up to the one the scholar is working in or enrolled in, whichever is
+  // higher (the parent Math page's Common Core line and grid).
+  let standards: GradeStandards[] | undefined;
+  let beyondStandards: AreaSkillsBeyondStandards[] | undefined;
+  if (opts.withStandards) {
+    beyondStandards = skillsBeyondStandards(catalog.nodesByDomain, [...rowsByDomain.values()].flat());
+    for (const d of domains) {
+      for (const skill of d.recentFluentSkills ?? []) {
+        const example = await exampleProblem(db, skill.nodeKey);
+        if (example) skill.example = example;
+      }
+    }
+    for (const area of beyondStandards) {
+      for (const skill of area.skills) {
+        const example = await exampleProblem(db, skill.nodeKey);
+        if (example) skill.example = example;
+      }
+    }
+    const byCode = collectStandards(catalog.nodesByDomain, [...rowsByDomain.values()].flat());
+    const overallLevel = mathLevel(rows, catalog.grades)?.value ?? 0;
+    const enrolled = gradeRank(scholar?.gradeLevel);
+    const grades = mathStandards(Math.max(overallLevel, enrolled ?? 0), byCode);
+    const names = await standardNames(db, grades.flatMap((g) => g.standards.map((st) => st.code)));
+    standards = grades.map((g) => ({
+      ...g,
+      standards: g.standards.map((st) => ({ ...st, name: names.get(st.code) ?? null })),
+    }));
+    // A sample problem per standard, from the first of its skills that has one.
+    for (const g of standards) {
+      for (const st of g.standards) {
+        for (const nodeKey of (byCode.get(st.code)?.nodeKeys ?? []).slice(0, MAX_EXAMPLE_TRIES)) {
+          const example = await exampleProblem(db, nodeKey);
+          if (example) {
+            st.example = example;
+            break;
+          }
+        }
+      }
+    }
+  }
   const catalogGrades = catalog.grades;
   return {
     domains,
@@ -283,15 +364,17 @@ export async function gatherMathPortrait(
     overall: {
       level: mathLevel(rows, catalogGrades),
       enrolledGradeRank: gradeRank(scholar?.gradeLevel),
+      ...(standards ? { standards } : {}),
+      ...(beyondStandards ? { beyondStandards } : {}),
       pace: term
         ? {
-            ...learnedPace(rows, catalogGrades, term.learned, term.startMs, term.endMs),
+            ...learnedPace(rows, catalogGrades, term.learned, term.startMs, term.endMs, term.schoolMonths),
             periodLabel: term.period.label,
             periodStartsAt: term.period.startsAt,
             windowStartsAt: term.startMs,
             windowStartsDay: dayKeyForTimezone(
               term.startMs,
-              await timeZoneForInstitution({ db }, scholar?.institutionId),
+              await timeZoneForInstitution({ db }, institutionId),
             ),
           }
         : null,
@@ -362,18 +445,21 @@ export async function learnedSkillKeys(
  * The scholar's current term: the reporting period their school has open that
  * has already started (the latest start wins), or null.
  */
-async function currentReportingPeriod(
+export async function currentReportingPeriod(
   db: DatabaseReader,
   institutionId: Id<"institutions"> | undefined,
   now: number,
 ) {
+  // A term with no school set is the primary school's, as the pace clock
+  // reads terms (lib/paceWindow.ts); a learner with no school keeps those.
+  const takesUnstamped = institutionId === undefined || institutionId === (await primaryInstitutionId({ db }));
   return (
     (await db.query("reportingPeriods").collect())
       .filter(
         (p) =>
           (p.status === "writing" || p.status === "open") &&
           p.startsAt <= now &&
-          (p.institutionId === undefined || p.institutionId === institutionId),
+          (p.institutionId === undefined ? takesUnstamped : p.institutionId === institutionId),
       )
       .sort((a, b) => b.startsAt - a.startsAt)[0] ?? null
   );
@@ -406,13 +492,49 @@ export const getScholarMathPortrait = internalQuery({
     scholarId: v.id("users"),
     withFluentSkillLabels: v.optional(v.boolean()),
     /** The overall level and learned pace: the staff aide's read
-     *  (`get_scholar_practice` for teacher/admin). The parent aide never sets it. */
+     *  (`get_scholar_practice` for teacher/admin), and the in-app parent
+     *  aide's, which shows what the parent Math page shows. */
     withOverall: v.optional(v.boolean()),
+    /** All of math's Common Core standards shown, by grade (needs `withOverall`). The
+     *  in-app parent aide only. */
+    withStandards: v.optional(v.boolean()),
   },
   handler: async (ctx, args) => {
     return await gatherMathPortrait(ctx.db, args.scholarId, {
       withFluentSkillLabels: args.withFluentSkillLabels === true,
       withOverall: args.withOverall === true,
+      withStandards: args.withStandards === true,
     });
   },
 });
+
+/** The same seed every time, so a family sees the same example on each visit. */
+const EXAMPLE_SEED = 1;
+
+/** Skills tried per standard before giving up on an example. */
+const MAX_EXAMPLE_TRIES = 4;
+
+/**
+ * One sample problem for a skill, as plain text: the skill's generator when it
+ * has one, else a stored item. Problems that lean on a picture or a hands-on
+ * model are skipped, since the text alone would not make sense.
+ */
+async function exampleProblem(db: DatabaseReader, nodeKey: string): Promise<string | undefined> {
+  const generated = generateItem(nodeKey, EXAMPLE_SEED);
+  if (generated) {
+    if (generated.promptVisual) return undefined;
+    return withChoices(generated.stem, generated.choices);
+  }
+  const stored = await db
+    .query("practiceItems")
+    .withIndex("by_skill", (q) => q.eq("skillKey", nodeKey))
+    .first();
+  if (!stored || stored.answerType === "manipulative" || stored.manipulativeSpec || stored.promptVisual) {
+    return undefined;
+  }
+  return withChoices(stored.stem, stored.choices);
+}
+
+function withChoices(stem: string, choices: readonly string[] | undefined): string {
+  return choices && choices.length > 0 ? `${stem} (${choices.join(" / ")})` : stem;
+}

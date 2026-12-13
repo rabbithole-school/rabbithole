@@ -59,6 +59,39 @@ async function setup(nowMs: number) {
   return { t, world, school, parent, child, deviceId, asParent, freezeUntil, plans, advanceTo };
 }
 
+// Block A runs 8:30 to 3pm on weekdays; Tuesday 17 Nov is a school day.
+async function seedBells(
+  s: Awaited<ReturnType<typeof setup>>,
+  closures: Array<{ startDayKey: string; endDayKey: string }> = [],
+) {
+  await s.t.run(async (ctx) => {
+    const periodId = await ctx.db.insert("reportingPeriods", {
+      label: "Fall 2026",
+      startsAt: Date.parse("2026-08-01T00:00:00Z"),
+      endsAt: Date.parse("2026-12-20T00:00:00Z"),
+      status: "open",
+      institutionId: s.school.id,
+    });
+    await ctx.db.insert("scheduleBlocks", {
+      periodId,
+      key: "blockA",
+      label: "Block A",
+      startLocal: "08:30",
+      endLocal: "15:00",
+      weekdays: [1, 2, 3, 4, 5],
+      order: 1,
+    });
+    for (const c of closures) {
+      await ctx.db.insert("schoolClosures", {
+        institutionId: s.school.id,
+        ...c,
+        label: "Closed",
+        kind: "holiday",
+      });
+    }
+  });
+}
+
 describe("pure helpers", () => {
   test("names the days a parent would", () => {
     expect(repeatDaysText([1, 2, 3, 4, 5])).toBe("every weekday");
@@ -183,38 +216,6 @@ describe("planned freezes", () => {
 });
 
 describe("planned freezes and the school day", () => {
-  // Block A runs 8:30 to 3pm on weekdays; Tuesday 17 Nov is a school day.
-  async function seedBells(
-    s: Awaited<ReturnType<typeof setup>>,
-    closures: Array<{ startDayKey: string; endDayKey: string }> = [],
-  ) {
-    await s.t.run(async (ctx) => {
-      const periodId = await ctx.db.insert("reportingPeriods", {
-        label: "Fall 2026",
-        startsAt: Date.parse("2026-08-01T00:00:00Z"),
-        endsAt: Date.parse("2026-12-20T00:00:00Z"),
-        status: "open",
-        institutionId: s.school.id,
-      });
-      await ctx.db.insert("scheduleBlocks", {
-        periodId,
-        key: "blockA",
-        label: "Block A",
-        startLocal: "08:30",
-        endLocal: "15:00",
-        weekdays: [1, 2, 3, 4, 5],
-        order: 1,
-      });
-      for (const c of closures) {
-        await ctx.db.insert("schoolClosures", {
-          institutionId: s.school.id,
-          ...c,
-          label: "Closed",
-          kind: "holiday",
-        });
-      }
-    });
-  }
   const plan = (s: Awaited<ReturnType<typeof setup>>, start: number, end: number) =>
     s.asParent.mutation(api.scheduledFreezes.addForScholar, {
       scholarId: s.child.id,
@@ -290,5 +291,95 @@ describe("freeze now", () => {
     });
     expect(result.ok).toBe(true);
     expect(await s.freezeUntil()).toBe(at("2026-11-17", 17, 33));
+  });
+});
+
+describe("freeze now and the school day", () => {
+  // School hours belong to the school: a family freeze is never in force
+  // during them, whichever way the parent asks.
+  const freezeFor = (s: Awaited<ReturnType<typeof setup>>, minutes: number) =>
+    s.asParent.mutation(api.scheduledFreezes.freezeNowForScholar, {
+      scholarId: s.child.id,
+      frozen: true,
+      minutes,
+    });
+
+  test("mid-school-day, the portal and the aide both refuse and say when school ends", async () => {
+    const s = await setup(at("2026-11-17", 10));
+    await seedBells(s);
+    await expect(freezeFor(s, 60)).rejects.toThrow(
+      /School is in session until 3:00 pm today.*from then, or plan a freeze/,
+    );
+    const viaAide = await s.t.mutation(internal.deviceLock.freezeFromGuardian, {
+      guardianUserId: s.parent.id,
+      scholarId: s.child.id,
+      source: "parent_sms",
+      frozen: true,
+      untilClockMinutes: 11 * 60,
+    });
+    expect(viaAide.ok).toBe(false);
+    expect(await s.freezeUntil()).toBeUndefined();
+
+    const card = await s.asParent.query(api.scheduledFreezes.forParentCard, {
+      scholarId: s.child.id,
+      now: at("2026-11-17", 10),
+    });
+    expect(card?.schoolEndsAt).toBe(at("2026-11-17", 15));
+  });
+
+  test("after school, a freeze runs as asked", async () => {
+    const s = await setup(at("2026-11-17", 15, 30));
+    await seedBells(s);
+    await freezeFor(s, 120);
+    expect(await s.freezeUntil()).toBe(at("2026-11-17", 17, 30));
+    const card = await s.asParent.query(api.scheduledFreezes.forParentCard, {
+      scholarId: s.child.id,
+      now: at("2026-11-17", 15, 30),
+    });
+    expect(card?.schoolEndsAt).toBeNull();
+  });
+
+  test("before school, a freeze may run only to the first bell", async () => {
+    const s = await setup(at("2026-11-17", 6));
+    await seedBells(s);
+    // 6am + 4h would run into class; the old 8-hour floor allowed it.
+    await expect(freezeFor(s, 240)).rejects.toThrow(/until .*8:30 AM/);
+    await expect(
+      s.asParent.mutation(api.scheduledFreezes.freezeNowForScholar, {
+        scholarId: s.child.id,
+        frozen: true,
+        untilClockMinutes: 9 * 60,
+      }),
+    ).rejects.toThrow(/8:30 AM/);
+    await freezeFor(s, 150);
+    expect(await s.freezeUntil()).toBe(at("2026-11-17", 8, 30));
+  });
+
+  test("on a weekend, school hours don't apply", async () => {
+    const s = await setup(at("2026-11-21", 10));
+    await seedBells(s);
+    await freezeFor(s, 120);
+    expect(await s.freezeUntil()).toBe(at("2026-11-21", 12));
+  });
+
+  test("on a closure day, school hours don't apply", async () => {
+    const s = await setup(at("2026-11-17", 10));
+    await seedBells(s, [{ startDayKey: "2026-11-17", endDayKey: "2026-11-17" }]);
+    await freezeFor(s, 120);
+    expect(await s.freezeUntil()).toBe(at("2026-11-17", 12));
+  });
+
+  test("a staff freeze mid-school-day is unaffected", async () => {
+    const s = await setup(at("2026-11-17", 10));
+    await seedBells(s);
+    const asAdmin = await s.world.as.staffOf(s.school, "school_admin");
+    const result = await asAdmin.mutation(api.deviceLock.setFreezeMode, {
+      pairedDeviceId: s.deviceId,
+      frozen: true,
+      minutes: 30,
+    });
+    expect(result.frozenUntil).toBe(at("2026-11-17", 10, 30));
+    // And the parent still can't change it.
+    await expect(freezeFor(s, 60)).rejects.toThrow();
   });
 });

@@ -437,7 +437,7 @@
       "path": "convex/lib/chartRaster.ts",
       "name": "Chart rasterizer",
       "kind": "file",
-      "description": "Turns the screen-time chart SVGs into PNGs for the Friday check-in thread.",
+      "description": "Turns the screen-time chart SVGs into PNGs in the thread of Friday's screen-time roundup.",
       "publishedAs": "A stub that throws, because the original renderer's license (MPL-2.0) is outside the dependency policy.",
       "unsetBehavior": "The roundup text posts; its chart images are skipped.",
       "setBy": "Implement rasterizeChartSvg with a renderer that runs in a Convex \"use node\" action."
@@ -565,8 +565,40 @@
       "reason": "The adopter agent guide itself. Documentation, not a configuration point."
     },
     {
+      "path": "app/scholar/page.tsx",
+      "reason": "Scholar home with the private art-room world card removed. No adopter action required."
+    },
+    {
       "path": "CONTRIBUTING.md",
       "reason": "Contributor guide for the public repository. Documentation, not configurable."
+    },
+    {
+      "path": "convex/__tests__/eodCheckin.test.ts",
+      "reason": "Test file. Published and runnable; not a configuration point."
+    },
+    {
+      "path": "convex/__tests__/persistentEntryReaders.test.ts",
+      "reason": "Test file. Published and runnable; not a configuration point."
+    },
+    {
+      "path": "convex/__tests__/scholarScreenTime.test.ts",
+      "reason": "Test file. Published and runnable; not a configuration point."
+    },
+    {
+      "path": "convex/__tests__/staffRoundupRoster.test.ts",
+      "reason": "Test file. Published and runnable; not a configuration point."
+    },
+    {
+      "path": "convex/deviceActivity.ts",
+      "reason": "Screen-time reader with first-party attendance records removed, so absent days keep the bell-schedule split. No adopter action required."
+    },
+    {
+      "path": "convex/eodCheckin.ts",
+      "reason": "End-of-day check-in with first-party attendance records removed, so absent days keep the bell-schedule split. No adopter action required."
+    },
+    {
+      "path": "convex/lib/badgeAward.ts",
+      "reason": "Badge minting with the private art-room wall teaser removed. No adopter action required."
     },
     {
       "path": "LICENSE",
@@ -662,6 +694,10 @@
     },
     {
       "path": "convex/__tests__/calculatorLicense.test.ts",
+      "reason": "Test file. Published and runnable; not a configuration point."
+    },
+    {
+      "path": "convex/__tests__/competencyPure.test.ts",
       "reason": "Test file. Published and runnable; not a configuration point."
     },
     {
@@ -803,6 +839,10 @@
     {
       "path": "convex/practiceDigest.ts",
       "reason": "Practice digest. A private weekly quality-pulse path removed; the rest is published as-is."
+    },
+    {
+      "path": "convex/readingWriting.ts",
+      "reason": "Reading & writing evidence for the parent tab and the aides. The phonics-app summary (a private partner integration) is removed; the new-words reads are published as-is."
     },
     {
       "path": "convex/schema.ts",
@@ -951,6 +991,10 @@
     {
       "path": "pnpm-workspace.yaml",
       "reason": "Workspace layout for the published tree. Housekeeping."
+    },
+    {
+      "path": "convex/lib/tutorTurnJudge.ts",
+      "reason": "The per-turn tutor judge rubric, with the school's axiom wording neutralized to a generic phrase. No adopter action required."
     },
     {
       "path": "shared/tutorQualityRubric.ts",

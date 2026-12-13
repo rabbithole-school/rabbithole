@@ -13,7 +13,6 @@ import {
   TURNED_BANNER_TEXT,
   TYPICAL_BLOCK_MS,
   WINDING_DOWN_BANNER_TEXT,
-  isLifetimeFocus,
   liveFocusLine,
   roomClockForFocus,
 } from "./roomTurn";
@@ -415,38 +414,44 @@ describe("block end vs. lifetime (the stale Saturday banner)", () => {
   const lifetimeEnd = Date.parse("2026-10-30T23:59:59-10:00");
   const saturday = Date.parse("2026-10-17T13:35:00-10:00");
 
-  test("an endsAt on a later institution day is a lifetime, not the room's clock", () => {
-    expect(isLifetimeFocus(setAt, lifetimeEnd, TZ)).toBe(true);
-    expect(roomClockForFocus({ setAt, endsAt: lifetimeEnd, timeZone: TZ })).toEqual({
+  test("an open-until give's close is a lifetime, not the room's clock", () => {
+    expect(roomClockForFocus({ endsAt: lifetimeEnd, openUntil: lifetimeEnd })).toEqual({
       endsAt: null,
       lifetimeEndsAt: lifetimeEnd,
     });
   });
 
-  test("an endsAt later the same institution day stays a block end", () => {
+  test("an in-class give's end stays a block end", () => {
     const blockEnd = setAt + 45 * 60_000;
-    expect(isLifetimeFocus(setAt, blockEnd, TZ)).toBe(false);
-    expect(roomClockForFocus({ setAt, endsAt: blockEnd, timeZone: TZ })).toEqual({
+    expect(roomClockForFocus({ endsAt: blockEnd, openUntil: null })).toEqual({
       endsAt: blockEnd,
       lifetimeEndsAt: null,
     });
   });
 
-  test("the day boundary is the institution's, not UTC's", () => {
-    // 15:00 HST is already the next UTC day; 17:00 HST the same evening is a block end.
-    const afternoon = Date.parse("2026-10-13T15:00:00-10:00");
-    expect(isLifetimeFocus(afternoon, afternoon + 2 * 3_600_000, TZ)).toBe(false);
+  test("the stored kind decides, not the dates (TRA-726)", () => {
+    // Open until today, given today: still a lifetime.
+    const tonight = Date.parse("2026-10-13T23:59:59-10:00");
+    expect(roomClockForFocus({ endsAt: tonight, openUntil: tonight })).toEqual({
+      endsAt: null,
+      lifetimeEndsAt: tonight,
+    });
+    // An in-class give whose end happens to fall on a later day: the room's clock.
+    expect(roomClockForFocus({ endsAt: lifetimeEnd, openUntil: null })).toEqual({
+      endsAt: lifetimeEnd,
+      lifetimeEndsAt: null,
+    });
   });
 
-  test("open-ended and malformed focuses are never lifetimes", () => {
-    expect(isLifetimeFocus(setAt, null, TZ)).toBe(false);
-    expect(isLifetimeFocus(null, lifetimeEnd, TZ)).toBe(false);
-    expect(isLifetimeFocus(0, lifetimeEnd, TZ)).toBe(false);
-    expect(isLifetimeFocus(setAt, lifetimeEnd, "Not/AZone")).toBe(false);
+  test("an open-ended focus has no clock", () => {
+    expect(roomClockForFocus({ endsAt: null })).toEqual({
+      endsAt: null,
+      lifetimeEndsAt: null,
+    });
   });
 
   test("a lifetime focus reads as class work through its last day, never a block wrap", () => {
-    const clock = roomClockForFocus({ setAt, endsAt: lifetimeEnd, timeZone: TZ });
+    const clock = roomClockForFocus({ endsAt: lifetimeEnd, openUntil: lifetimeEnd });
     const line = liveFocusLine(roomTurnPhase(saturday, clock.endsAt), {
       ...clock,
       timeZone: TZ,
@@ -456,7 +461,7 @@ describe("block end vs. lifetime (the stale Saturday banner)", () => {
   });
 
   test("a lifetime focus never winds down or turns on its last evening", () => {
-    const clock = roomClockForFocus({ setAt, endsAt: lifetimeEnd, timeZone: TZ });
+    const clock = roomClockForFocus({ endsAt: lifetimeEnd, openUntil: lifetimeEnd });
     expect(roomTurnPhase(lifetimeEnd - 60_000, clock.endsAt)).toBe("withClass");
   });
 

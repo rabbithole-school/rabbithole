@@ -104,7 +104,7 @@ describe("dual-written gives", () => {
     const w = await setup();
     await w.t.run((ctx) => writeSchedule(ctx, w.assignmentId, [{
       activityId: w.activityId, mode: "classFocus",
-      startsAt: at("09:30"), endsAt: at("10:15"), scholarIds: [],
+      startsAt: at("09:30"), endsAt: at("10:15"), openUntilKind: false, scholarIds: [],
     }]));
     expect(await w.pushes()).toEqual([expect.objectContaining({
       audience: { kind: "scholars", scholarIds: [] }, classId: w.cls._id, dayKey,

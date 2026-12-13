@@ -634,10 +634,12 @@ export function Scratchpad({
             primary · close right. Safe-area padded; can't overflow. */}
         <GlassBar
           edge="bottom"
-          style={StyleSheet.flatten([
-            styles.chrome,
-            { height: toolbarH, paddingTop: Math.max(insets.top, 10) },
-          ])}
+          style={
+            StyleSheet.flatten([
+              styles.chrome,
+              { height: toolbarH, paddingTop: Math.max(insets.top, 10) },
+            ]) ?? undefined
+          }
         >
           <View style={styles.topBar}>
             <Animated.View style={[styles.titleChip, titleStyle]}>

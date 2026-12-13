@@ -312,3 +312,94 @@ describe("makeScholarWriteTools — tool layer", () => {
     expect(designer).toHaveLength(0);
   });
 });
+
+describe("makeScholarWriteTools — MCP upload links (fileIntake: uploadLink)", () => {
+  // A connector client holds its own files, so over MCP the upload tool mints
+  // a one-time link (convex/mcpUploads.ts) instead of reading an attachment.
+  function linkCtx() {
+    const calls: MutCall[] = [];
+    const ctx = {
+      runQuery: vi.fn(async () => ROSTER),
+      runMutation: vi.fn(async (fn: unknown, args: Record<string, unknown>) => {
+        calls.push({
+          fnName: getFunctionName(fn as Parameters<typeof getFunctionName>[0]),
+          args,
+        });
+        return { ok: true, token: "tok_test", expiresAt: 1 };
+      }),
+    } as unknown as ActionCtx;
+    return { ctx, calls };
+  }
+  const TEACHER_MCP = {
+    ...TEACHER_PRIVATE,
+    linkBase: "https://school.example.invalid",
+    fileIntake: "uploadLink" as const,
+  };
+
+  test("mints a ticket and returns the curl command for the link", async () => {
+    const { ctx, calls } = linkCtx();
+    const tools = await build(TEACHER_MCP, ctx);
+    const out = await pick(tools, "upload_scholar_document").run({
+      scholarName: "Kai",
+      kind: "assessment",
+      // A client may pass a path; the title keeps only the file's name.
+      fileName: "/tmp/slack-files/score-report.pdf",
+    });
+    const mint = calls.find((c) => c.fnName.includes("mintDocumentUploadTicket"));
+    expect(mint?.args).toEqual({
+      callerUserId: "u_t",
+      scholarId: "scholar1",
+      kind: "assessment",
+      title: "score-report.pdf",
+    });
+    expect(out).toContain(
+      "https://school.example.invalid/api/mcp/upload/tok_test",
+    );
+    expect(out).toContain('-H "Content-Type: application/pdf"');
+    expect(out).toMatch(/Kai Nakamura/);
+    // Nothing is registered until the upload itself arrives.
+    expect(calls.find((c) => c.fnName.includes("aideRegisterFromSlack"))).toBeUndefined();
+  });
+
+  test("refuses a file type document processing can't read, without minting", async () => {
+    const { ctx, calls } = linkCtx();
+    const tools = await build(TEACHER_MCP, ctx);
+    const out = await pick(tools, "upload_scholar_document").run({
+      scholarName: "Kai",
+      kind: "assessment",
+      fileName: "notes.docx",
+    });
+    expect(out).toMatch(/Nothing was filed/);
+    expect(calls).toHaveLength(0);
+  });
+
+  test("a call without fileName (an old cached schema) gets a readable refusal", async () => {
+    const { ctx, calls } = linkCtx();
+    const tools = await build(TEACHER_MCP, ctx);
+    const out = await pick(tools, "upload_scholar_document").run({
+      scholarName: "Kai",
+      kind: "assessment",
+    });
+    expect(out).toMatch(/Pass fileName/);
+    expect(calls).toHaveLength(0);
+  });
+
+  test("takes no storageRef, and leaves add_portfolio_item out", async () => {
+    const { ctx } = linkCtx();
+    const tools = (await build(TEACHER_MCP, ctx)) as {
+      name: string;
+      input_schema?: { properties?: Record<string, unknown> };
+    }[];
+    const upload = tools.find((t) => t.name === "upload_scholar_document");
+    expect(Object.keys(upload?.input_schema?.properties ?? {})).not.toContain(
+      "storageRef",
+    );
+    expect(tools.map((t) => t.name)).not.toContain("add_portfolio_item");
+  });
+
+  test("a shared channel identity (a service account) never gets the upload tool", async () => {
+    const { ctx } = linkCtx();
+    const tools = await build({ ...TEACHER_MCP, surface: "channel" }, ctx);
+    expect(tools.map((t) => t.name)).not.toContain("upload_scholar_document");
+  });
+});

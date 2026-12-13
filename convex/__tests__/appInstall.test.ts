@@ -247,13 +247,13 @@ describe("appInstall.installAppAsActivity", () => {
       ...baseArgs(teacherId),
       buildContract: contract,
       allowSilence: true,
-      editAccess: "afterCompletion",
+      editAccess: "always",
     });
     let row = await t.run((ctx) => ctx.db.get(activityId));
     expect(row).toMatchObject({
       buildContract: contract,
       allowSilence: true,
-      editAccess: "afterCompletion",
+      editAccess: "always",
     });
     expect(row?.deliverable?.mode).toBe("auto");
     await t.mutation(internal.appInstall.installAppAsActivity, baseArgs(teacherId));

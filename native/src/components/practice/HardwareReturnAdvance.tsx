@@ -1,5 +1,5 @@
 import { useEffect, useRef } from "react";
-import { TextInput } from "react-native";
+import type { TextInputInstance } from "react-native";
 import { AppTextInput } from "@/components/AppTextInput";
 
 /**
@@ -32,7 +32,7 @@ export function HardwareReturnAdvance({
   onReturn: () => void;
   disabled?: boolean;
 }) {
-  const ref = useRef<TextInput>(null);
+  const ref = useRef<TextInputInstance>(null);
 
   useEffect(() => {
     if (disabled) return;

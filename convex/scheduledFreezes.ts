@@ -36,6 +36,7 @@ import {
   freezeOwner,
   guardianSourceValidator,
   runGuardianFreeze,
+  schoolDayEndIfInSession,
 } from "./deviceLock";
 import {
   dayKeyForTimezone,
@@ -45,9 +46,8 @@ import {
 } from "../shared/institutionDay";
 import { bedtimeClockText } from "../shared/bedtime";
 
-/** A planned freeze can be at most this long, the length a family freeze is
- *  always allowed (deviceLock.ts); longer ones are clamped at the next
- *  school day's start anyway. */
+/** A planned freeze can be at most this long; one that runs into the next
+ *  school day ends at its first bell anyway. */
 const SCHEDULED_FREEZE_MAX_MINUTES = 8 * 60;
 /** How far ahead a one-off freeze can be planned. */
 const SCHEDULED_FREEZE_MAX_DAYS_AHEAD = 60;
@@ -477,11 +477,14 @@ export const fire = internalMutation({
 /**
  * The freeze card for one child: each BunnyPad's freeze (the boundary, T11;
  * the client compares it to its own clock), who set it, and the family's
- * planned freezes. Null when the child has no BunnyPad paired.
+ * planned freezes. Null when the child has no BunnyPad paired. With `now`
+ * (the card passes a minute-rounded clock, T11), `schoolEndsAt` is when
+ * today's school day ends if school is in session then, else null: a family
+ * can't freeze during school hours, so the card says when they can.
  */
 export const forParentCard = authedQuery({
-  args: { scholarId: v.id("users") },
-  handler: async (ctx, { scholarId }) => {
+  args: { scholarId: v.id("users"), now: v.optional(v.number()) },
+  handler: async (ctx, { scholarId, now }) => {
     await requireGuardianOf(ctx, scholarId);
     const scholar = await ctx.db.get(scholarId);
     if (!scholar) return null;
@@ -498,9 +501,14 @@ export const forParentCard = authedQuery({
         frozenBy: await freezeOwner(ctx, row),
       });
     }
+    const schoolEndsAt =
+      now === undefined
+        ? null
+        : await schoolDayEndIfInSession(ctx, rows[0].institutionId, timeZone, now);
     return {
       timeZone,
       devices,
+      schoolEndsAt,
       plans: await plansFor(ctx, scholarId, timeZone),
     };
   },

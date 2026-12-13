@@ -48,7 +48,7 @@ vi.mock("react-native", () => ({
 vi.mock("react-native-gesture-handler", async () => {
   const { useImperativeHandle } = await vi.importActual<typeof import("react")>("react");
   return {
-    ScrollView: ({ ref, children, ...props }: {
+    LegacyScrollView: ({ ref, children, ...props }: {
       ref?: import("react").Ref<{ scrollToEnd: typeof scrollToEnd }>;
       children?: ReactNode;
     }) => {

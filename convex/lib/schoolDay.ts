@@ -118,6 +118,31 @@ export function schoolDayStartLocal(
 }
 
 /**
+ * The latest bell-block end ("HH:MM") scheduled on an ISO weekday
+ * (1=Mon … 7=Sun), or null when no valid block meets that day. The other
+ * edge of the span `isWithinSchoolDay` tests.
+ */
+export function schoolDayEndLocal(
+  blocks: SchoolDayBlock[],
+  isoWeekday: number,
+): string | null {
+  let end: string | null = null;
+  for (const b of blocks) {
+    if (
+      Array.isArray(b.weekdays) &&
+      b.weekdays.includes(isoWeekday) &&
+      isValidHHMM(b.startLocal) &&
+      isValidHHMM(b.endLocal) &&
+      b.endLocal > b.startLocal &&
+      (end === null || b.endLocal > end)
+    ) {
+      end = b.endLocal;
+    }
+  }
+  return end;
+}
+
+/**
  * Resolve whether an institution is currently within its school day, deriving the
  * span from the Master Schedule (scheduleBlocks) of its active reporting period.
  * Fails CLOSED (false) when there is no active period or no blocks scheduled for

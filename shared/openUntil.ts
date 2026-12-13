@@ -9,56 +9,28 @@ import {
  * until the end of a day, then leaves the scholar's list whether or not they
  * finished. It is never late.
  *
- * It is stored as a class focus whose `endsAt` is the end of that day
- * (convex/lib/giveWindow.ts). TRA-726 gives it its own stored timing kind,
- * `openUntil`, beside `focus`, `untilCleared` and `homework`. Until every row
- * carries that kind, this is the ONE test that tells it apart from "In that
- * class": a row stored as `openUntil` is open-until; any other class focus is
- * read by the date guess (an in-class give ends on the school day it starts,
- * its bell block or the end of that day; an open-until give ends on a later
- * day). Every surface asks this helper, never its own heuristic. The guess is
- * retired once writers store the kind and old rows are backfilled (TRA-726).
- *
- * The start is when it went live (`setAt`), or for planned work when it will
- * (`startsAt`). An end at exactly local midnight belongs to the day before,
- * so a block that runs to midnight is still "in that class".
+ * It is stored as its own timing kind, `openUntil`, beside `focus` ("In that
+ * class"), `untilCleared` and `homework` (TRA-726), with `endsAt` at the end
+ * of its closing day (convex/lib/giveWindow.ts). Schedule entries carry the
+ * stored kind as `openUntilKind`. The kind is the whole answer: nothing reads
+ * the give's dates to decide, so an open-until give that starts on its
+ * closing day is still open-until. Every surface asks this helper.
  *
  * Pure, so Convex, web and native share it.
  */
 
 type WindowEntry = {
   mode: "classFocus" | "homework";
-  setAt?: number | null;
-  startsAt?: number | null;
   endsAt?: number | null;
-  /**
-   * True when the row is stored with the `openUntil` timing kind (TRA-726).
-   * Readers that hold the row pass it; absent, the date guess decides.
-   */
+  /** True when the row is stored with the `openUntil` timing kind. */
   openUntilKind?: boolean | null;
 };
 
-export function isOpenUntil(entry: WindowEntry, timeZone: string): boolean {
-  if (entry.mode !== "classFocus" || entry.endsAt == null) return false;
-  if (entry.openUntilKind === true) return true;
-  return isOpenUntilByDate(entry, timeZone);
-}
-
-/**
- * The date guess alone: the end falls on a later school-local day than the
- * start. Only `isOpenUntil` and the TRA-726 backfill and write-side kind
- * keeping read it directly; every surface asks `isOpenUntil`.
- */
-export function isOpenUntilByDate(
-  entry: Omit<WindowEntry, "openUntilKind">,
-  timeZone: string,
-): boolean {
-  if (entry.mode !== "classFocus" || entry.endsAt == null) return false;
-  const start = entry.setAt ?? entry.startsAt;
-  if (start == null) return false;
+export function isOpenUntil(entry: WindowEntry): boolean {
   return (
-    dayKeyForTimezone(entry.endsAt - 1, timeZone) >
-    dayKeyForTimezone(start, timeZone)
+    entry.mode === "classFocus" &&
+    entry.endsAt != null &&
+    entry.openUntilKind === true
   );
 }
 
@@ -69,16 +41,13 @@ export function isOpenUntilByDate(
  * (scholarPlate.ts `unstartedAssignedRowSurface`, sessions.openOfflineHomework,
  * activityCompletions.ts `resolveScholarHomework`).
  */
-export function isOnOwnTime(entry: WindowEntry, timeZone: string): boolean {
-  return entry.mode === "homework" || isOpenUntil(entry, timeZone);
+export function isOnOwnTime(entry: WindowEntry): boolean {
+  return entry.mode === "homework" || isOpenUntil(entry);
 }
 
 /** When an open-until window closes, or null for any other entry. */
-export function openUntilClosesAt(
-  entry: WindowEntry,
-  timeZone: string,
-): number | null {
-  return isOpenUntil(entry, timeZone) ? entry.endsAt! : null;
+export function openUntilClosesAt(entry: WindowEntry): number | null {
+  return isOpenUntil(entry) ? entry.endsAt! : null;
 }
 
 /** The institution-local day an open-until window closes on. */
@@ -154,7 +123,7 @@ export function openUntilClosedLine(
     timeZone: string;
   },
 ): string | null {
-  const closesAt = openUntilClosesAt(entry, args.timeZone);
+  const closesAt = openUntilClosesAt(entry);
   if (closesAt == null || closesAt > args.nowMs) return null;
   const audience = entry.scholarIds?.length
     ? entry.scholarIds.map(String)

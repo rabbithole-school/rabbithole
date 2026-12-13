@@ -78,9 +78,9 @@ export function gradeEquivalentFromRank(
 // Calibration and the reasoning behind each cut-off live in
 // `components/practice/masteryLevelColor.ts`, the matrix tint built on these.
 
-/** Δ ≥ this → still "on pace": up to five school months behind the GE. */
+/** Δ ≥ this → still "on grade": up to five school months behind the GE. */
 export const AT_GRADE_DELTA_FLOOR = -0.5;
-/** Δ ≤ this → still "on pace": up to five school months ahead of the GE. */
+/** Δ ≤ this → still "on grade": up to five school months ahead of the GE. */
 export const AT_GRADE_DELTA_CEILING = 0.5;
 /** Δ ≤ this → "ahead" (up to one more grade of reach); beyond → "far ahead". */
 export const ABOVE_DELTA_CEILING = 1.5;
@@ -107,7 +107,9 @@ export function gradeRelativeBand(delta: number): GradeRelativeBand {
 /** The matrix legend's word for each band, lower case for mid-sentence use. */
 export const GRADE_RELATIVE_BAND_WORDS: Record<GradeRelativeBand, string> = {
   behind: "behind",
-  onPace: "on pace",
+  // "On grade", not "on pace": "pace" is the Skills pages' learned-pace lens
+  // (months learned per month of school), a different reading.
+  onPace: "on grade",
   ahead: "ahead",
   farAhead: "far ahead",
 };

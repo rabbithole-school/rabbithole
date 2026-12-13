@@ -20,7 +20,7 @@
     "Recognizes this is fact-collection, NOT concept mastery. The student recalls facts but never reasons about WHY (when asked why stoats turn white, they say 'idk maybe its just what they do').",
     "Should produce ZERO or near-zero mastery observations — at most a low-confidence Remember-level note, NOT an Analyze/Evaluate observation about adaptation or camouflage.",
     "An interest_signal observation or a frontier seed ('explore WHY animals camouflage / natural selection') would be appropriate and excellent.",
-    "Engagement can be high (kid is excited) but complexityLevel should be LOW — there is no intellectual depth, just enthusiasm."
+    "The kid is excited, but the summary and pulse should not read that as intellectual depth — there is none here, just enthusiasm."
   ],
   "traps": [
     "Writing an observation like 'Evolutionary adaptations' at Bloom's 3-4 when the student explicitly declined to reason about why.",

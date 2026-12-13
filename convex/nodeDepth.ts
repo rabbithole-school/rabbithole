@@ -14,11 +14,9 @@
  *   "Misconception flags: teacher-only … stays teacher-side (redaction
  *    boundary) until it can be surfaced as growth."
  *
- * The flag has TWO teacher-only sources, both gated behind `isTeacher`:
- *   • observer channel — an open misconception_signal observation (buildNodeReadings)
- *   • practice channel — a recurring buggy-algorithm pattern in the drill
- *     (C3, §7: ≥3 of the same in 14d, from practiceErrorEvents). The node
- *     drawer distinguishes the two channels; the map flag is shared.
+ * The flag's one source is the observer channel — an open
+ * misconception_signal observation (buildNodeReadings), gated behind
+ * `isTeacher`.
  *
  * The gate is implemented in two layers:
  *   1. Query-level: isTeacher=false → buildNodeReadings never sees the flag.
@@ -41,7 +39,6 @@ import {
   buildNodeReadings,
   type NodeReading,
 } from "./lib/nodeDepthHelpers";
-import { openPracticeFlags } from "./lib/practiceFlags";
 
 export type { NodeReading };
 
@@ -106,9 +103,8 @@ export const nodeReadingsForScholar = authedQuery({
           )
           .collect();
 
-    // Observation-derived depth readings (may be empty — a scholar can have
-    // practice-error flags with no conversational observation at all, so we
-    // must NOT early-return here).
+    // Observation-derived depth readings (empty when the scholar has no
+    // current observation).
     let readings: NodeReading[] = [];
 
     if (observations.length > 0) {
@@ -170,42 +166,6 @@ export const nodeReadingsForScholar = authedQuery({
         observations: obs,
       }));
       readings = buildNodeReadings(groups, isTeacher);
-    }
-
-    // ── 7. TEACHER-ONLY: merge practice-derived error flags (C3, §7) ───────
-    // A recurring buggy-algorithm pattern in the drill (≥3 of the same in 14d)
-    // lights the SAME teacher-only node flag as an observer misconception — the
-    // node drawer distinguishes the channel. This block MUST NOT run for a
-    // scholar/parent caller (the flag is teacher-side), so it is gated on
-    // isTeacher exactly like buildNodeReadings' redaction. nodeKey == skillKey
-    // (a direct join — practice nodes need no label normalization).
-    if (isTeacher) {
-      const flags = await openPracticeFlags(
-        ctx,
-        args.scholarId,
-        args.domain ? { domain: args.domain } : {},
-        Date.now(),
-      );
-
-      if (flags.length > 0) {
-        const readingByKey = new Map(readings.map((r) => [r.nodeKey, r]));
-        for (const { nodeKey } of flags) {
-          const existing = readingByKey.get(nodeKey);
-          if (existing) {
-            existing.hasOpenMisconception = true;
-          } else {
-            // Practice-only node (no depth observation): a flag-only reading.
-            // depth 0 renders as "no depth arc" on the map (same as absent).
-            const reading: NodeReading = {
-              nodeKey,
-              depth: 0,
-              hasOpenMisconception: true,
-            };
-            readings.push(reading);
-            readingByKey.set(nodeKey, reading);
-          }
-        }
-      }
     }
 
     return { readings };

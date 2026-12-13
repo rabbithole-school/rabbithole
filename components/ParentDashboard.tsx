@@ -20,10 +20,8 @@ import {
   VStack,
 } from "@chakra-ui/react";
 import { Avatar } from "@/components/Avatar";
-import { EmptyState } from "@/components/ui/EmptyState";
 import { Camera } from "@phosphor-icons/react";
 import { ScholarPhotoDialog } from "@/components/ScholarPhotoDialog";
-import { formatRelative } from "@/lib/relativeTime";
 import { ParentMessages } from "@/components/ParentMessages";
 import SharedNarratives from "@/components/parent/SharedNarratives";
 import { type ParentTab } from "@/components/parent/parentTabs";
@@ -40,6 +38,8 @@ import {
 } from "@/components/parent/parentMathQuestions";
 import { ParentMathPortrait } from "@/components/practice/ParentMathPortrait";
 import { PartOfPictureNote } from "@/components/parent/PartOfPictureNote";
+import { ParentReadingWriting } from "@/components/parent/ParentReadingWriting";
+import { readingNoteBodyFor } from "@/components/parent/parentReadingWritingDisplay";
 import { useAideDockOptional } from "@/components/aide/AideDockProvider";
 import { ParentPortfolioTab } from "@/components/parent/ParentPortfolioTab";
 import { ParentCourseView } from "@/components/parent/ParentCourseView";
@@ -189,8 +189,8 @@ function ChildView({
       api.parents.recordsTab,
       tab === "records" ? { scholarId } : "skip",
     );
-  // The standing "part of the picture" note, the same on Home, Progress,
-  // Portfolio and Math.
+  // The standing "part of the picture" note, the same on Home, Portfolio and
+  // Math.
   const pictureNote = (
     <PartOfPictureNote childName={childName} messagesHref={`/parent/messages${hrefQuery}`} />
   );
@@ -238,13 +238,6 @@ function ChildView({
         ) : (
           <ParentBunnyPadTab scholarId={scholarId} childName={childName} />
         ))}
-      {tab === "progress" && (
-        <>
-          {pictureNote}
-          <ProgressTab scholarId={scholarId} />
-          <SharedNarratives scholarId={scholarId} />
-        </>
-      )}
       {tab === "portfolio" &&
         (courseId ? (
           <ParentCourseView
@@ -265,7 +258,26 @@ function ChildView({
         ))}
       {tab === "reports" && <SharedNarratives scholarId={scholarId} />}
       {tab === "math" && (
-        <ParentMathSkillsTab scholarId={scholarId} scholarName={childName} note={pictureNote} />
+        <ParentMathSkillsTab
+          scholarId={scholarId}
+          scholarName={childName}
+          note={pictureNote}
+        />
+      )}
+      {tab === "reading" && (
+        <ParentReadingWritingTab
+          scholarId={scholarId}
+          scholarName={childName}
+          portfolioHref={`/parent/portfolio${hrefQuery}`}
+          messagesHref={`/parent/messages${hrefQuery}`}
+          note={(levelsShowing) => (
+            <PartOfPictureNote
+              childName={childName}
+              messagesHref={`/parent/messages${hrefQuery}`}
+              bodyFor={(firstName) => readingNoteBodyFor(firstName, levelsShowing)}
+            />
+          )}
+        />
       )}
       {tab === "homework" && (
         <ParentHomeworkTab key={scholarId} scholarId={scholarId} />
@@ -469,7 +481,8 @@ function ExtendedEducationNotice({ childName }: { childName: string }) {
 
 /**
  * The parent Math Skills tab: `ParentMathPortrait` over the shared portrait
- * read (overall level, this term's pace, a per-area table; guardian-gated,
+ * read (a per-area table against the grade equivalent, the level across all
+ * math, and the enrolled grade's Common Core standards; guardian-gated,
  * non-sensitive), with a CTA that seeds the parent aide's
  * docked composer with "What is <name> working on in math?" — the parent
  * reviews/edits and hits send in the ONE portal chat (the header-Robot dock),
@@ -528,6 +541,35 @@ function ParentMathSkillsTab({
         </Flex>
       )}
     </VStack>
+  );
+}
+
+/**
+ * The parent Reading & writing tab (`/parent/reading`): the new words from `parents.childReadingWriting`
+ * (guardian-gated), drawn by `ParentReadingWriting`.
+ */
+function ParentReadingWritingTab({
+  scholarId,
+  scholarName,
+  portfolioHref,
+  messagesHref,
+  note,
+}: {
+  scholarId: Id<"users">;
+  scholarName: string;
+  portfolioHref: string;
+  messagesHref: string;
+  note: (levelsShowing: boolean) => React.ReactNode;
+}) {
+  const data = useQuery(api.parents.childReadingWriting, { scholarId });
+  return (
+    <ParentReadingWriting
+      data={data}
+      scholarName={scholarName}
+      portfolioHref={portfolioHref}
+      messagesHref={messagesHref}
+      note={note}
+    />
   );
 }
 
@@ -695,195 +737,5 @@ function Card({ title, children }: { title: string; children: React.ReactNode })
       </Heading>
       {children}
     </Box>
-  );
-}
-
-function ProgressTab({ scholarId }: { scholarId: Id<"users"> }) {
-  const mastery = useQuery(api.parents.childMastery, { scholarId });
-  const signals = useQuery(api.parents.childSignals, { scholarId });
-  const seeds = useQuery(api.parents.childSeeds, { scholarId });
-  const sessions = useQuery(api.parents.childSessions, { scholarId });
-
-  return (
-    <VStack align="stretch" gap={5}>
-      <Card title="What they understand — and what they don't yet">
-        {mastery === undefined ? (
-          <Spinner size="sm" color="violet.400" />
-        ) : Object.keys(mastery).length === 0 ? (
-          <EmptyState
-            title="No mastery notes yet"
-            hint="They'll appear as your child works."
-          />
-        ) : (
-          <VStack align="stretch" gap={6}>
-            {Object.entries(mastery).map(([domain, groups]) => (
-              <Box key={domain}>
-                <Text
-                  fontFamily="heading"
-                  fontWeight="700"
-                  fontSize="sm"
-                  color="navy.500"
-                  mb={3}
-                >
-                  {domain}
-                </Text>
-
-                {groups.understands.length > 0 && (
-                  <Box mb={groups.notYet.length > 0 ? 4 : 0}>
-                    <Text
-                      fontFamily="heading"
-                      fontWeight="600"
-                      fontSize="xs"
-                      textTransform="uppercase"
-                      letterSpacing="wide"
-                      color="green.700"
-                      mb={2}
-                    >
-                      Understands
-                    </Text>
-                    <VStack align="stretch" gap={3}>
-                      {groups.understands.map((c, i) => (
-                        <Box key={i}>
-                          <Text fontFamily="heading" fontWeight="600" fontSize="sm" color="charcoal.600">
-                            {c.concept}
-                          </Text>
-                          <Text fontFamily="body" fontSize="sm" color="charcoal.500" lineHeight="1.5">
-                            {c.evidence}
-                          </Text>
-                        </Box>
-                      ))}
-                    </VStack>
-                  </Box>
-                )}
-
-                {groups.notYet.length > 0 && (
-                  <Box
-                    borderLeftWidth="3px"
-                    borderColor="orange.300"
-                    pl={3}
-                    py={1}
-                  >
-                    <Text
-                      fontFamily="heading"
-                      fontWeight="600"
-                      fontSize="xs"
-                      textTransform="uppercase"
-                      letterSpacing="wide"
-                      color="orange.700"
-                      mb={2}
-                    >
-                      Doesn&apos;t understand yet
-                    </Text>
-                    <VStack align="stretch" gap={3}>
-                      {groups.notYet.map((c, i) => (
-                        <Box key={i}>
-                          <Text fontFamily="heading" fontWeight="600" fontSize="sm" color="charcoal.600">
-                            {c.concept}
-                          </Text>
-                          <Text fontFamily="body" fontSize="sm" color="charcoal.500" lineHeight="1.5">
-                            {c.note ?? c.evidence}
-                          </Text>
-                        </Box>
-                      ))}
-                    </VStack>
-                  </Box>
-                )}
-              </Box>
-            ))}
-          </VStack>
-        )}
-      </Card>
-
-      <Card title="Learning strengths">
-        {signals === undefined ? (
-          <Spinner size="sm" color="violet.400" />
-        ) : Object.keys(signals).length === 0 ? (
-          <EmptyState title="No signals recorded yet" />
-        ) : (
-          <Flex gap={2} flexWrap="wrap">
-            {Object.entries(signals)
-              .sort((a, b) => b[1].count - a[1].count)
-              .map(([type, s]) => (
-                <Box
-                  key={type}
-                  px={3}
-                  py={1.5}
-                  borderRadius="full"
-                  borderWidth="1px"
-                  borderColor="gray.200"
-                  bg="gray.50"
-                >
-                  <Text fontFamily="heading" fontSize="xs" color="charcoal.600" textTransform="capitalize">
-                    {type.replace(/_/g, " ")} · {s.count}
-                  </Text>
-                </Box>
-              ))}
-          </Flex>
-        )}
-      </Card>
-
-      <Card title="What's next">
-        {seeds === undefined ? (
-          <Spinner size="sm" color="violet.400" />
-        ) : seeds.length === 0 ? (
-          <EmptyState title="No exploration suggestions right now" />
-        ) : (
-          <VStack align="stretch" gap={3}>
-            {seeds.map((s, i) => (
-              <Box key={i}>
-                <Text fontFamily="heading" fontWeight="600" fontSize="sm" color="charcoal.600">
-                  {s.topic}
-                  {s.domain ? (
-                    <Text as="span" color="charcoal.300" fontWeight="400">
-                      {" "}· {s.domain}
-                    </Text>
-                  ) : null}
-                </Text>
-                {/* The scholar's own seed line (childSeeds sends it in
-                    `rationale`), or nothing: never a teacher's note. */}
-                {s.rationale ? (
-                  <Text fontFamily="body" fontSize="sm" color="charcoal.400">
-                    {s.rationale}
-                  </Text>
-                ) : null}
-              </Box>
-            ))}
-          </VStack>
-        )}
-      </Card>
-
-      <Card title="Recent work">
-        {sessions === undefined ? (
-          <Spinner size="sm" color="violet.400" />
-        ) : sessions.length === 0 ? (
-          <EmptyState title="No sessions yet" />
-        ) : (
-          <VStack align="stretch" gap={3}>
-            {sessions.map((p, i) => (
-              <Box key={i} pb={3} borderBottomWidth={i < sessions.length - 1 ? "1px" : "0"} borderColor="gray.100">
-                <Flex justify="space-between" align="baseline" gap={3}>
-                  <Text fontFamily="heading" fontWeight="600" fontSize="sm" color="charcoal.600">
-                    {p.title}
-                    {p.unitTitle ? (
-                      <Text as="span" color="charcoal.300" fontWeight="400">
-                        {" "}· {p.unitTitle}
-                      </Text>
-                    ) : null}
-                  </Text>
-                  <Text fontFamily="body" fontSize="xs" color="charcoal.300" flexShrink={0}>
-                    {formatRelative(p.createdAt)}
-                  </Text>
-                </Flex>
-                {p.analysisSummary && (
-                  <Text fontFamily="body" fontSize="sm" color="charcoal.400" mt={1}>
-                    {p.analysisSummary}
-                  </Text>
-                )}
-              </Box>
-            ))}
-          </VStack>
-        )}
-      </Card>
-    </VStack>
   );
 }

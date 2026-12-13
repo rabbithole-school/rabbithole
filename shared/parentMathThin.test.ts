@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  hasSolidArea,
   isListedArea,
   isThinArea,
   MIN_SKILLS_FOR_AREA_LEVEL,
@@ -26,6 +27,15 @@ describe("isListedArea", () => {
   it("leaves out an area with no credited skill", () => {
     expect(isListedArea(area(0, 0))).toBe(false);
     expect(isListedArea(area(0, 1))).toBe(true);
+  });
+});
+
+describe("hasSolidArea", () => {
+  it("is true from one area that is not thin", () => {
+    expect(hasSolidArea([area(30), area(3), area(2)])).toBe(true);
+    expect(hasSolidArea([area(0, 8)])).toBe(true);
+    expect(hasSolidArea([area(7), area(3, 4)])).toBe(false);
+    expect(hasSolidArea([])).toBe(false);
   });
 });
 

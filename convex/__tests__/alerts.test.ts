@@ -13,10 +13,10 @@ const modules = (
 ).glob("../**/*.ts");
 
 describe("alert emoji", () => {
-  test("uses a value-neutral practice glyph without changing warning fallback", () => {
-    expect(alertEmoji("practice_stuck", "warning")).toBe("🧗");
+  test("a kind with its own glyph keeps it; the rest take the severity glyph", () => {
+    expect(alertEmoji("come_over", "warning")).toBe("🙋");
     expect(alertEmoji("device_low_battery", "warning")).toBe("⚠️");
-    expect(alertEmoji("practice_not_yet_taught", "info")).toBe("ℹ️");
+    expect(alertEmoji("practice_weekly_digest", "info")).toBe("ℹ️");
   });
 
   test("overwhelm gets a feeling glyph at both severities, not a severity glyph", () => {
@@ -288,7 +288,7 @@ describe("alerts.linkAlertsChannel", () => {
 });
 
 describe("alerts.raise", () => {
-  test("renders the practice climb glyph without changing warning fallback", async () => {
+  test("renders a kind's own glyph without changing warning fallback", async () => {
     const t = convexTest(schema, modules);
     const admin = await seedUser(t, "platform_admin");
     await t.mutation(internal.alerts.linkAlertsChannel, {
@@ -299,8 +299,8 @@ describe("alerts.raise", () => {
 
     for (const alert of [
       {
-        kind: "practice_stuck",
-        title: "Practice struggle",
+        kind: "come_over",
+        title: "Hoku may need you",
       },
       {
         kind: "device_low_battery",
@@ -322,7 +322,7 @@ describe("alerts.raise", () => {
     const texts = scheduled.map(
       (row) => (row.args[0] as { text: string }).text,
     );
-    expect(texts).toContain("🧗 **Practice struggle**\nDetails");
+    expect(texts).toContain("🙋 **Hoku may need you**\nDetails");
     expect(texts).toContain("⚠️ **Device battery low**\nDetails");
   });
 

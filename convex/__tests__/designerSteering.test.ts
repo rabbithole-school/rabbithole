@@ -90,7 +90,11 @@ describe("buildVibecodeSection with a model contract", () => {
     expect(quest).not.toBe(teacher);
     // The model is still visible as an idea to offer; no gate, no silence.
     expect(quest).toContain(CONTRACT.invariants[0]);
-    expect(quest).not.toContain(CONTRACT.gate!);
+    // The mission line is the idea the app is for (since 2026-11-30 a
+    // proposed Quest has nothing else), shown beside the plan's ideas, never
+    // as the teacher steering's condition.
+    expect(quest).toContain(CONTRACT.gate!);
+    expect(quest).not.toContain("stay_silent");
     // Saving what one app cannot do still goes through park_idea.
     expect(quest).toContain(PARK_IDEA_TOOL_NAME);
     expect(teacher).toContain(CONTRACT.gate!);
@@ -118,7 +122,7 @@ describe("buildVibecodeSection with a model contract", () => {
 
   test("the Play lead-in sends a scholar to Edit only when they can open it", () => {
     const lead = (
-      playEditAccess: "allowed" | "locked" | "hidden",
+      playEditAccess: "allowed" | "hidden",
       hasApp: boolean,
     ) => buildVibecodeSection({ playMode: true, playEditAccess, hasApp });
     // Edit open, app on screen: today's line, also the default.
@@ -126,13 +130,12 @@ describe("buildVibecodeSection with a model contract", () => {
     const variants = [
       lead("allowed", true),
       lead("allowed", false),
-      lead("locked", true),
       lead("hidden", true),
-      lead("locked", false),
+      lead("hidden", false),
     ];
     expect(new Set(variants).size).toBe(variants.length);
-    // With nothing to play and no Edit, locked and hidden read the same.
-    expect(lead("hidden", false)).toBe(lead("locked", false));
+    // No Play line ties Edit to finishing the activity.
+    for (const line of variants) expect(line).not.toMatch(/finish/i);
   });
 
   test("the scholar's rules steer every scholar build but the own Quest, a teacher build and Play", () => {
@@ -161,17 +164,17 @@ describe("buildVibecodeSection with a model contract", () => {
     expect(buildVibecodeSection({ playMode: true })).not.toContain(rules);
   });
 
-  test("a finished activity keeps its contract and scholar-led rules", () => {
-    const open = buildVibecodeSection({ buildContract: CONTRACT });
-    const done = buildVibecodeSection({
-      buildContract: CONTRACT,
-      activityComplete: true,
-    });
+  test("sending the app changes no rules: one wording for the MUST BE TRUE items", () => {
+    const steering = buildVibecodeSection({ buildContract: CONTRACT });
     for (const piece of [...CONTRACT.invariants, CONTRACT.gate!]) {
-      expect(done).toContain(piece);
+      expect(steering).toContain(piece);
     }
-    expect(open).toContain(SCHOLAR_RULES_STEERING.trim());
-    expect(done).toContain(SCHOLAR_RULES_STEERING.trim());
+    expect(steering).toContain(SCHOLAR_RULES_STEERING.trim());
+    expect(steering).toContain(
+      "MUST BE TRUE ITEMS KEEP WORKING, before and after they send the app to their teacher.",
+    );
+    expect(steering).not.toContain("THEIR RULES NOW");
+    expect(steering).not.toContain("UNTIL THEY FINISH");
   });
 
   test("Play mode stays the one-line Play lead-in", () => {

@@ -6,7 +6,7 @@ import { describe, expect, test } from "vitest";
 // effects fire in the same commit and the wrong one winning silently discards
 // the scope a shared link named. Pin that ordering beside the component.
 const source = readFileSync(
-  new URL("./MathSkillsStudioShell.tsx", import.meta.url),
+  new URL("../../hooks/useStudioScholarScope.tsx", import.meta.url),
   "utf8",
 );
 

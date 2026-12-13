@@ -119,11 +119,8 @@ const scholarsStartFromLiteral = v.union(
   v.literal("starter"),
 );
 // App designer scholar edit policy (TRA-301); see schema.ts activities.editAccess.
-const editAccessLiteral = v.union(
-  v.literal("always"),
-  v.literal("never"),
-  v.literal("afterCompletion"),
-);
+// The LEGACY "afterCompletion" is stored on old rows but no writer accepts it.
+const editAccessLiteral = v.union(v.literal("always"), v.literal("never"));
 
 /**
  * The scholar edit policy steers the App designer only, so the internal
@@ -1503,7 +1500,7 @@ export const collateDeliverablesForActivity = staffQuery({
     //
     // Base `staff` (operations staff included) passes the unit lens but may
     // not read scholars' work: a cohort's submissions are the learning record.
-    // Empty rather than a throw, mirroring scholars.rosterPulse — with ONE
+    // Empty rather than a throw, mirroring scholars.practicedToday — with ONE
     // exception below: a curriculum:run holder's own runnable assignment.
     const activity = await ctx.db.get(args.activityId);
     if (!activity?.lessonId) return [];

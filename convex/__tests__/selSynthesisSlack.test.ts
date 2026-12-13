@@ -145,7 +145,7 @@ const LEHUA: SelSlackScholar = {
 type RichNode = { type: string; text?: string; style?: unknown; elements?: RichNode[] };
 
 describe("selSynthesisSlackSummary", () => {
-  test("is a short overview naming who has strengths, watch items and a quiet week", () => {
+  test("is a short overview: title, counts, the quiet week, and a pointer to the thread", () => {
     const { text, blocks } = selSynthesisSlackSummary({
       groupNames: ["Seals"],
       weekEndingLabel: "Thu, Oct 29",
@@ -154,19 +154,21 @@ describe("selSynthesisSlackSummary", () => {
     expect(text.split("\n")).toEqual([
       ":seedling: *SEL write-ups — Seals · week ending Thu, Oct 29*",
       "3 scholars: 2 with write-ups, 1 quiet.",
-      "*Strengths:* <https://example.com/teacher/scholars/hoku|Hoku Makani>",
-      "*Watch:* <https://example.com/teacher/scholars/hoku|Hoku Makani>, <https://example.com/teacher/scholars/kai|Kai &amp; Co>",
       "*Quiet week:* <https://example.com/teacher/scholars/lehua|Lehua Torres>",
       "_Each write-up is in the thread, strengths first ↓_",
     ]);
-    // The write-ups themselves live in the thread, not here.
+    // The write-ups themselves live in the thread, not here — and so do the
+    // names of scholars with one: no Strengths/Watch lists repeating the roster.
     expect(text).not.toContain("tide pool");
+    expect(text).not.toContain("Strengths:");
+    expect(text).not.toContain("Watch:");
+    expect(text).not.toContain("Hoku Makani");
     // The pointer to the thread is an aside: the grey context line. The
-    // counts and names stay full size.
+    // counts and quiet names stay full size.
     expect(blocks).toEqual([
       {
         type: "section",
-        text: { type: "mrkdwn", text: text.split("\n").slice(0, 5).join("\n") },
+        text: { type: "mrkdwn", text: text.split("\n").slice(0, 3).join("\n") },
       },
       {
         type: "context",

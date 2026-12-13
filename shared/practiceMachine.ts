@@ -150,6 +150,10 @@ export type PracticeCommand =
       id: CommandId;
       inputKey: string;
       forceFresh: boolean;
+      /** The trigger attempts of the openers the scholar left on this mount
+       *  (`run.declinedOpenerIds`): the server offers none of them again.
+       *  Absent when there are none. */
+      declinedOpenerIds?: readonly string[];
     }
   /** Durable. Routed through the outbox barrier so it can never overtake an
    *  older queued answer; idempotent server-side via `clientEventId`. */
@@ -202,8 +206,17 @@ export type PracticeCommand =
       expectedItemId: string | null;
     }
   /** Replayable host transition. It opens the coach, then keeps this lifecycle
-   * queue entry pending until `coachEscalated` is durable. */
-  | { kind: "launchCoach"; id: CommandId; domain: CommandDomain; triggerAttemptId: string }
+   * queue entry pending until `coachEscalated` is durable. For a persistent
+   * opener (`entry`) the host records `coachEscalated` FIRST and only then
+   * opens the chat: the server applies the opener's framing only once that
+   * write exists. */
+  | {
+      kind: "launchCoach";
+      id: CommandId;
+      domain: CommandDomain;
+      triggerAttemptId: string;
+      entry?: "persistent";
+    }
   /** Durable, but with NO durable client-side intent: after a reload this
    *  relies on the server's idempotent `complete` plus a re-derived terminal
    *  state. Deliberately in-process retry only. */
@@ -223,7 +236,7 @@ export type PracticeCommand =
    *  a haptic that missed its moment must not fire on relaunch. */
   | { kind: "haptic"; id: CommandId; style: "success" | "warning" }
   | { kind: "scrollToEnd"; id: CommandId }
-  | { kind: "openHandoff"; id: CommandId; entryMode: "ladder" | "spiral" }
+  | { kind: "openHandoff"; id: CommandId; entryMode: "ladder" | "spiral" | "persistent" }
   /** Rehearse only: a staff member drives the drill with an injected grader and
    *  the machine emits NO durable command at all. */
   | { kind: "gradeLocally"; id: CommandId; entry: OutboxAnswer }
@@ -405,6 +418,13 @@ export type BreakerState = {
    *  and cannot say which run the episode owns; the host passes the key it is
    *  serving. Only a settled breaker reads it (see `run:inputsChanged`). */
   runKey?: string | null;
+  /** "persistent": the next-sitting opener (`practiceSession.opener`), not the
+   *  three-miss step-in. Absent on every step-in, whose behaviour is unchanged. */
+  entry?: "persistent";
+  /** Opener only: the request for its fresh problem THREW (network, timeout),
+   *  as opposed to the server replying that there is none. The card offers
+   *  Try again (`ui:retryBreakerLifecycle` re-sends it) and Keep practicing. */
+  freshFailed?: boolean;
 };
 
 export type RunState = {
@@ -436,7 +456,19 @@ export type RunState = {
    *  bare key comparison cannot: the freeze must survive an input-key change,
    *  not just dedupe an unchanged one. */
   allMapping: boolean;
+  /** The trigger attempts of the openers the scholar left on this mount
+   *  ("Keep practicing", or Continue past a fresh answer still waiting to be
+   *  saved). Every run load sends them, whatever its domain or day, so the
+   *  server never offers one of them again here even when its stop never
+   *  landed; it may still offer a different opener. Newest last, at most
+   *  `MAX_DECLINED_OPENERS`. A run switch or a normal close (the server marks
+   *  that opener done) adds nothing. */
+  declinedOpenerIds?: readonly string[];
 };
+
+/** How many declined openers a mount remembers. A sitting declines one or
+ *  two; the cap only bounds the load argument. */
+export const MAX_DECLINED_OPENERS = 8;
 
 export type PracticeState = {
   mode: RunMode;
@@ -617,6 +649,15 @@ export type PracticeEvent =
   | { type: "ui:breakerCoach" }
   | { type: "ui:breakerRepairCompleted" }
   | { type: "ui:breakerClose" }
+  /** Opener only: "Keep practicing" after the fresh problem. Drops the opener
+   *  and reloads the run (the skill now rests for the sitting). */
+  | { type: "ui:breakerContinue" }
+  /** Opener only: the scholar leaves it ("Keep practicing" beside a step that
+   *  could not be saved). Leaving the screen records the same stop from the
+   *  host's unmount cleanup; a run switch records none. Records
+   *  `stopped` when the opener had started (so it does not reopen on every
+   *  load), then drops it and reloads the run. Nothing is sent before start. */
+  | { type: "ui:breakerStop" }
   | { type: "ui:retryBreakerLifecycle" }
   // ── the server answering a command ──
   | { type: "server:submitSucceeded"; id: CommandId; result: GradeResult }
@@ -634,6 +675,8 @@ export type PracticeEvent =
       rungKind: "completion" | "reveal";
     }
   | { type: "server:hintUnavailable"; id: CommandId }
+  /** The fresh-problem request threw (network, timeout); not a reply. */
+  | { type: "server:breakerFreshFailed"; id: CommandId }
   | { type: "server:breakerFreshServed"; id: CommandId; itemId: string }
   | { type: "server:breakerFreshUnavailable"; id: CommandId }
   | { type: "server:breakerEasyServed"; id: CommandId; itemId: string }
@@ -665,6 +708,7 @@ export type PracticeEvent =
         freshItemId: string | null;
         easyItemId: string | null;
         confirmedLifecycle?: readonly BreakerLifecycleOperation[];
+        entry?: "persistent";
       };
       /** The run input key the host is serving this episode on. */
       inputKey?: string;
@@ -701,6 +745,10 @@ export type PracticeEvent =
       dayKey: string;
       allMapping?: boolean;
       tuneupId?: string | null;
+      /** The run's persistent-skill opener (`practiceSession.opener`). Carried
+       *  on the load itself, so a load that is no longer current installs
+       *  nothing: the id check below drops it and its opener together. */
+      opener?: PersistentOpenerEpisode;
     }
   | { type: "run:loadFailed"; id: CommandId }
   // ── rehearsal's local grade, fed back through the SAME reducer path as a
@@ -976,7 +1024,9 @@ function breakerCommands(
   // head until its `coach_escalated` evidence is durable.
   if (
     next.flow.stage === "repair" &&
-    next.flow.repair === "unavailable" &&
+    (next.flow.repair === "unavailable" ||
+      // The opener always runs the tutor, after its rung as well.
+      (next.entry === "persistent" && next.flow.repair === "done")) &&
     next.recoveryAvailable &&
     !next.easyRequested
   ) {
@@ -1001,6 +1051,7 @@ function breakerCommands(
               id,
               domain,
               triggerAttemptId: next.triggerAttemptId,
+              ...(next.entry ? { entry: next.entry } : {}),
             }
           : {
               kind: "recordBreakerLifecycle",
@@ -1066,6 +1117,7 @@ function breakerCommands(
     next.recoveryAvailable &&
     breakerFreshReconstructable(next.flow) &&
     state.lane !== "handoff" &&
+    !next.freshFailed &&
     !next.easyRequested &&
     !hasEmitted(next, breakerCommandId(next.triggerAttemptId, "easy"))
   ) {
@@ -1085,7 +1137,13 @@ function breakerCommands(
     next.flow.stage === "close" &&
     next.flow.fresh?.correct === false &&
     next.flow.easy === undefined;
-  if (next.flow.stage === "close" && next.triggerItemId && !awaitingEasyFinish) {
+  // The opener has no legacy outcome row: it raised no stuck alert.
+  if (
+    next.flow.stage === "close" &&
+    next.triggerItemId &&
+    !awaitingEasyFinish &&
+    next.entry !== "persistent"
+  ) {
     emit("outcome", (id) => ({
       kind: "recordBreakerOutcome",
       id,
@@ -1135,6 +1193,160 @@ function advanceFlow(
     ...state,
     breaker: { ...state.breaker, flow: advanceBreakerFlow(state.breaker.flow, event) },
   };
+}
+
+/** The opener's lifecycle exists server-side (or its first write is in
+ *  flight): a write was sent or confirmed. Nothing queued-but-unsent counts. */
+function openerStarted(breaker: BreakerState): boolean {
+  return (
+    breaker.lifecycle.confirmed.length > 0 ||
+    breaker.lifecycle.pending.some(({ status }) => status !== "queued")
+  );
+}
+
+/**
+ * Whether a breaker card must offer its recovery (Try again, and Keep
+ * practicing on an opener): a lifecycle write that could not be saved, or an
+ * opener's fresh-problem request that threw. Both hosts render from this.
+ */
+export function breakerRecoveryNeeded(state: PracticeState): boolean {
+  return (
+    state.breaker?.lifecycle.pending[0]?.status === "recoverable" ||
+    state.breaker?.freshFailed === true
+  );
+}
+
+/**
+ * An opener between its tutor chat and its fresh problem (the request in
+ * flight, or failed): its card stays on screen, never the trigger item behind
+ * it. Both hosts route this to the breaker card.
+ */
+export function openerAwaitingFresh(state: PracticeState): boolean {
+  return (
+    state.breaker?.entry === "persistent" &&
+    state.breaker.flow.stage === "coach" &&
+    state.lane !== "handoff"
+  );
+}
+
+/**
+ * The trigger attempt to record `stopped` on when the scholar leaves a
+ * persistent opener now, or null: only an opener that has started and whose
+ * fresh problem has not been graded. Hosts call this from their unmount
+ * cleanup (the reducer cannot run after the screen is gone); `ui:breakerStop`
+ * uses it in-process.
+ */
+export function persistentOpenerStopTarget(state: PracticeState): string | null {
+  const breaker = state.breaker;
+  if (
+    !breaker ||
+    breaker.entry !== "persistent" ||
+    breaker.flow.fresh !== undefined ||
+    // Its fresh problem is answered (graded, or saved offline and not yet
+    // graded) or the close is up: a stop now would land before a queued
+    // answer drains and turn that answer's grade away.
+    breaker.flow.stage === "close" ||
+    (breaker.freshItemId !== null &&
+      state.item.itemId === breaker.freshItemId &&
+      state.item.hasRecorded) ||
+    !openerStarted(breaker)
+  ) {
+    return null;
+  }
+  return breaker.triggerAttemptId;
+}
+
+/** The episode a `practiceSession.opener` carries, as both hosts receive it. */
+export type PersistentOpenerEpisode = {
+  entry: "persistent";
+  triggerAttemptId: string;
+  triggerItemId?: string;
+  triggerNodeKey: string;
+  domain: string;
+  missStreak: number;
+  flow: BreakerFlow;
+  repairStepIndex?: number;
+  freshItemId?: string;
+  easyItemId?: string;
+  confirmedLifecycle?: readonly BreakerLifecycleOperation[];
+};
+
+/**
+ * The `hydrate:breaker` event for a persistent opener. Both hosts dispatch it
+ * right after the `run:loaded` that installed the opener's trigger item as the
+ * run's only item, so the opener owns the screen from its first frame.
+ */
+export function openerHydrationEvent(
+  episode: PersistentOpenerEpisode,
+  inputKey: string,
+): Extract<PracticeEvent, { type: "hydrate:breaker" }> {
+  return {
+    type: "hydrate:breaker",
+    inputKey,
+    episode: {
+      triggerAttemptId: String(episode.triggerAttemptId),
+      recoveryAvailable: true,
+      triggerItemId: episode.triggerItemId ?? null,
+      triggerNodeKey: episode.triggerNodeKey,
+      domain: episode.domain,
+      missStreak: episode.missStreak,
+      flow: episode.flow,
+      repairStepIndex: episode.repairStepIndex ?? null,
+      freshItemId: episode.freshItemId ?? null,
+      easyItemId: episode.easyItemId ?? null,
+      ...(episode.confirmedLifecycle
+        ? { confirmedLifecycle: episode.confirmedLifecycle }
+        : {}),
+      entry: "persistent",
+    },
+  };
+}
+
+/** Drop a persistent opener, recording `stopped` first when asked and when it
+ *  had started, and load the run it was standing in front of. `decline`: the
+ *  scholar left it, so this mount's loads exclude it (`declinedOpenerIds`):
+ *  the stop may never land, or there may be no lifecycle row for it to land
+ *  on, and the server would otherwise offer the same opener again. */
+function leaveOpener(
+  state: PracticeState,
+  stop: boolean,
+  decline: boolean,
+): Transition {
+  const commands: PracticeCommand[] = [];
+  const target = stop ? persistentOpenerStopTarget(state) : null;
+  if (target && allowDurable(state)) {
+    commands.push({
+      kind: "recordBreakerLifecycle",
+      id: breakerCommandId(target, "stopped"),
+      domain: breakerDomain(target),
+      triggerAttemptId: target,
+      operation: "stopped",
+    });
+  }
+  const cleared: PracticeState = {
+    ...state,
+    breaker: null,
+    lane: state.lane === "handoff" ? null : state.lane,
+    run: {
+      ...state.run,
+      pendingLoad: null,
+      failedInputKey: null,
+      ...(decline && state.breaker
+        ? {
+            declinedOpenerIds: [
+              ...(state.run.declinedOpenerIds ?? []).filter(
+                (id) => id !== state.breaker!.triggerAttemptId,
+              ),
+              state.breaker.triggerAttemptId,
+            ].slice(-MAX_DECLINED_OPENERS),
+          }
+        : {}),
+    },
+  };
+  const inputKey = state.breaker?.runKey ?? state.run.inputKey;
+  if (!inputKey) return { state: cleared, commands };
+  const loaded = requestRunLoad(cleared, inputKey, true);
+  return { state: loaded.state, commands: [...commands, ...loaded.commands] };
 }
 
 /** The resume position: the index of the first un-recorded item. */
@@ -1196,6 +1408,7 @@ function requestRunLoad(
 ): Transition {
   if (state.run.pendingLoad) return none(state);
   const { id, seq } = ephemeral(state);
+  const declined = state.run.declinedOpenerIds ?? [];
   return {
     state: {
       ...state,
@@ -1206,7 +1419,15 @@ function requestRunLoad(
         failedInputKey: null,
       },
     },
-    commands: [{ kind: "loadRun", id, inputKey, forceFresh }],
+    commands: [
+      {
+        kind: "loadRun",
+        id,
+        inputKey,
+        forceFresh,
+        ...(declined.length > 0 ? { declinedOpenerIds: declined } : {}),
+      },
+    ],
   };
 }
 
@@ -1308,6 +1529,12 @@ export function practiceReduce(
     // ── the scholar answers ──────────────────────────────────────────────
     case "ui:submit": {
       if (state.terminal) return none(state);
+      // An opener's only answerable item is its fresh problem: the trigger
+      // item behind its card (or behind a fresh request still in flight) is
+      // never answered as an ordinary attempt.
+      if (state.breaker?.entry === "persistent" && state.breaker.flow.stage !== "fresh") {
+        return none(state);
+      }
       // One in-flight submit per item. The old code needed `busy` AND
       // `submitInFlightRef` for this; the phase says it once.
       if (
@@ -1580,6 +1807,9 @@ export function practiceReduce(
           answeredCount: state.run.answeredCount + (state.item.hasRecorded ? 0 : 1),
         },
       };
+      // An opener's one-item run is never a resume position: restoring it
+      // would bring its fresh problem back as an ordinary run.
+      if (state.breaker?.entry === "persistent") return none(next);
       const saved = saveResume(next);
       return { state: saved.state, commands: [saved.command] };
     }
@@ -1993,18 +2223,44 @@ export function practiceReduce(
       });
     }
 
+    case "server:breakerFreshFailed": {
+      if (!state.breaker) return none(state);
+      const freshId = breakerCommandId(state.breaker.triggerAttemptId, "fresh");
+      if (event.id !== freshId || !isAwaiting(state, event.id)) return none(state);
+      // The step-in keeps its old path: no fresh item, a warm close.
+      if (state.breaker.entry !== "persistent") {
+        return practiceReduce(state, { type: "server:breakerFreshUnavailable", id: event.id });
+      }
+      // The opener: the same recovery card as a failed lifecycle write (Try
+      // again re-sends the request; Keep practicing leaves). Leaving here
+      // used to reload into the same opener's chat, in a loop.
+      return none({
+        ...state,
+        breaker: {
+          ...state.breaker,
+          freshFailed: true,
+          emitted: state.breaker.emitted.filter((id) => id !== freshId),
+        },
+      });
+    }
+
     case "server:breakerFreshUnavailable": {
       if (!state.breaker) return none(state);
       if (event.id !== breakerCommandId(state.breaker.triggerAttemptId, "fresh")) {
         return none(state);
       }
       if (!isAwaiting(state, event.id)) return none(state);
+      // An opener with no fresh problem has already been stopped by the
+      // server (`unavailable`): go straight on into the day's practice.
+      if (state.breaker.entry === "persistent") return leaveOpener(state, false, false);
       // No same-node item to serve: end warmly rather than inventing one.
       return withBreakerCommands(advanceFlow(state, { type: "closed" }), []);
     }
 
     case "ui:breakerEasyFinish": {
       if (!state.breaker || !allowDurable(state)) return none(state);
+      // The opener has no easy way out (the server refuses it too).
+      if (state.breaker.entry === "persistent") return none(state);
       const active: PracticeState = { ...state, lane: null };
       if (!state.breaker.recoveryAvailable) {
         const requested = advanceFlow(active, { type: "easyRequested" });
@@ -2159,6 +2415,23 @@ export function practiceReduce(
       }
       return withBreakerCommands(advanceFlow(state, { type: "closed" }), []);
 
+    case "ui:breakerContinue":
+      if (
+        state.breaker?.entry !== "persistent" ||
+        state.breaker.flow.stage !== "close"
+      ) {
+        return none(state);
+      }
+      // A normal close: the server already marks that opener done. Unless the
+      // fresh answer is still waiting in the outbox: until it drains, the
+      // server holds the opener in progress and would serve it again (at its
+      // fresh step, the same pinned problem) to the run load that follows.
+      return leaveOpener(state, false, state.breaker.flow.fresh === undefined);
+
+    case "ui:breakerStop":
+      if (state.breaker?.entry !== "persistent") return none(state);
+      return leaveOpener(state, true, true);
+
     case "server:lifecycleRecorded": {
       if (!state.breaker) return none(state);
       const confirmed = confirmLifecycleHead(state.breaker, event.id);
@@ -2179,6 +2452,12 @@ export function practiceReduce(
 
     case "ui:retryBreakerLifecycle": {
       if (!state.breaker) return none(state);
+      if (state.breaker.freshFailed) {
+        return withBreakerCommands(
+          { ...state, breaker: { ...state.breaker, freshFailed: false } },
+          [],
+        );
+      }
       const [head, ...tail] = state.breaker.lifecycle.pending;
       if (!head || head.status !== "recoverable") return none(state);
       return withBreakerCommands(
@@ -2297,10 +2576,25 @@ export function practiceReduce(
       if (episode.flow.fresh && episode.flow.stage === "close" && episode.easyItemId) {
         return none(state);
       }
+      const opener = episode.entry === "persistent";
+      // An opener restored on its worked step with no step to show (the
+      // server found no reveal of it) asks for the step again, exactly as a
+      // live opener does; with none to give, it goes on to the tutor. A card
+      // with the step's sentence and nothing under it is a dead end.
+      const refetchStep =
+        opener &&
+        episode.triggerItemId !== null &&
+        episode.repairStepIndex === null &&
+        episode.flow.stage === "repair" &&
+        episode.flow.repair === "open";
+      // An opener restored inside its tutor chat (`coach_escalated` recorded,
+      // no fresh problem yet) reopens that chat: for an opener the tutor is
+      // the point, so a reload must not skip it for the fresh problem.
+      const reopenChat = opener && episode.flow.stage === "coach";
       let next: PracticeState = {
         ...state,
         terminal: false,
-        lane: null,
+        lane: reopenChat ? "handoff" : null,
         hint: freshHint(),
         run: { ...state.run, pendingLoad: null },
         breaker: {
@@ -2310,7 +2604,7 @@ export function practiceReduce(
           missStreak: episode.missStreak,
           triggerNodeKey: episode.triggerNodeKey,
           domain: episode.domain,
-          flow: episode.flow,
+          flow: refetchStep ? { ...episode.flow, repair: "opening" } : episode.flow,
           freshItemId: episode.freshItemId,
           easyItemId: episode.easyItemId,
           repairStepIndex: episode.repairStepIndex,
@@ -2321,6 +2615,7 @@ export function practiceReduce(
           easyRequested: false,
           emitted: [],
           runKey: event.inputKey ?? state.run.inputKey,
+          ...(episode.entry ? { entry: episode.entry } : {}),
         },
       };
       const commands: PracticeCommand[] = [];
@@ -2350,6 +2645,11 @@ export function practiceReduce(
           source: "breakerRestore",
         });
       }
+      if (reopenChat) {
+        const { id, seq } = ephemeral(next);
+        next = { ...next, seq };
+        commands.push({ kind: "openHandoff", id, entryMode: "persistent" });
+      }
       return withBreakerCommands(next, commands);
     }
 
@@ -2365,6 +2665,9 @@ export function practiceReduce(
 
     case "hydrate:noBreakerForRun": {
       if (!state.breaker) return none(state);
+      // `activeBreakerEpisode` never reports an opener (it is not a step-in),
+      // so its null is no evidence about one: the opener stays.
+      if (state.breaker.entry === "persistent") return none(state);
       // An episode this mount just FINISHED stops being reported the moment
       // the server records the result (a correct fresh answer or a graded /
       // unavailable easy finish makes it terminal), so the host sends this
@@ -2396,6 +2699,31 @@ export function practiceReduce(
     }
 
     case "run:inputsChanged": {
+      // An opener belongs to the run it was served on, so another run drops
+      // it from the screen. It records nothing: run inputs also change with
+      // no step by the scholar (a teacher's standing pin or excluded strands,
+      // a math plan, the started-domains list), and a stop ends the opener
+      // for good. Left unfinished, it comes back on the next run load that
+      // can carry it. Leaving the practice screen still records `stopped`.
+      if (
+        state.breaker?.entry === "persistent" &&
+        (state.breaker.runKey ?? state.run.inputKey) !== event.inputKey
+      ) {
+        const left = leaveOpener(state, false, false);
+        const cleared: PracticeState = {
+          ...left.state,
+          run: { ...left.state.run, pendingLoad: null },
+          seq: left.state.seq,
+        };
+        const step = practiceReduce(cleared, event);
+        return {
+          state: step.state,
+          commands: [
+            ...left.commands.filter((command) => command.kind !== "loadRun"),
+            ...step.commands,
+          ],
+        };
+      }
       // A hydrated breaker owns the screen and refuses to start a run
       // underneath itself — that is what keeps a relaunch mid-repair from
       // re-serving the interrupted playlist. Moving to a run the episode does
@@ -2468,7 +2796,7 @@ export function practiceReduce(
     case "run:loaded": {
       const pending = state.run.pendingLoad;
       if (!pending || pending.id !== event.id) return none(state);
-      return none({
+      const loaded: PracticeState = {
         ...state,
         breaker: null,
         lane: null,
@@ -2490,7 +2818,12 @@ export function practiceReduce(
         },
         item: freshItem(event.itemId),
         hint: freshHint(),
-      });
+      };
+      // The opener owns the screen from its first frame: its trigger item is
+      // the whole run. Installed only here, behind the id check above.
+      return event.opener
+        ? practiceReduce(loaded, openerHydrationEvent(event.opener, pending.inputKey))
+        : none(loaded);
     }
 
     case "run:loadFailed":

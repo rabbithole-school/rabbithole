@@ -15,8 +15,10 @@ const ROOT = path.resolve(__dirname, "../..");
 const ALLOWED_MOUNTS = {
   "app/HomeLanding.tsx": "PublicAnalytics", // inside the signed-out branch only
   "app/math-worksheets/layout.tsx": "NoAccountAnalytics", // no providers; skips a browser holding a sign-in
+  "app/math-art/layout.tsx": "NoAccountAnalytics", // the same, for the art room's pieces
   "app/waitlist/layout.tsx": "SignedOutAnalytics",
   "app/davidson/page.tsx": "SignedOutAnalytics",
+  "app/families/page.tsx": "SignedOutAnalytics",
 };
 
 describe("public analytics boundary", () => {
@@ -34,7 +36,7 @@ describe("public analytics boundary", () => {
       mounts[f] = readFileSync(path.join(ROOT, f), "utf8").match(new RegExp(pattern))![1];
     }
     // The public Foundation copy leaves some of these pages out (the Davidson
-    // page is private), so compare only the allowed pages present in this tree.
+    // and families pages are private), so compare only the allowed pages present in this tree.
     const allowedHere = Object.fromEntries(
       Object.entries(ALLOWED_MOUNTS).filter(([f]) => existsSync(path.join(ROOT, f))),
     );
@@ -64,10 +66,10 @@ describe("analyticsMeasurementId", () => {
 
 describe("isPublicAnalyticsPath", () => {
   it("counts the public pages and nothing in the app", () => {
-    for (const p of ["/", "/math-worksheets", "/math-worksheets/adding-fractions", "/waitlist", "/davidson"]) {
+    for (const p of ["/", "/math-worksheets", "/math-worksheets/adding-fractions", "/math-art", "/math-art/game-of-life", "/waitlist", "/davidson", "/families"]) {
       expect(isPublicAnalyticsPath(p), p).toBe(true);
     }
-    for (const p of ["/scholar", "/teacher", "/parent", "/admin", "/school", "/how-it-works", "/math-worksheets-x", "/waitlisted"]) {
+    for (const p of ["/scholar", "/teacher", "/parent", "/admin", "/school", "/how-it-works", "/math-worksheets-x", "/math-artist", "/waitlisted"]) {
       expect(isPublicAnalyticsPath(p), p).toBe(false);
     }
   });

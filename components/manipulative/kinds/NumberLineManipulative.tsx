@@ -23,14 +23,11 @@ import {
   initialNumberLine,
   multipleTrackLandings,
   normalizeNumberLineValue,
+  numberLineMovementSummary,
   numberLineSolved,
 } from "@/lib/manipulative/logic";
 
 const SCALE = 10;
-
-function formatValue(value: number): string {
-  return String(Number(value.toFixed(3)));
-}
 
 export function NumberLineManipulative(props: KindProps<NumberLineSpec>) {
   return props.spec.orientation === "vertical" ? (
@@ -57,10 +54,7 @@ function HorizontalNumberLine({ spec, onSolvedChange, onStateChange }: KindProps
   const value = normalizeNumberLineValue(spec, fromInternal(knob.point[0]));
   const distance = Math.abs(value - spec.start);
   const hasMoved = distance > 1e-9;
-  const direction = value < spec.start ? "left" : "right";
-  const movementSummary = hasMoved
-    ? `Started at ${formatValue(spec.start)}. Moved ${formatValue(distance)} ${direction}. Now at ${formatValue(value)}.`
-    : `Start at ${formatValue(spec.start)}. Drag the dot left or right.`;
+  const movementSummary = numberLineMovementSummary(spec, value);
 
   useEffect(() => {
     onSolvedChange(numberLineSolved(spec, { value }));

@@ -232,7 +232,7 @@ describe("knowledgeState", () => {
     });
   });
 
-  test("subjectRollup summarizes strands and groups recurring errors per node", async () => {
+  test("subjectRollup summarizes strands and observer highlights", async () => {
     const t = convexTest(schema, modules);
     const { teacherId, scholarId } = await seedAccessContext(t);
     const sessionId = await seedSession(t, scholarId);
@@ -342,35 +342,6 @@ describe("knowledgeState", () => {
         studentInitiated: true,
         isSuperseded: false,
       });
-
-      for (let i = 0; i < 3; i++) {
-        await ctx.db.insert("practiceErrorEvents", {
-          scholarId,
-          nodeKey: "regrouping",
-          domain: DOMAIN,
-          pattern: "DROPPED_CARRY",
-          itemId: `regroup-${i}`,
-          createdAt: now - i * DAY_MS,
-        });
-      }
-      for (let i = 0; i < 2; i++) {
-        await ctx.db.insert("practiceErrorEvents", {
-          scholarId,
-          nodeKey: "multiplication_facts",
-          domain: DOMAIN,
-          pattern: "DROPPED_CARRY",
-          itemId: `multiply-${i}`,
-          createdAt: now - i * DAY_MS,
-        });
-      }
-      await ctx.db.insert("practiceErrorEvents", {
-        scholarId,
-        nodeKey: "multiplication_facts",
-        domain: DOMAIN,
-        pattern: "DROPPED_CARRY",
-        itemId: "multiply-stale",
-        createdAt: now - 15 * DAY_MS,
-      });
     });
 
     const asTeacher = await withUser(t, teacherId);
@@ -397,14 +368,6 @@ describe("knowledgeState", () => {
       dueCount: 0,
       confirmingCount: 1,
     });
-    expect(result.openMisconceptions).toHaveLength(1);
-    expect(result.openMisconceptions[0]).toMatchObject({
-      nodeKey: "regrouping",
-      skillLabel: "Regrouping",
-      pattern: "DROPPED_CARRY",
-      count14d: 3,
-    });
-    expect(result.openMisconceptions[0].phrasing).toContain("carry");
     expect(result.observerHighlights).toEqual([
       {
         conceptLabel: "Fast addition facts",

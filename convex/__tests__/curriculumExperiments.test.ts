@@ -27,7 +27,7 @@ import {
   seedTestInstitution,
 } from "./institutionTestHelpers";
 import type { ActivityKind } from "../../lib/activityKinds";
-import { describeMisconception } from "../lib/curriculumSimShared";
+import { DEFAULT_CAST, describeMisconception } from "../lib/curriculumSimShared";
 
 const modules = (
   import.meta as ImportMeta & {
@@ -1504,5 +1504,72 @@ describe("misconception-scripted cast (adoptable #5)", () => {
     const buggyText = describeMisconception("DROPPED_CARRY");
     expect(scripted!.firstTurnPrompt).not.toContain(buggyText);
     expect(scripted!.laterPrompt).not.toContain(buggyText);
+  });
+
+  test("the kid-only backstory and grade reach the KID but never the TUTOR prompt", async () => {
+    const t = convexTest(schema, modules);
+    const teacher = await seedUser(t, "teacher");
+    const { activityId } = await seedUnitWithActivity(t, teacher);
+    const asTeacher = await withUser(t, teacher);
+
+    const { experimentId } = await asTeacher.mutation(
+      api.curriculumExperiments.start,
+      { activityId },
+    );
+    const { cast } = await t.query(
+      internal.curriculumExperiments.assemblePromptsForVariant,
+      { experimentId, systemPrompt: null },
+    );
+
+    expect(cast.map((c) => c.name)).toEqual(DEFAULT_CAST.map((m) => m.name));
+    for (const member of cast) {
+      const source = DEFAULT_CAST.find((m) => m.name === member.name)!;
+      expect(member.grade).toBe(source.grade);
+      expect(member.backstory).toBe(source.backstory);
+      // The tutor gets the short dossier, as before a first session.
+      expect(member.laterPrompt).toContain(source.dossier);
+      expect(member.firstTurnPrompt).not.toContain(source.backstory!);
+      expect(member.laterPrompt).not.toContain(source.backstory!);
+    }
+  });
+
+  test("a rebuilt default cast reaches a teacher whose copies predate it, without touching the old rows", async () => {
+    const t = convexTest(schema, modules);
+    const teacher = await seedUser(t, "teacher");
+    const { activityId } = await seedUnitWithActivity(t, teacher);
+    // A copy of Pip from before the rebuild: same name, old content.
+    const stale = await t.run((ctx) =>
+      ctx.db.insert("syntheticScholarProfiles", {
+        ownerId: teacher,
+        name: "Pip",
+        readingLevel: "Grade 2",
+        archetype: "eager-but-easily-confused",
+        dossier: "7 years old. Loves to start things.",
+        traits: ["gives up quickly when confused"],
+      }),
+    );
+    const asTeacher = await withUser(t, teacher);
+
+    const { experimentId } = await asTeacher.mutation(
+      api.curriculumExperiments.start,
+      { activityId },
+    );
+    const exp = await t.run((ctx) => ctx.db.get(experimentId));
+    expect(exp!.config.castProfileIds).not.toContain(stale);
+    const pip = await t.run((ctx) => ctx.db.get(exp!.config.castProfileIds[0]));
+    expect(pip?.name).toBe("Pip");
+    expect(pip?.backstory).toBe(DEFAULT_CAST[0].backstory);
+    // The old row stays, so earlier experiments still resolve the kid they ran.
+    expect(await t.run((ctx) => ctx.db.get(stale))).not.toBeNull();
+
+    // And a second kickoff reuses the fresh rows rather than adding more.
+    await asTeacher.mutation(api.curriculumExperiments.start, { activityId });
+    const profiles = await t.run((ctx) =>
+      ctx.db
+        .query("syntheticScholarProfiles")
+        .withIndex("by_owner", (q) => q.eq("ownerId", teacher))
+        .collect(),
+    );
+    expect(profiles.length).toBe(DEFAULT_CAST.length + 1);
   });
 });

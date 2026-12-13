@@ -64,19 +64,14 @@ const ALERT_SEVERITY = v.union(
 
 export type AlertSeverity = "critical" | "warning" | "info";
 
-// A practice struggle may be productive struggle, not a warning. Keep warning
-// severity for routing, but use a value-neutral glyph for this kind alone.
+// A few kinds get their own glyph instead of the severity glyph.
 const ALERT_KIND_EMOJI: Readonly<Record<string, string>> = {
-  practice_stuck: "🧗",
   // Asking to stop is a feeling, not a failure. A severity glyph (⚠️) would
   // read as "this scholar is a problem"; this one reads as "this was hard".
   chat_overwhelm: "😫",
-  // An app build drifting from its brief is a steering moment, not a failure.
-  app_off_track: "🧭",
-  // The same steer for any activity that has a mission (TRA-519 B3).
-  off_mission: "🧭",
-  // Stuck in an app activity with no app: the product stopped them.
-  app_stuck: "🧩",
+  // The observer's one page about the work: an adult needs to come over
+  // (convex/comeOverAlert.ts). A raised hand, not a severity.
+  come_over: "🙋",
   // The BunnyPad link viewer kept a scholar on the page (reportBlockedLink).
   link_blocked: "🔗",
 };
@@ -120,7 +115,11 @@ export interface RaiseAlertArgs {
   // per-institution digests): the institution to route to. Ignored for
   // "platform". When both this and scholarId are set, this takes precedence.
   institutionId?: Id<"institutions">;
-  practiceTriggerAttemptId?: Id<"practiceAttempts">;
+  // false: record the alert (the scholar's record keeps it) and post nothing,
+  // for an alert another message already covers. The come-over page quiets
+  // chat_stuck / chat_overwhelm from the same observer pass this way, so a
+  // teacher gets one message (convex/comeOverAlert.ts).
+  postToSlack?: boolean;
 }
 
 // ─── Internal channel helpers ──────────────────────────────────────────────
@@ -239,12 +238,7 @@ export async function raiseAlert(
         .collect();
       const since = Date.now() - (args.dedupWindowMs ?? DEDUP_WINDOW_MS);
       const duplicate = recent.find((a) => a.createdAt >= since);
-      if (duplicate) {
-        return duplicate.practiceTriggerAttemptId ===
-          args.practiceTriggerAttemptId
-          ? duplicate._id
-          : undefined;
-      }
+      if (duplicate) return duplicate._id;
     }
 
     const createdAt = Date.now();
@@ -257,11 +251,11 @@ export async function raiseAlert(
       scholarId: args.scholarId,
       sessionId: args.sessionId,
       deepLink: args.deepLink,
-      practiceTriggerAttemptId: args.practiceTriggerAttemptId,
       dedupKey: args.dedupKey,
       status: "open",
       createdAt,
     });
+    if (args.postToSlack === false) return alertId;
 
     const emoji = alertEmoji(args.kind, args.severity);
     const lines = [`${emoji} **${args.title}**`, args.body];
@@ -333,13 +327,6 @@ export const recordSlackDelivery = internalMutation({
      slackChannelId: args.channelId,
      slackMessageTs: args.messageTs,
     });
-    if (alert.practiceTriggerAttemptId) {
-     await ctx.scheduler.runAfter(
-       0,
-       internal.practiceStuckAlert.postOutcome,
-       { triggerAttemptId: alert.practiceTriggerAttemptId },
-     );
-    }
     return true;
   },
 });
@@ -410,6 +397,8 @@ export const threadBinding = internalQuery({
     args,
   ): Promise<{
     kind: string;
+    /** Tells a practice come-over page from a chat one (`isPracticeComeOver`). */
+    dedupKey: string | null;
     title: string;
     scholarName: string | null;
     session:
@@ -434,6 +423,7 @@ export const threadBinding = internalQuery({
       : null;
     return {
       kind: alert.kind,
+      dedupKey: alert.dedupKey ?? null,
       title: alert.title,
       scholarName: scholar?.name ?? scholar?.username ?? null,
       session: !session
@@ -478,6 +468,7 @@ export const raise = internalMutation({
     dedupKey: v.optional(v.string()),
     dedupWindowMs: v.optional(v.number()),
     institutionId: v.optional(v.id("institutions")),
+    postToSlack: v.optional(v.boolean()),
   },
   handler: async (ctx, args) => raiseAlert(ctx, args),
 });
@@ -786,6 +777,8 @@ export const SCHOLAR_RECORD_ALERT_KINDS: readonly string[] = [
   "chat_stuck",
   "chat_overwhelm",
   "scholar_feedback",
+  // The three-miss practice note, retired 2026-12-10: no new rows, but the
+  // record keeps showing the old ones.
   "practice_stuck",
   "practice_not_yet_taught",
   "seed_spawn",

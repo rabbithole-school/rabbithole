@@ -1,3 +1,23 @@
+/**
+ * End-of-day Slack posts for each group-linked channel (cron 2:05 pm HST on
+ * weekdays). Each post goes out only when it has something to show:
+ *
+ *   - "Today's builds": each scholar's newest build screenshot of the day, on
+ *     a day at least one scholar in the channel's groups built something.
+ *   - "Screen time this week", on Fridays: the class's BunnyPad week, with
+ *     charts in its thread (eodScreenTimeCharts.ts).
+ *
+ * A day with neither posts nothing and leaves no `eodCheckins` row (a day
+ * whose builds could not be read keeps a row, so it can try again). The two
+ * posts go out independently: one failing never holds back the other, and a
+ * retry sends only the part still missing. The generated summary and its
+ * questions were retired on 2026-12-03 (Andy's decision board, card
+ * "reader-1").
+ *
+ * The builds post, or on a Friday without one the roundup, is the thread the
+ * hourly activity updates reply in (slackNotifications.flushActivityUpdates);
+ * a day without one drops them.
+ */
 import { v } from "convex/values";
 import {
   internalAction,
@@ -11,72 +31,46 @@ import {
   deliveryId,
   deliveryMetadata,
   EOD_MESSAGE_EVENT_TYPE,
-  hasAnyActivity,
   checkinDateLabel,
   checkinDayKey,
   checkinDayStartMs,
-  compareOverdueHomework,
   isCheckinWeekend,
-  mergeCheckinQuestions,
-  parentMessageText,
-  renderMechanicalFallback,
   renderWeekScreenTime,
+  schoolSplitMinutes,
   withLastWeek,
-  renderThreadMessage,
   sanitizeEodSlackText,
-  threadMessageParts,
-  buildSnapshotBlocks,
+  buildsPostBlocks,
+  buildsPostText,
   renderBuildSnapshotPost,
   type EodBuildSnapshot,
   type EodBuildSnapshotPost,
-  type EodChannelInput,
-  type EodOverdueHomework,
-  type EodScheduledActivity,
-  type EodScholarDay,
   type EodWeekScreenTime,
-  rankEodSignals,
 } from "./lib/eodCheckin";
-import {
-  assignmentPath,
-  scholarPath,
-  scholarSlug,
-  sessionPath,
-  siteUrl,
-  withBase,
-} from "./lib/channels";
+import { sessionPath, siteUrl, withBase } from "./lib/channels";
 import { effectiveInstitutionTimeZone } from "./lib/institutionTime";
 import {
-  escapeSlackText,
   fetchConversationHistory,
-  fetchConversationReplies,
   messageWithDeliveryMetadata,
   postMessage,
   uploadFileToSlack,
   type SlackMessage,
 } from "./lib/slackApi";
-import { greyLineMessage } from "./lib/slackGreyLine";
 import { suspendedInstitutionIds } from "./lib/access";
 import { scholarInstitutionId as resolveScholarInstitutionId } from "./lib/scholarEnrollment";
-import { teacherCanMarkCompleteForGroup } from "./lib/activityCompletionCore";
-import { readSchedule } from "./lib/scheduleStore";
-import { ONBOARDING_UNIT_SLUG } from "./onboardingData";
-import { unstartedAssignedRowSurface } from "./scholarPlate";
 import {
   dayKeyForTimezone,
-  dueStatus,
+  dayStartForDayKey,
   shiftDayKey,
   weekdayForDayKey,
 } from "../shared/institutionDay";
 import { readScholarDayUsage, type ScholarUsageScope } from "./deviceActivity";
 import { primaryInstitutionId } from "./lib/primaryInstitution";
+import { countsInStaffRoundup } from "./lib/enrollmentStanding";
 import { sniffImageMime } from "./lib/imageBytes";
 import { sumScholarWeeks } from "../shared/screenTimeWeek";
 import { nextOpenSchoolDayKeys } from "./lib/schoolDays";
-import { isTestAccount } from "./lib/testAccounts";
 
 const LIST_LIMIT = 20;
-const READ_LIMIT = 100;
-const SNIPPET_CHARS = 240;
 // Andy's 2026-08-03 ruling: an unfinalized claim is reclaimable after 2 hours.
 const CHECKIN_CLAIM_STALE_MS = 2 * 60 * 60 * 1000;
 const RETRY_SWEEP_LIMIT = 20;
@@ -87,8 +81,8 @@ const RETRY_BASE_MS = 5 * 60 * 1000;
 // try waits that long first, and five tries cover ten seconds.
 const BUILD_POST_ATTEMPTS = 5;
 const BUILD_POST_WAIT_MS = 2_000;
-// The whole pictures step gets this long before the summary goes without it,
-// so a stalled upload can't hold up the check-in.
+// The whole builds step gets this long. Past it the post is retried on a
+// later sweep, so one stalled upload can't hold up the other channels.
 const BUILD_DELIVERY_BUDGET_MS = 45_000;
 
 function retryDelayMs(attempt: number, retryAfterMs?: number): number {
@@ -96,37 +90,14 @@ function retryDelayMs(attempt: number, retryAfterMs?: number): number {
   return Math.max(backoff, retryAfterMs ?? 0);
 }
 
-function snippet(value: string): string {
-  const compact = value.replace(/\s+/g, " ").trim();
-  return compact.length <= SNIPPET_CHARS
-    ? compact
-    : `${compact.slice(0, SNIPPET_CHARS - 1)}…`;
-}
-
-function analysisNote(analysis: Doc<"analyses">): string | null {
-  const parts: string[] = [];
-  if (analysis.summary) parts.push(snippet(analysis.summary));
-  if (analysis.learningIndicators?.length) {
-    parts.push(`Learning: ${analysis.learningIndicators.join(", ")}`);
-  }
-  if (analysis.concernFlags?.length) {
-    parts.push(`Concern flags: ${analysis.concernFlags.join(", ")}`);
-  }
-  if (analysis.suggestedIntervention) {
-    parts.push(`Suggested next step: ${snippet(analysis.suggestedIntervention)}`);
-  }
-  return parts.length > 0 ? snippet(parts.join(" | ")) : null;
-}
-
 // The Workshop screenshots an app after every build change, for the builder
 // model's own render check (`messages.renderCheck`). The newest of those taken
 // today is what a scholar's app looked like when they last changed it, so the
-// check-in posts it. A builder turn spans several assistant rows and play
+// builds post shows it. A builder turn spans several assistant rows and play
 // replies add more, so each session is read back a long way, under one budget
 // for the channel. A build followed by more than 80 assistant rows in the
-// same session goes unpictured; that costs a picture, never the summary. A
-// turn that began just before midnight still counts when its screenshot was
-// taken after.
+// same session goes unpictured. A turn that began just before midnight still
+// counts when its screenshot was taken after.
 const BUILD_SNAPSHOT_SESSION_SCAN_LIMIT = 80;
 const BUILD_SNAPSHOT_CHANNEL_SCAN_BUDGET = 2_000;
 const BUILD_TURN_LEAD_MS = 15 * 60 * 1000;
@@ -187,9 +158,9 @@ export function buildSessionPostable(
 }
 
 /**
- * Each scholar's newest build screenshot of the day, read apart from
- * `collectChannelDay` so a day heavy enough to hit a read limit here costs
- * only the pictures, never the check-in.
+ * Each scholar's newest build screenshot of the day. An empty list means
+ * nobody in the channel's groups built anything, and the day gets no builds
+ * post.
  */
 export const collectBuildSnapshots = internalQuery({
   args: {
@@ -284,7 +255,7 @@ export const postableBuildSnapshots = internalQuery({
 export const linkedGroups = internalQuery({
   args: {},
   handler: async (ctx) => {
-    // Suspended institutions get NO autonomous EOD check-in post — this is the
+    // Suspended institutions get NO autonomous end-of-day post — this is the
     // one scheduled, school-facing job that enumerates a school's groups without
     // any scholar action to trigger it, so it needs an explicit skip. (Reactive
     // background work — observer runs, Slack notifications, digest generation —
@@ -321,8 +292,8 @@ export const institutionTimeZone = internalQuery({
  * Friday, 1 the week before. Test accounts are left out. Null unless the
  * check-in day is a Friday.
  *
- * Its own query, apart from `collectChannelDay`: a week of heartbeats is tens
- * of thousands of rows, and the check-in itself must never fail on them.
+ * Its own query, apart from the builds read: a week of heartbeats is tens of
+ * thousands of rows, and a failure here must cost only the screen-time post.
  */
 export const collectWeekScreenTime = internalQuery({
   args: {
@@ -334,10 +305,7 @@ export const collectWeekScreenTime = internalQuery({
     ctx,
     { groupIds, dayStartMs, weeksBack },
   ): Promise<EodWeekScreenTime | null> => {
-    const { institutionId, scholarIds: roster } = await channelRoster(
-      ctx,
-      groupIds,
-    );
+    const { institutionId, scholarIds } = await channelRoster(ctx, groupIds);
     if (!institutionId) return null;
     const institution = await ctx.db.get(institutionId);
     const timeZone = effectiveInstitutionTimeZone(institution?.timeZone);
@@ -346,7 +314,6 @@ export const collectWeekScreenTime = internalQuery({
     if (weekdayForDayKey(fridayKey) !== 5) return null;
     const endDayKey = shiftDayKey(fridayKey, -7 * weeksBack);
     const startDayKey = shiftDayKey(endDayKey, -6);
-    const scholarIds = roster.filter((scholarId) => !isTestAccount(scholarId));
     const rows = await readScholarDayUsage(
       ctx,
       await cohortUsageScope(ctx, institutionId, scholarIds),
@@ -359,15 +326,24 @@ export const collectWeekScreenTime = internalQuery({
         maxCalendarDays: 6,
       })
     ).filter((key) => key <= endDayKey).length;
-    const totalsById = new Map(
-      sumScholarWeeks(rows).map((week) => [week.scholarId, week.totals]),
+    const weekById = new Map(
+      sumScholarWeeks(rows).map((week) => [week.scholarId, week]),
     );
+    // The bell schedule decides which minutes fall in school hours; on a day
+    // the scholar was marked absent, those minutes were spent outside school.
+    // An appointment or early-release day keeps the bell-schedule split: the
+    // scholar may have been at school for part of it.
+    const absentDayKeysById = new Map<string, Set<string>>();
     const scholars = [];
     for (const scholarId of scholarIds) {
       const scholar = await ctx.db.get(scholarId);
       if (!scholar) continue;
-      const totals = totalsById.get(scholarId);
-      const outsideSchoolMinutes = totals?.outsideSchool.measuredMinutes ?? 0;
+      const week = weekById.get(scholarId);
+      const totals = week?.totals;
+      const split = schoolSplitMinutes(
+        week?.days ?? [],
+        absentDayKeysById.get(String(scholarId)) ?? new Set(),
+      );
       const builderMinutes = totals?.builder.onScreenMinutes ?? 0;
       const buildingMinutes = Math.min(
         totals?.builder.activeMinutes ?? 0,
@@ -380,11 +356,8 @@ export const collectWeekScreenTime = internalQuery({
           siteUrl(),
           `/school/screen-time?scholar=${scholarId}&end=${endDayKey}`,
         ),
-        inSchoolMinutes: Math.max(
-          0,
-          (totals?.measuredMinutes ?? 0) - outsideSchoolMinutes,
-        ),
-        outsideSchoolMinutes,
+        inSchoolMinutes: split.inSchoolMinutes,
+        outsideSchoolMinutes: split.outsideSchoolMinutes,
         buildingMinutes,
         playingMinutes: builderMinutes - buildingMinutes,
       });
@@ -415,7 +388,7 @@ async function cohortUsageScope(
   };
 }
 
-/** A Friday check-in's class, for its screen-time charts; null otherwise. */
+/** A Friday's class, for its screen-time charts; null otherwise. */
 async function chartCohort(ctx: QueryCtx, checkinId: Id<"eodCheckins">) {
   const checkin = await ctx.db.get(checkinId);
   if (!checkin || checkin.dayStartMs === undefined) return null;
@@ -433,7 +406,7 @@ async function chartCohort(ctx: QueryCtx, checkinId: Id<"eodCheckins">) {
     timeZone,
     endDayKey,
     tenantGroups,
-    scholarIds: scholarIds.filter((scholarId) => !isTestAccount(scholarId)),
+    scholarIds,
   };
 }
 
@@ -503,8 +476,11 @@ export const screenTimeChartDay = internalQuery({
 });
 
 /**
- * The scholars a channel's check-in may talk about: the groups whose every
- * scholar belongs to the group's school, all from one school, deduplicated.
+ * The scholars a channel's end-of-day posts may show: the groups whose every
+ * scholar belongs to the group's school, all from one school, deduplicated,
+ * keeping only the scholars a staff roundup may name (`countsInStaffRoundup`:
+ * enrolled, not withdrawn, not the test account). Builds and screen time both
+ * read their roster here, so the rule holds for each.
  */
 async function channelRoster(
   ctx: QueryCtx,
@@ -538,507 +514,19 @@ async function channelRoster(
   const tenantGroups = groups.filter(
     (group) => group.institutionId === institutionId,
   );
-  const scholarIds = Array.from(
+  const memberIds = Array.from(
     new Map(
       tenantGroups
         .flatMap((group) => group.scholarIds)
         .map((scholarId) => [String(scholarId), scholarId]),
     ).values(),
   );
+  const members = await Promise.all(memberIds.map((id) => ctx.db.get(id)));
+  const scholarIds = memberIds.filter((_, index) =>
+    countsInStaffRoundup(members[index]),
+  );
   return { tenantGroups, institutionId, scholarIds };
 }
-
-export const collectChannelDay = internalQuery({
-  args: {
-    groupIds: v.array(v.id("scholarGroups")),
-    dayStartMs: v.number(),
-    nowMs: v.number(),
-  },
-  handler: async (
-    ctx,
-    args,
-  ): Promise<Omit<EodChannelInput, "dateLabel">> => {
-    const { tenantGroups, institutionId, scholarIds } = await channelRoster(
-      ctx,
-      args.groupIds,
-    );
-
-    const unitTitleCache = new Map<string, string | null>();
-    const activityTitleCache = new Map<string, string>();
-    const activityTitle = async (
-      activityId: Id<"activities">,
-    ): Promise<string> => {
-      const key = String(activityId);
-      const cached = activityTitleCache.get(key);
-      if (cached !== undefined) return cached;
-      const activity = await ctx.db.get(activityId);
-      const title = activity?.title ?? "Untitled activity";
-      activityTitleCache.set(key, title);
-      return title;
-    };
-
-    const completionsByScholar = new Map<
-      string,
-      Array<Doc<"activityCompletions">>
-    >();
-    const scholarNameById = new Map<string, string>();
-    const scholarPronounsById = new Map<string, string | null>();
-    const scholarUrlById = new Map<string, string>();
-    const scholars: EodScholarDay[] = [];
-    for (const scholarId of scholarIds) {
-      const scholar = await ctx.db.get(scholarId);
-      if (!scholar) continue;
-
-      const sessions = await ctx.db
-        .query("sessions")
-        .withIndex("by_user_last_message", (q) =>
-          q
-            .eq("userId", scholarId)
-            .gte("lastMessageAt", args.dayStartMs),
-        )
-        .order("desc")
-        .take(LIST_LIMIT);
-      const sessionRows: EodScholarDay["sessions"] = [];
-      const analysesNotes: string[] = [];
-      for (const session of sessions) {
-        let unitTitle: string | null = null;
-        if (session.unitId) {
-          const key = String(session.unitId);
-          if (unitTitleCache.has(key)) {
-            unitTitle = unitTitleCache.get(key) ?? null;
-          } else {
-            const unit = await ctx.db.get(session.unitId);
-            unitTitle = unit?.title ?? null;
-            unitTitleCache.set(key, unitTitle);
-          }
-        }
-        sessionRows.push({ title: session.title, unitTitle });
-
-        if (analysesNotes.length < LIST_LIMIT) {
-          const analyses = await ctx.db
-            .query("analyses")
-            .withIndex("by_session", (q) => q.eq("sessionId", session._id))
-            .order("desc")
-            .take(READ_LIMIT);
-          for (const analysis of analyses) {
-            if (
-              analysis._creationTime < args.dayStartMs ||
-              analysis._creationTime > args.nowMs
-            ) {
-              continue;
-            }
-            const note = analysisNote(analysis);
-            if (note) analysesNotes.push(note);
-            if (analysesNotes.length === LIST_LIMIT) break;
-          }
-        }
-      }
-
-      // by_scholar_completedAt exists for exactly this daily-recap read —
-      // range-scan the day instead of hoping today's rows are among the
-      // newest-by-creation.
-      const completionRows = (
-        await ctx.db
-          .query("activityCompletions")
-          .withIndex("by_scholar_completedAt", (q) =>
-            q.eq("scholarId", scholarId).gte("completedAt", args.dayStartMs),
-          )
-          .order("desc")
-          .take(READ_LIMIT)
-      )
-        .filter((row) => row.completedAt <= args.nowMs)
-        .slice(0, LIST_LIMIT);
-      completionsByScholar.set(String(scholarId), completionRows);
-      const completions = await Promise.all(
-        completionRows.map(async (row) => ({
-          activityTitle: await activityTitle(row.activityId),
-        })),
-      );
-
-      const deliverables = (
-        await ctx.db
-          .query("deliverables")
-          .withIndex("by_scholar", (q) => q.eq("scholarId", scholarId))
-          .order("desc")
-          .take(READ_LIMIT)
-      )
-        .filter(
-          (row) =>
-            row.submittedAt >= args.dayStartMs &&
-            row.submittedAt <= args.nowMs,
-        )
-        .slice(0, LIST_LIMIT);
-
-      // `practiceAttempts` / `practiceDistinctSkills` are COUNTS the teacher
-      // reads as facts, not a display list, so they have to span the whole day
-      // window. Paging `by_scholar` newest-first and then truncating to
-      // LIST_LIMIT reported exactly "20 attempts" for every scholar who did
-      // more, and derived the distinct-skill spread from only those newest 20
-      // (2026-09-01: six scholars whose real counts were 24-116 all rendered as
-      // 20, which also inverted which scholar had ranged across the most
-      // skills). Range-scan the day on `by_scholar_createdAt` instead — the same
-      // bounded read `practiceDigest.ts` uses — so the window, not a page size,
-      // decides what is counted. Rows without `createdAt` fall outside the
-      // range, exactly as the old null check intended.
-      const practice = (
-        await ctx.db
-          .query("practiceAttempts")
-          .withIndex("by_scholar_createdAt", (q) =>
-            q
-              .eq("scholarId", scholarId)
-              .gte("createdAt", args.dayStartMs)
-              .lte("createdAt", args.nowMs),
-          )
-          .collect()
-      ).filter((row) => row.retry !== true);
-
-      const observations = (
-        await ctx.db
-          .query("observations")
-          .withIndex("by_scholar", (q) => q.eq("scholarId", scholarId))
-          .order("desc")
-          .take(READ_LIMIT)
-      )
-        .filter(
-          (row) =>
-            row._creationTime >= args.dayStartMs &&
-            row._creationTime <= args.nowMs &&
-            row.category === undefined &&
-            row.type !== "note",
-        )
-        .slice(0, LIST_LIMIT)
-        .map((row) => ({ kind: row.type, text: snippet(row.note) }));
-
-      const signalCandidates = (
-        await ctx.db
-          .query("sessionSignals")
-          .withIndex("by_scholar", (q) => q.eq("scholarId", scholarId))
-          .order("desc")
-          .take(READ_LIMIT)
-      )
-        .filter(
-          (signal) =>
-            signal._creationTime >= args.dayStartMs &&
-            signal._creationTime <= args.nowMs,
-        )
-        .map(async (signal) => {
-          const session = await ctx.db.get(signal.sessionId);
-          if (!session || String(session.userId) !== String(scholarId)) {
-            return null;
-          }
-          return {
-            signalType: signal.signalType,
-            description: snippet(signal.description),
-            intensity: signal.intensity,
-            pcmDimension: signal.pcmDimension,
-            sessionUrl: withBase(
-              siteUrl(),
-              sessionPath(session._id, scholarId),
-            ),
-            createdAt: signal._creationTime,
-          };
-        });
-      const signals = rankEodSignals(
-        (await Promise.all(signalCandidates)).filter(
-          (candidate): candidate is NonNullable<typeof candidate> =>
-            candidate !== null,
-        ),
-      );
-
-      const name = scholar.name?.trim() || scholar.username || "Scholar";
-      const scholarUrl = withBase(
-        siteUrl(),
-        scholarPath(scholarSlug(scholar.username, scholar._id)),
-      );
-      const pronouns = scholar.pronouns ?? null;
-      scholarNameById.set(String(scholarId), name);
-      scholarPronounsById.set(String(scholarId), pronouns);
-      scholarUrlById.set(String(scholarId), scholarUrl);
-      scholars.push({
-        name,
-        pronouns,
-        scholarUrl,
-        sessions: sessionRows,
-        completions,
-        deliverables: deliverables.length,
-        practiceAttempts: practice.length,
-        practiceDistinctSkills: new Set(practice.map((row) => row.nodeKey))
-          .size,
-        observations,
-        analysesNotes: analysesNotes.slice(0, LIST_LIMIT),
-        signals,
-      });
-    }
-
-    const scholarIdSet = new Set(scholarIds.map(String));
-    const scheduled: EodScheduledActivity[] = [];
-    const assignments = (await ctx.db.query("assignments").collect()).filter(
-      (assignment) => assignment.archivedAt == null,
-    );
-    const keyMoments: EodChannelInput["keyMoments"] = [];
-    const seenMomentKeys = new Set<string>();
-    const momentSessionCache = new Map<string, Doc<"sessions"> | null>();
-    for (const assignment of assignments) {
-      if (
-        !assignment.scholarIds.some((scholarId) =>
-          scholarIdSet.has(String(scholarId)),
-        )
-      ) {
-        continue;
-      }
-      const digest = await ctx.db
-        .query("classDigests")
-        .withIndex("by_assignment_scope", (q) =>
-          q.eq("assignmentId", assignment._id).eq("scope", "cohort"),
-        )
-        .order("desc")
-        .first();
-      if (
-        !digest ||
-        (digest.status !== "ready" &&
-          !(digest.status === "pending" && digest.moments?.length)) ||
-        digest.generatedAt == null ||
-        digest.generatedAt < args.dayStartMs ||
-        digest.generatedAt > args.nowMs
-      ) {
-        continue;
-      }
-      for (const moment of digest.moments ?? []) {
-        const scholarKey = String(moment.scholarId);
-        if (!scholarIdSet.has(scholarKey) || !moment.sessionId) continue;
-
-        const sessionKey = String(moment.sessionId);
-        if (!momentSessionCache.has(sessionKey)) {
-          momentSessionCache.set(
-            sessionKey,
-            await ctx.db.get(moment.sessionId),
-          );
-        }
-        const session = momentSessionCache.get(sessionKey);
-        if (!session || String(session.userId) !== scholarKey) continue;
-        const lastActivityAt = session.lastMessageAt ?? session._creationTime;
-        if (
-          lastActivityAt < args.dayStartMs ||
-          lastActivityAt > args.nowMs
-        ) {
-          continue;
-        }
-        const sessionUrl = withBase(
-          siteUrl(),
-          sessionPath(session._id, moment.scholarId),
-        );
-
-        const headline = snippet(moment.headline);
-        const detail = snippet(moment.detail);
-        const momentKey = `${scholarKey}\u0000${headline}\u0000${detail}`;
-        if (seenMomentKeys.has(momentKey)) continue;
-        const scholarName = scholarNameById.get(scholarKey);
-        const scholarUrl = scholarUrlById.get(scholarKey);
-        if (!scholarName || !scholarUrl) continue;
-
-        seenMomentKeys.add(momentKey);
-        keyMoments.push({
-          kind: moment.kind,
-          scholarName,
-          pronouns: scholarPronounsById.get(scholarKey) ?? null,
-          scholarUrl,
-          sessionUrl,
-          headline,
-          detail,
-        });
-        if (keyMoments.length === LIST_LIMIT) break;
-      }
-      if (keyMoments.length === LIST_LIMIT) break;
-    }
-
-    for (const assignment of assignments) {
-      const assignmentScholars = assignment.scholarIds.filter((scholarId) =>
-        scholarIdSet.has(String(scholarId)),
-      );
-      if (assignmentScholars.length === 0) continue;
-
-      for (const entry of await readSchedule(ctx, assignment)) {
-        // `setAt` is when the entry actually went LIVE to scholars; a
-        // planned-only entry (`startsAt` set, `setAt` absent) was never on
-        // anyone's plate, so asking about its "missing completion" would be
-        // asking about work that was never assigned.
-        const liveAt = entry.setAt;
-        if (
-          liveAt == null ||
-          liveAt < args.dayStartMs ||
-          liveAt > args.nowMs
-        ) {
-          continue;
-        }
-        const targetedIds =
-          entry.scholarIds && entry.scholarIds.length > 0
-            ? new Set(entry.scholarIds.map(String))
-            : null;
-        const relevantScholars = assignmentScholars.filter(
-          (scholarId) => !targetedIds || targetedIds.has(String(scholarId)),
-        );
-        if (relevantScholars.length === 0) continue;
-
-        const doneScholarNames: string[] = [];
-        const missingScholarNames: string[] = [];
-        for (const scholarId of relevantScholars) {
-          const name =
-            scholarNameById.get(String(scholarId)) ?? "Unknown scholar";
-          const done = (
-            completionsByScholar.get(String(scholarId)) ?? []
-          ).some(
-            (completion) =>
-              String(completion.activityId) === String(entry.activityId),
-          );
-          (done ? doneScholarNames : missingScholarNames).push(name);
-        }
-        const matchingGroupNames = tenantGroups
-          .filter((group) =>
-            group.scholarIds.some((scholarId) =>
-              relevantScholars.some(
-                (relevantId) => String(relevantId) === String(scholarId),
-              ),
-            ),
-          )
-          .map((group) => group.name);
-        scheduled.push({
-          activityTitle: await activityTitle(entry.activityId),
-          scheduledForGroup:
-            matchingGroupNames.join(", ") ||
-            tenantGroups.map((g) => g.name).join(", "),
-          doneScholarNames,
-          missingScholarNames,
-        });
-        if (scheduled.length === LIST_LIMIT) break;
-      }
-      if (scheduled.length === LIST_LIMIT) break;
-    }
-
-    // ── Past-due homework still open on scholars' Home ────────────────────
-    // Asks only about rows the scholar's Home actually shows, using the
-    // plate's own definitions: pushed live (`setAt`), aimed at this scholar
-    // (`entry.scholarIds`), not ended (`endsAt`), not onboarding, a surface
-    // the plate renders (`unstartedAssignedRowSurface` — no shareBack, no
-    // unreadable offline homework), and overdue by the same `dueStatus` the
-    // Home's due chip reads. The teacher's own `dueAt` is the only line — no
-    // invented staleness threshold — so undated homework (open-ended by
-    // design) never appears. Completion is assignment-scoped, as the plate
-    // reads it. And it only asks what the write side can act on
-    // (`teacherCanMarkCompleteForGroup`).
-    const institution = institutionId ? await ctx.db.get(institutionId) : null;
-    const timeZone = effectiveInstitutionTimeZone(institution?.timeZone);
-    const onboardingUnitId = (
-      await ctx.db
-        .query("units")
-        .withIndex("by_slug", (q) => q.eq("slug", ONBOARDING_UNIT_SLUG))
-        .first()
-    )?._id;
-    const teacherNameCache = new Map<string, string | null>();
-    const overdueByKey = new Map<string, EodOverdueHomework>();
-    for (const assignment of assignments) {
-      if (
-        onboardingUnitId !== undefined &&
-        String(assignment.unitId ?? "") === String(onboardingUnitId)
-      ) {
-        continue;
-      }
-      const assignmentScholars = assignment.scholarIds.filter((scholarId) =>
-        scholarNameById.has(String(scholarId)),
-      );
-      if (assignmentScholars.length === 0) continue;
-      const schedule = await readSchedule(ctx, assignment);
-      for (const entry of schedule) {
-        const due =
-          entry.mode === "homework"
-            ? dueStatus(entry.dueAt, args.nowMs, timeZone)
-            : null;
-        if (
-          due?.status !== "overdue" ||
-          entry.dueAt == null ||
-          entry.setAt == null ||
-          (entry.endsAt != null && entry.endsAt <= args.nowMs) ||
-          // Went live today → already asked about under "Scheduled activities".
-          (entry.setAt >= args.dayStartMs && entry.setAt <= args.nowMs)
-        ) {
-          continue;
-        }
-        const activity = await ctx.db.get(entry.activityId);
-        if (
-          !activity ||
-          !teacherCanMarkCompleteForGroup(assignment, activity, schedule) ||
-          // The iPad Home (web + game rows on) is the scholar's Home.
-          !(await unstartedAssignedRowSurface(ctx, activity, entry.mode, true))
-        ) {
-          continue;
-        }
-        const targetedIds =
-          entry.scholarIds && entry.scholarIds.length > 0
-            ? new Set(entry.scholarIds.map(String))
-            : null;
-        const incomplete: EodOverdueHomework["incompleteScholars"] = [];
-        for (const scholarId of assignmentScholars) {
-          if (targetedIds && !targetedIds.has(String(scholarId))) continue;
-          const done = await ctx.db
-            .query("activityCompletions")
-            .withIndex("by_scholar_assignment", (q) =>
-              q.eq("scholarId", scholarId).eq("assignmentId", assignment._id),
-            )
-            .filter((q) => q.eq(q.field("activityId"), entry.activityId))
-            .first();
-          if (done) continue;
-          incomplete.push({
-            name: scholarNameById.get(String(scholarId)) ?? "Scholar",
-            assignmentUrl: withBase(siteUrl(), assignmentPath(assignment._id)),
-          });
-        }
-        if (incomplete.length === 0) continue;
-        const teacherKey = String(assignment.teacherId);
-        if (!teacherNameCache.has(teacherKey)) {
-          const teacher = await ctx.db.get(assignment.teacherId);
-          teacherNameCache.set(teacherKey, teacher?.name ?? null);
-        }
-        const key = `${teacherKey}\u0000${activity.title.trim()}`;
-        const existing = overdueByKey.get(key);
-        if (existing) {
-          if (entry.dueAt < existing.earliestDueAt) {
-            existing.earliestDueAt = entry.dueAt;
-            existing.duePhrase = due.phrase;
-          }
-          existing.incompleteScholars.push(...incomplete);
-        } else {
-          overdueByKey.set(key, {
-            activityTitle: activity.title,
-            teacherName: teacherNameCache.get(teacherKey) ?? null,
-            earliestDueAt: entry.dueAt,
-            duePhrase: due.phrase,
-            incompleteScholars: incomplete,
-          });
-        }
-      }
-    }
-    const overdueHomework = [...overdueByKey.values()]
-      .sort(compareOverdueHomework)
-      .slice(0, LIST_LIMIT);
-
-    const groupIdSet = new Set(tenantGroups.map((group) => String(group._id)));
-    const queuedDigestRows = (
-      await ctx.db
-        .query("slackNotificationQueue")
-        .withIndex("by_sent", (q) => q.eq("sent", false))
-        .collect()
-    ).filter((row) => groupIdSet.has(String(row.groupId)));
-
-    return {
-      groupNames: tenantGroups.map((group) => group.name),
-      scholars,
-      keyMoments,
-      scheduled,
-      overdueHomework,
-      queuedDigestIds: queuedDigestRows.map((row) => row._id),
-      queuedDigestLines: queuedDigestRows.map((row) => row.text),
-    };
-  },
-});
 
 export const claimCheckin = internalMutation({
   args: {
@@ -1053,11 +541,7 @@ export const claimCheckin = internalMutation({
   handler: async (
     ctx,
     args,
-  ): Promise<{
-    claimed: boolean;
-    checkinId?: Id<"eodCheckins">;
-    existingThreadTs?: string;
-  }> => {
+  ): Promise<{ claimed: boolean; checkinId?: Id<"eodCheckins"> }> => {
     const now = Date.now();
     if (!args.force) {
       const existingClaims = await ctx.db
@@ -1082,24 +566,13 @@ export const claimCheckin = internalMutation({
       ) {
         return { claimed: false };
       }
-      // Prefer a staged parent if unusual historical duplicate claims exist:
-      // reusing it is the only choice that cannot make a duplicate parent post.
-      const staleClaim =
-        existingClaims.find(
-          (claim) => claim.lifecycle === "parent_staged" && claim.threadTs,
-        ) ?? existingClaims[0];
+      const staleClaim = existingClaims[0];
       if (staleClaim) {
         await ctx.db.patch(staleClaim._id, {
           postedAt: now,
           retryAt: now + CHECKIN_CLAIM_STALE_MS,
         });
-        return {
-          claimed: true,
-          checkinId: staleClaim._id,
-          ...(staleClaim.lifecycle === "parent_staged" && staleClaim.threadTs
-            ? { existingThreadTs: staleClaim.threadTs }
-            : {}),
-        };
+        return { claimed: true, checkinId: staleClaim._id };
       }
     }
     const checkinId = await ctx.db.insert("eodCheckins", {
@@ -1120,22 +593,6 @@ export const claimCheckin = internalMutation({
   },
 });
 
-export const stageParentCheckin = internalMutation({
-  args: {
-    checkinId: v.id("eodCheckins"),
-    threadTs: v.string(),
-  },
-  handler: async (ctx, args) => {
-    const checkin = await ctx.db.get(args.checkinId);
-    if (!checkin) throw new Error("End-of-day check-in claim not found");
-    await ctx.db.patch(args.checkinId, {
-      threadTs: args.threadTs,
-      lifecycle: "reply_pending",
-      retryAt: Date.now() + CHECKIN_CLAIM_STALE_MS,
-    });
-  },
-});
-
 const buildSnapshotPostValidator = v.object({
   scholarId: v.id("users"),
   sessionId: v.id("sessions"),
@@ -1144,44 +601,49 @@ const buildSnapshotPostValidator = v.object({
   caption: v.string(),
 });
 
-export const prepareReply = internalMutation({
+/**
+ * Stores what the day will post, once, so a retry posts the same builds and
+ * the same screen-time text. A second call returns the stored values.
+ */
+export const prepareCheckin = internalMutation({
   args: {
     checkinId: v.id("eodCheckins"),
-    parentText: v.string(),
-    replyText: v.string(),
-    buildSnapshots: v.optional(v.array(buildSnapshotPostValidator)),
+    buildSnapshots: v.array(buildSnapshotPostValidator),
     weekScreenTimeText: v.optional(v.string()),
-    queuedDigestIds: v.array(v.id("slackNotificationQueue")),
   },
   handler: async (ctx, args) => {
     const checkin = await ctx.db.get(args.checkinId);
-    if (!checkin) throw new Error("End-of-day check-in claim not found");
-    if (checkin.replyText) {
+    if (!checkin) throw new Error("End-of-day post claim not found");
+    if (checkin.lifecycle === "reply_pending") {
       return {
-        parentText: checkin.parentText ?? args.parentText,
-        replyText: checkin.replyText,
         buildSnapshots: checkin.buildSnapshots,
         weekScreenTimeText: checkin.weekScreenTimeText,
       };
     }
     const buildSnapshots =
-      args.buildSnapshots && args.buildSnapshots.length > 0
-        ? args.buildSnapshots
-        : undefined;
+      args.buildSnapshots.length > 0 ? args.buildSnapshots : undefined;
     await ctx.db.patch(args.checkinId, {
-      parentText: args.parentText,
-      replyText: args.replyText,
       buildSnapshots,
       weekScreenTimeText: args.weekScreenTimeText,
-      initialQueueIds: args.queuedDigestIds,
       lifecycle: "reply_pending",
     });
-    return {
-      parentText: args.parentText,
-      replyText: args.replyText,
-      buildSnapshots,
-      weekScreenTimeText: args.weekScreenTimeText,
-    };
+    return { buildSnapshots, weekScreenTimeText: args.weekScreenTimeText };
+  },
+});
+
+/** Records the builds post as soon as it lands, so a retry never posts it twice. */
+export const stageBuildsPost = internalMutation({
+  args: {
+    checkinId: v.id("eodCheckins"),
+    threadTs: v.string(),
+  },
+  handler: async (ctx, args) => {
+    const checkin = await ctx.db.get(args.checkinId);
+    if (!checkin) throw new Error("End-of-day post claim not found");
+    await ctx.db.patch(args.checkinId, {
+      threadTs: args.threadTs,
+      retryAt: Date.now() + CHECKIN_CLAIM_STALE_MS,
+    });
   },
 });
 
@@ -1190,10 +652,14 @@ export const scheduleRetry = internalMutation({
     checkinId: v.id("eodCheckins"),
     error: v.string(),
     retryAfterMs: v.optional(v.number()),
+    // A post that landed while another part still waits (Friday's roundup
+    // while the builds retry). If the retries run out it stays the day's
+    // thread, so the hourly activity updates still have somewhere to go.
+    landedTs: v.optional(v.string()),
   },
   handler: async (ctx, args) => {
     const checkin = await ctx.db.get(args.checkinId);
-    if (!checkin) throw new Error("End-of-day check-in claim not found");
+    if (!checkin) throw new Error("End-of-day post claim not found");
     const retryAttempts = (checkin.retryAttempts ?? 0) + 1;
     if (retryAttempts >= MAX_RETRY_ATTEMPTS) {
       await ctx.db.patch(args.checkinId, {
@@ -1201,6 +667,9 @@ export const scheduleRetry = internalMutation({
         retryAttempts,
         retryAt: undefined,
         lastError: args.error,
+        ...(checkin.threadTs === undefined && args.landedTs !== undefined
+          ? { threadTs: args.landedTs }
+          : {}),
       });
       console.error(
         `[EodCheckin] ${checkin.channelId}/${checkin.dateKey} exhausted retries: ${args.error}`,
@@ -1219,7 +688,7 @@ export const cancelCheckin = internalMutation({
   args: { checkinId: v.id("eodCheckins"), reason: v.string() },
   handler: async (ctx, args) => {
     const checkin = await ctx.db.get(args.checkinId);
-    if (!checkin) throw new Error("End-of-day check-in claim not found");
+    if (!checkin) throw new Error("End-of-day post claim not found");
     await ctx.db.patch(args.checkinId, {
       lifecycle: "failed",
       retryAt: undefined,
@@ -1302,63 +771,56 @@ export const claimDueRetries = internalMutation({
   },
 });
 
+/**
+ * Marks the day delivered. `threadTs` is the day's first post (the builds, or
+ * on a Friday without builds the screen-time roundup): the thread the hourly
+ * activity updates reply in.
+ */
 export const finalizeCheckin = internalMutation({
   args: {
     checkinId: v.id("eodCheckins"),
-    threadTs: v.string(),
-    teacherId: v.id("users"),
-    channelId: v.string(),
+    threadTs: v.optional(v.string()),
   },
   handler: async (ctx, args) => {
     const checkin = await ctx.db.get(args.checkinId);
-    if (!checkin) throw new Error("End-of-day check-in claim not found");
+    if (!checkin) throw new Error("End-of-day post claim not found");
     await ctx.db.patch(args.checkinId, {
-      threadTs: args.threadTs,
+      ...(args.threadTs === undefined ? {} : { threadTs: args.threadTs }),
       lifecycle: "completed",
       retryAt: undefined,
       lastError: undefined,
     });
-
-    const existingThread = await ctx.db
-      .query("slackThreads")
-      .withIndex("by_channel_thread", (q) =>
-        q.eq("channelId", args.channelId).eq("threadTs", args.threadTs),
-      )
-      .unique();
-    if (existingThread) {
-      await ctx.db.patch(existingThread._id, { lastActivityAt: Date.now() });
-    } else {
-      await ctx.db.insert("slackThreads", {
-        channelId: args.channelId,
-        threadTs: args.threadTs,
-        startedByUserId: args.teacherId,
-        lastActivityAt: Date.now(),
-      });
-    }
-
-    if (checkin.initialQueueIds) {
-      for (const id of checkin.initialQueueIds) {
-        const row = await ctx.db.get(id);
-        if (row && !row.sent) {
-          await ctx.db.patch(id, { sent: true });
-        }
-      }
-    } else {
-      // Legacy retries predate the exact queue snapshot. Preserve their original
-      // finalization behavior rather than leaving already-rendered rows pending.
-      const groupIdSet = new Set(checkin.groupIds.map(String));
-      const queued = await ctx.db
-        .query("slackNotificationQueue")
-        .withIndex("by_sent", (q) => q.eq("sent", false))
-        .collect();
-      for (const row of queued) {
-        if (groupIdSet.has(String(row.groupId))) {
-          await ctx.db.patch(row._id, { sent: true });
-        }
-      }
-    }
   },
 });
+
+/**
+ * What a day posts: its builds, and on a Friday the screen-time roundup.
+ * `buildsReadError` is set when the builds could not be read at all, which is
+ * not the same as nobody building anything.
+ */
+type DayContent = {
+  buildSnapshots: EodBuildSnapshotPost[];
+  weekScreenTimeText?: string;
+  buildsReadError?: string;
+};
+
+function hasContent(content: DayContent): boolean {
+  return content.buildSnapshots.length > 0 || content.weekScreenTimeText !== undefined;
+}
+
+/**
+ * The builds could not be read and there is nothing else to post: the day
+ * tries again later instead of passing for a day without builds. A Friday
+ * roundup is not held for it; it posts, and that day's builds are lost.
+ */
+function buildsNeedReread(content: DayContent): boolean {
+  return content.buildsReadError !== undefined && !hasContent(content);
+}
+
+type BuildsResult =
+  | { kind: "posted"; ts: string }
+  | { kind: "nothing" }
+  | { kind: "retry"; error: string; retryAfterMs?: number };
 
 export const runDaily = internalAction({
   args: {
@@ -1386,13 +848,11 @@ export const runDaily = internalAction({
     let postedChannels = 0;
     let skippedChannels = 0;
 
-    // The day's build screenshots, chosen once when the reply is prepared.
-    // Best-effort: a failure here costs the pictures, never the check-in.
+    // A read that fails is logged and reported (see buildsNeedReread).
     const chooseBuildSnapshots = async (
       groupIds: Id<"scholarGroups">[],
-      dayStartMs: number | undefined,
-    ): Promise<EodBuildSnapshotPost[]> => {
-      if (dayStartMs === undefined) return [];
+      dayStartMs: number,
+    ): Promise<{ snapshots: EodBuildSnapshotPost[]; error?: string }> => {
       try {
         const snapshots = await ctx.runQuery(
           internal.eodCheckin.collectBuildSnapshots,
@@ -1402,143 +862,181 @@ export const runDaily = internalAction({
             nowMs: Math.min(dayStartMs + 24 * 60 * 60 * 1000 - 1, Date.now()),
           },
         );
-        return snapshots.map(renderBuildSnapshotPost);
+        return { snapshots: snapshots.map(renderBuildSnapshotPost) };
       } catch (error: unknown) {
-        console.warn(
-          `[EodCheckin] build screenshots unavailable (the check-in posts without them): ${
-            error instanceof Error ? error.message : String(error)
-          }`,
-        );
-        return [];
+        const message = error instanceof Error ? error.message : String(error);
+        console.warn(`[EodCheckin] build screenshots unavailable: ${message}`);
+        return { snapshots: [], error: message };
       }
     };
 
-    // Best-effort: the summary is the check-in, so builds that fail to post
-    // are logged and the summary still goes out. The screenshots go up as
-    // private files and post as ONE message of image blocks, which lands in
-    // order above the summary; shared files post whenever Slack gets to them,
-    // which was after the summary in a live probe (2026-11-09).
-    const postBuildSnapshots = async (
-      checkinId: Id<"eodCheckins">,
-      channel: string,
-      threadTs: string,
-      threadMessages: SlackMessage[],
-      deadline: number,
-    ): Promise<void> => {
+    // Fridays: the class's screen-time week. Each week is read on its own, so
+    // a read that fails or runs long costs only the roundup (or, for last
+    // week, only the comparison).
+    const fridayScreenTimeText = async (
+      groupIds: Id<"scholarGroups">[],
+      dayStartMs: number,
+    ): Promise<string | undefined> => {
+      let thisWeek: EodWeekScreenTime | null;
       try {
-        if (
-          messageWithDeliveryMetadata(
-            threadMessages,
-            EOD_MESSAGE_EVENT_TYPE,
-            deliveryId(checkinId, "builds"),
-          )
-        ) {
-          return;
-        }
-        // Re-checked now, since delivery can come hours after the choice.
-        const snapshots = await ctx.runQuery(
-          internal.eodCheckin.postableBuildSnapshots,
-          { checkinId },
-        );
-        const uploads = (
-          await Promise.all(
-            snapshots.map(async (post, index) => {
-              try {
-                const blob = await ctx.storage.get(post.storageId);
-                const bytes = blob ? new Uint8Array(await blob.arrayBuffer()) : null;
-                const mimeType = bytes ? sniffImageMime(bytes) : null;
-                if (
-                  !bytes ||
-                  (mimeType !== "image/png" && mimeType !== "image/jpeg")
-                ) {
-                  console.warn(
-                    `[EodCheckin] build image ${index} for ${checkinId} is missing or not a PNG/JPEG; skipping it`,
-                  );
-                  return null;
-                }
-                const uploaded = await uploadFileToSlack(token, {
-                  bytes,
-                  filename: `rabbithole-build-${index}.${mimeType === "image/png" ? "png" : "jpg"}`,
-                  mimeType,
-                  title: post.title,
-                });
-                if (uploaded.ok && uploaded.fileId) {
-                  return { fileId: uploaded.fileId, post };
-                }
-                console.warn(
-                  `[EodCheckin] build image ${index} for ${checkinId} did not upload; skipping it`,
-                );
-              } catch (error: unknown) {
-                console.warn(
-                  `[EodCheckin] build image ${index} for ${checkinId} failed: ${
-                    error instanceof Error ? error.message : String(error)
-                  }`,
-                );
-              }
-              return null;
-            }),
-          )
-        ).filter((upload) => upload !== null);
-        if (uploads.length === 0) return;
-        let error: string | undefined;
-        for (let attempt = 1; attempt <= BUILD_POST_ATTEMPTS; attempt += 1) {
-          await new Promise((resolve) => setTimeout(resolve, BUILD_POST_WAIT_MS));
-          // Past the deadline the summary has gone (or is going) without the
-          // pictures, and they must not land under it.
-          if (Date.now() >= deadline) return;
-          const posted = await postMessage(token, {
-            channel,
-            threadTs,
-            text: "Today's builds",
-            blocks: buildSnapshotBlocks(uploads),
-            metadata: deliveryMetadata(checkinId, "builds"),
-          });
-          if (posted.ok) return;
-          error = posted.error;
-          if (error !== "invalid_blocks") break;
-        }
-        console.warn(
-          `[EodCheckin] builds for ${checkinId} did not post (${error ?? "unknown error"}); the summary posts without them`,
+        thisWeek = await ctx.runQuery(
+          internal.eodCheckin.collectWeekScreenTime,
+          { groupIds, dayStartMs, weeksBack: 0 },
         );
       } catch (error: unknown) {
         console.warn(
-          `[EodCheckin] builds for ${checkinId} failed; the summary posts without them: ${
+          `[EodCheckin] screen time unavailable (no roundup): ${
+            error instanceof Error ? error.message : String(error)
+          }`,
+        );
+        return undefined;
+      }
+      if (!thisWeek) return undefined;
+      let lastWeek: EodWeekScreenTime | null = null;
+      try {
+        lastWeek = await ctx.runQuery(
+          internal.eodCheckin.collectWeekScreenTime,
+          { groupIds, dayStartMs, weeksBack: 1 },
+        );
+      } catch (error: unknown) {
+        console.warn(
+          `[EodCheckin] last week's screen time unavailable (no comparison): ${
             error instanceof Error ? error.message : String(error)
           }`,
         );
       }
+      const text = renderWeekScreenTime(withLastWeek(thisWeek, lastWeek));
+      return text ? sanitizeEodSlackText(text, siteUrl()) : undefined;
     };
 
-    const postBuildSnapshotsInTime = async (
+    const collectDayContent = async (
+      groupIds: Id<"scholarGroups">[],
+      dayStartMs: number,
+    ): Promise<DayContent> => {
+      const builds = await chooseBuildSnapshots(groupIds, dayStartMs);
+      const weekScreenTimeText = await fridayScreenTimeText(groupIds, dayStartMs);
+      return {
+        buildSnapshots: builds.snapshots,
+        ...(builds.error === undefined ? {} : { buildsReadError: builds.error }),
+        ...(weekScreenTimeText === undefined ? {} : { weekScreenTimeText }),
+      };
+    };
+
+    // The screenshots go up as private files and post as ONE top-level
+    // message of image blocks, so they land in order; shared files post
+    // whenever Slack gets to them (live probe, 2026-11-09).
+    const postBuilds = async (
       checkinId: Id<"eodCheckins">,
       channel: string,
-      threadTs: string,
-      threadMessages: SlackMessage[],
-    ): Promise<void> => {
+      dateLabel: string,
+      deadline: number,
+    ): Promise<BuildsResult> => {
+      // Re-checked now, since delivery can come hours after the choice.
+      const snapshots = await ctx.runQuery(
+        internal.eodCheckin.postableBuildSnapshots,
+        { checkinId },
+      );
+      const failed = { uploads: 0 };
+      const uploads = (
+        await Promise.all(
+          snapshots.map(async (post, index) => {
+            try {
+              const blob = await ctx.storage.get(post.storageId);
+              const bytes = blob ? new Uint8Array(await blob.arrayBuffer()) : null;
+              const mimeType = bytes ? sniffImageMime(bytes) : null;
+              if (
+                !bytes ||
+                (mimeType !== "image/png" && mimeType !== "image/jpeg")
+              ) {
+                console.warn(
+                  `[EodCheckin] build image ${index} for ${checkinId} is missing or not a PNG/JPEG; skipping it`,
+                );
+                return null;
+              }
+              const uploaded = await uploadFileToSlack(token, {
+                bytes,
+                filename: `rabbithole-build-${index}.${mimeType === "image/png" ? "png" : "jpg"}`,
+                mimeType,
+                title: post.title,
+              });
+              if (uploaded.ok && uploaded.fileId) {
+                return { fileId: uploaded.fileId, post };
+              }
+              console.warn(
+                `[EodCheckin] build image ${index} for ${checkinId} did not upload`,
+              );
+            } catch (error: unknown) {
+              console.warn(
+                `[EodCheckin] build image ${index} for ${checkinId} failed: ${
+                  error instanceof Error ? error.message : String(error)
+                }`,
+              );
+            }
+            failed.uploads += 1;
+            return null;
+          }),
+        )
+      ).filter((upload) => upload !== null);
+      if (uploads.length === 0) {
+        // Slack refusing every upload gets another try later. Pictures that
+        // are gone, or no longer postable, leave nothing to post.
+        return failed.uploads > 0
+          ? { kind: "retry", error: "No build screenshot uploaded to Slack" }
+          : { kind: "nothing" };
+      }
+      let error: string | undefined;
+      let retryAfterMs: number | undefined;
+      for (let attempt = 1; attempt <= BUILD_POST_ATTEMPTS; attempt += 1) {
+        await new Promise((resolve) => setTimeout(resolve, BUILD_POST_WAIT_MS));
+        if (Date.now() >= deadline) {
+          return { kind: "retry", error: "Builds post ran out of time" };
+        }
+        const posted = await postMessage(token, {
+          channel,
+          text: buildsPostText(dateLabel),
+          blocks: buildsPostBlocks(dateLabel, uploads),
+          metadata: deliveryMetadata(checkinId, "builds"),
+        });
+        // An accepted post without a timestamp is found by the retry's
+        // history scan.
+        if (posted.ok && posted.ts) return { kind: "posted", ts: posted.ts };
+        error = posted.ok ? "missing timestamp" : posted.error;
+        retryAfterMs = posted.retryAfterMs;
+        if (error !== "invalid_blocks") break;
+      }
+      return {
+        kind: "retry",
+        error: `Slack builds post failed: ${error ?? "unknown error"}`,
+        ...(retryAfterMs === undefined ? {} : { retryAfterMs }),
+      };
+    };
+
+    const postBuildsInTime = async (
+      checkinId: Id<"eodCheckins">,
+      channel: string,
+      dateLabel: string,
+    ): Promise<BuildsResult> => {
       const deadline = Date.now() + BUILD_DELIVERY_BUDGET_MS;
       let timer: ReturnType<typeof setTimeout> | undefined;
-      await Promise.race([
-        postBuildSnapshots(checkinId, channel, threadTs, threadMessages, deadline),
-        new Promise<void>((resolve) => {
-          timer = setTimeout(() => {
-            console.warn(
-              `[EodCheckin] builds for ${checkinId} ran out of time; the summary posts without them`,
-            );
-            resolve();
-          }, BUILD_DELIVERY_BUDGET_MS);
+      const result = await Promise.race([
+        postBuilds(checkinId, channel, dateLabel, deadline),
+        new Promise<BuildsResult>((resolve) => {
+          timer = setTimeout(
+            () => resolve({ kind: "retry", error: "Builds post ran out of time" }),
+            BUILD_DELIVERY_BUDGET_MS,
+          );
         }),
       ]);
       clearTimeout(timer);
+      return result;
     };
 
     const processCheckin = async (
       checkinId: Id<"eodCheckins">,
-      channelGroups: typeof groups,
       options: {
+        content?: DayContent;
         dateLabel?: string;
         dayStartMs?: number;
-        input?: EodChannelInput;
-        institutionId?: Id<"institutions">;
       },
     ): Promise<boolean> => {
       try {
@@ -1552,6 +1050,35 @@ export const runDaily = internalAction({
         ) {
           return false;
         }
+        const cancel = async (reason: string): Promise<false> => {
+          await ctx.runMutation(internal.eodCheckin.cancelCheckin, {
+            checkinId,
+            reason,
+          });
+          return false;
+        };
+        const retry = async (
+          error: string,
+          retryAfterMs?: number,
+        ): Promise<false> => {
+          await ctx.runMutation(internal.eodCheckin.scheduleRetry, {
+            checkinId,
+            error,
+            ...(retryAfterMs === undefined ? {} : { retryAfterMs }),
+          });
+          return false;
+        };
+        // A row the retired summary prepared: its first message may already
+        // be in the channel, and nothing here can finish it.
+        if (
+          checkin.parentText !== undefined ||
+          checkin.replyText !== undefined ||
+          checkin.lifecycle === "parent_staged"
+        ) {
+          return await cancel(
+            "Prepared by the retired end-of-day summary; not delivered",
+          );
+        }
         const ensureDeliveryAllowed = async (): Promise<boolean> => {
           if (
             await ctx.runQuery(internal.eodCheckin.deliveryAllowed, {
@@ -1560,305 +1087,136 @@ export const runDaily = internalAction({
           ) {
             return true;
           }
-          await ctx.runMutation(internal.eodCheckin.cancelCheckin, {
-            checkinId,
-            reason: "Group enrollment changed before Slack delivery",
-          });
+          await cancel("Group enrollment changed before Slack delivery");
           return false;
         };
         if (!(await ensureDeliveryAllowed())) return false;
-        const dayStartMs = checkin.dayStartMs ?? options.dayStartMs;
-        const dateLabel = checkin.dateLabel ?? options.dateLabel ?? checkin.dateKey;
-        let input = options.input;
-        if (!checkin.replyText) {
-          if (!input && dayStartMs !== undefined) {
-            const collected = await ctx.runQuery(
-              internal.eodCheckin.collectChannelDay,
-              {
-                groupIds: checkin.groupIds,
-                dayStartMs,
-                // A same-day retry must not count homework due later today
-                // as past due; an older day's retry keeps its day end.
-                nowMs: Math.min(
-                  dayStartMs + 24 * 60 * 60 * 1000 - 1,
-                  Date.now(),
-                ),
-              },
-            );
-            input = { ...collected, dateLabel };
-          }
-          // Rows staged by the first lifecycle rollout predate the persisted
-          // day snapshot. Their parent is already visible, so finish the thread
-          // with the mechanical fallback rather than abandoning that legacy
-          // check-in merely because its original day cannot be reconstructed.
-          if (!input && checkin.threadTs) {
-            input = {
-              dateLabel,
-              groupNames: channelGroups.map((group) => group.name),
-              scholars: [],
-              keyMoments: [],
-              scheduled: [],
-              overdueHomework: [],
-              queuedDigestIds: [],
-              queuedDigestLines: [],
-            };
-          }
-          // Fridays: the class's screen-time week, read apart from the day
-          // so a read that fails or runs long costs only the roundup (or,
-          // for last week, only the comparison), never the check-in.
-          if (input && dayStartMs !== undefined && !input.weekScreenTime) {
-            try {
-              const thisWeek = await ctx.runQuery(
-                internal.eodCheckin.collectWeekScreenTime,
-                { groupIds: checkin.groupIds, dayStartMs, weeksBack: 0 },
-              );
-              if (thisWeek) {
-                let lastWeek: EodWeekScreenTime | null = null;
-                try {
-                  lastWeek = await ctx.runQuery(
-                    internal.eodCheckin.collectWeekScreenTime,
-                    { groupIds: checkin.groupIds, dayStartMs, weeksBack: 1 },
-                  );
-                } catch (error: unknown) {
-                  console.warn(
-                    `[EodCheckin] last week's screen time for ${checkinId} unavailable (no comparison): ${
-                      error instanceof Error ? error.message : String(error)
-                    }`,
-                  );
-                }
-                input = {
-                  ...input,
-                  weekScreenTime: withLastWeek(thisWeek, lastWeek),
-                };
-              }
-            } catch (error: unknown) {
-              console.warn(
-                `[EodCheckin] screen time for ${checkinId} unavailable (no roundup): ${
-                  error instanceof Error ? error.message : String(error)
-                }`,
-              );
-            }
-          }
-          if (!input || (!hasAnyActivity(input) && !checkin.threadTs)) {
-            await ctx.runMutation(internal.eodCheckin.cancelCheckin, {
-              checkinId,
-              reason: "No check-in activity remained for the original day",
-            });
-            return false;
-          }
 
-          let narrative = renderMechanicalFallback(input);
-          try {
-            // The Friday screen-time roundup is its own message, rendered
-            // verbatim; the model never sees it, so it can't restate the
-            // numbers.
-            const { weekScreenTime: _week, ...narrativeInput } = input;
-            const generated = await ctx.runAction(
-              internal.eodCheckinNarrative.generate,
-              { input: narrativeInput, institutionId: options.institutionId },
-            );
-            if (
-              generated.ok &&
-              generated.hook &&
-              generated.wrapUp &&
-              generated.questions?.length
-            ) {
-              narrative = {
-                hook: generated.hook,
-                wrapUp: generated.wrapUp,
-                questions: mergeCheckinQuestions(input, generated.questions),
-              };
+        if (checkin.lifecycle !== "reply_pending") {
+          let content = options.content;
+          if (!content) {
+            const dayStartMs = checkin.dayStartMs ?? options.dayStartMs;
+            if (dayStartMs === undefined) {
+              return await cancel("The post's day is unknown");
             }
-          } catch (error: unknown) {
-            const message =
-              error instanceof Error ? error.message : String(error);
-            console.error(
-              `[EodCheckin] narrative orchestration failed (mechanical fallback): ${message}`,
+            content = await collectDayContent(checkin.groupIds, dayStartMs);
+          }
+          if (buildsNeedReread(content)) {
+            return await retry(
+              `Build screenshots could not be read: ${content.buildsReadError}`,
             );
           }
-          const weekScreenTimeBlock = renderWeekScreenTime(input.weekScreenTime);
-          const buildSnapshots = await chooseBuildSnapshots(
-            checkin.groupIds,
-            dayStartMs,
-          );
-          const allowedBase = siteUrl();
+          if (!hasContent(content)) {
+            return await cancel(
+              "Nothing to post: no builds that day and no Friday screen time",
+            );
+          }
           const prepared = await ctx.runMutation(
-            internal.eodCheckin.prepareReply,
+            internal.eodCheckin.prepareCheckin,
             {
               checkinId,
-              parentText: parentMessageText(
-                escapeSlackText(narrative.hook),
-                dateLabel,
-              ),
-              replyText: renderThreadMessage(
-                sanitizeEodSlackText(narrative.wrapUp, allowedBase),
-                narrative.questions.map((question) =>
-                  sanitizeEodSlackText(question, allowedBase),
-                ),
-              ),
-              buildSnapshots,
-              ...(weekScreenTimeBlock
-                ? {
-                    weekScreenTimeText: sanitizeEodSlackText(
-                      weekScreenTimeBlock,
-                      allowedBase,
-                    ),
-                  }
-                : {}),
-              queuedDigestIds: input.queuedDigestIds,
+              buildSnapshots: content.buildSnapshots,
+              ...(content.weekScreenTimeText === undefined
+                ? {}
+                : { weekScreenTimeText: content.weekScreenTimeText }),
             },
           );
-          checkin = await ctx.runQuery(internal.eodCheckin.getCheckin, {
-            checkinId,
-          });
-          if (!checkin) return false;
-          // `prepareReply` returns the durable first render. This assignment
-          // prevents a retry from changing either message while it is in flight.
-          checkin = { ...checkin, ...prepared };
+          checkin = {
+            ...checkin,
+            ...prepared,
+            lifecycle: "reply_pending" as const,
+          };
         }
 
-        let threadTs = checkin.threadTs;
-        if (!threadTs) {
-          const history = await fetchConversationHistory(token, checkin.channelId, {
-            // A parent accepted during a lost response can be older than the
-            // channel's first history page. Scan from the durable claim time.
-            oldest: String(checkin.postedAt / 1_000),
+        const dateLabel =
+          checkin.dateLabel ?? options.dateLabel ?? checkin.dateKey;
+        const hasBuilds = (checkin.buildSnapshots?.length ?? 0) > 0;
+        const roundupText = checkin.weekScreenTimeText;
+        let buildsTs = checkin.threadTs;
+        let history: SlackMessage[] = [];
+        if ((hasBuilds && !buildsTs) || roundupText) {
+          // Every post comes after this row was created, so its creation
+          // time bounds the scan. Not `postedAt`: a stale reclaim moves it
+          // forward, past a post that already landed.
+          const read = await fetchConversationHistory(token, checkin.channelId, {
+            oldest: String(checkin._creationTime / 1_000),
           });
-          if (!history.ok) {
-            await ctx.runMutation(internal.eodCheckin.scheduleRetry, {
-              checkinId,
-              error: `Slack parent reconciliation failed: ${history.error ?? "unknown error"}`,
-              retryAfterMs: history.retryAfterMs,
-            });
-            return false;
+          if (!read.ok) {
+            return await retry(
+              `Slack reconciliation failed: ${read.error ?? "unknown error"}`,
+              read.retryAfterMs,
+            );
           }
-          const existingParent = messageWithDeliveryMetadata(
-            history.messages,
+          history = read.messages;
+        }
+
+        // The builds and the roundup go out independently: a part that fails
+        // waits for the retry on its own, and the other still posts. Delivery
+        // ids keep a retry from posting a landed part twice.
+        const waiting: Array<{ error: string; retryAfterMs?: number }> = [];
+
+        if (hasBuilds && !buildsTs) {
+          buildsTs = messageWithDeliveryMetadata(
+            history,
             EOD_MESSAGE_EVENT_TYPE,
-            deliveryId(checkinId, "parent"),
-          );
-          if (existingParent?.ts) {
-            threadTs = existingParent.ts;
-            await ctx.runMutation(internal.eodCheckin.stageParentCheckin, {
-              checkinId,
-              threadTs,
-            });
-          } else {
+            deliveryId(checkinId, "builds"),
+          )?.ts;
+          if (!buildsTs) {
             if (!(await ensureDeliveryAllowed())) return false;
-            const parent = await postMessage(token, {
-              channel: checkin.channelId,
-              text: checkin.parentText ?? parentMessageText("", dateLabel),
-              markdown: true,
-              metadata: deliveryMetadata(checkinId, "parent"),
-            });
-            if (!parent.ok || !parent.ts) {
-              await ctx.runMutation(internal.eodCheckin.scheduleRetry, {
-                checkinId,
-                error: `Slack parent post failed: ${parent.error ?? "missing timestamp"}`,
-                retryAfterMs: parent.retryAfterMs,
+            const result = await postBuildsInTime(
+              checkinId,
+              checkin.channelId,
+              dateLabel,
+            );
+            if (result.kind === "retry") {
+              waiting.push({
+                error: result.error,
+                ...(result.retryAfterMs === undefined
+                  ? {}
+                  : { retryAfterMs: result.retryAfterMs }),
               });
-              return false;
             }
-            threadTs = parent.ts;
-            await ctx.runMutation(internal.eodCheckin.stageParentCheckin, {
+            if (result.kind === "posted") buildsTs = result.ts;
+          }
+          if (buildsTs) {
+            await ctx.runMutation(internal.eodCheckin.stageBuildsPost, {
               checkinId,
-              threadTs,
+              threadTs: buildsTs,
             });
           }
         }
 
-        const replyText = checkin.replyText;
-        if (!replyText) {
-          throw new Error("End-of-day check-in reply was not prepared");
-        }
-        const replies = await fetchConversationReplies(
-          token,
-          checkin.channelId,
-          threadTs,
-        );
-        if (!replies.ok) {
-          await ctx.runMutation(internal.eodCheckin.scheduleRetry, {
-            checkinId,
-            error: `Slack reply reconciliation failed: ${replies.error ?? "unknown error"}`,
-            retryAfterMs: replies.retryAfterMs,
-          });
-          return false;
-        }
-        if (
-          !messageWithDeliveryMetadata(
-            replies.messages,
-            EOD_MESSAGE_EVENT_TYPE,
-            deliveryId(checkinId, "reply"),
-          )
-        ) {
-          if (!(await ensureDeliveryAllowed())) return false;
-          // Pictures first, so the thread reads image → summary → questions,
-          // with the questions beside the reply box.
-          await postBuildSnapshotsInTime(
-            checkinId,
-            checkin.channelId,
-            threadTs,
-            replies.messages,
-          );
-          // The stored text is posted as written; only its closing hint moves
-          // into the grey line.
-          const reply = await postMessage(token, {
-            channel: checkin.channelId,
-            threadTs,
-            metadata: deliveryMetadata(checkinId, "reply"),
-            ...greyLineMessage(threadMessageParts(replyText), { markdown: true }),
-          });
-          if (!reply.ok) {
-            await ctx.runMutation(internal.eodCheckin.scheduleRetry, {
-              checkinId,
-              error: `Slack threaded reply failed: ${reply.error ?? "unknown error"}`,
-              retryAfterMs: reply.retryAfterMs,
-            });
-            return false;
-          }
-        }
-
-        // Fridays: the screen-time roundup goes to the channel as its own
-        // message, after the check-in, so teachers can talk it over in its
-        // own thread.
-        const weekScreenTimeText = checkin.weekScreenTimeText;
-        if (weekScreenTimeText) {
-          // Scan from the parent, which is always older than the roundup.
-          // Not `postedAt`: a stale reclaim moves it forward, past a roundup
-          // that already landed.
-          const history = await fetchConversationHistory(token, checkin.channelId, {
-            oldest: threadTs,
-          });
-          if (!history.ok) {
-            await ctx.runMutation(internal.eodCheckin.scheduleRetry, {
-              checkinId,
-              error: `Slack screen-time reconciliation failed: ${history.error ?? "unknown error"}`,
-              retryAfterMs: history.retryAfterMs,
-            });
-            return false;
-          }
-          let roundupTs = messageWithDeliveryMetadata(
-            history.messages,
+        // Fridays: the screen-time roundup is its own top-level message, so
+        // teachers can talk it over in its own thread.
+        let roundupPosted = false;
+        let roundupTs: string | undefined;
+        if (roundupText) {
+          const existing = messageWithDeliveryMetadata(
+            history,
             EOD_MESSAGE_EVENT_TYPE,
             deliveryId(checkinId, "screenTime"),
-          )?.ts;
-          if (!roundupTs) {
+          );
+          roundupPosted = existing !== undefined;
+          roundupTs = existing?.ts;
+          if (!existing) {
             if (!(await ensureDeliveryAllowed())) return false;
             const roundup = await postMessage(token, {
               channel: checkin.channelId,
-              text: weekScreenTimeText,
+              text: roundupText,
               markdown: true,
               metadata: deliveryMetadata(checkinId, "screenTime"),
             });
-            if (!roundup.ok) {
-              await ctx.runMutation(internal.eodCheckin.scheduleRetry, {
-                checkinId,
+            if (roundup.ok) {
+              roundupPosted = true;
+              roundupTs = roundup.ts;
+            } else {
+              waiting.push({
                 error: `Slack screen-time post failed: ${roundup.error ?? "unknown error"}`,
-                retryAfterMs: roundup.retryAfterMs,
+                ...(roundup.retryAfterMs === undefined
+                  ? {}
+                  : { retryAfterMs: roundup.retryAfterMs }),
               });
-              return false;
             }
-            roundupTs = roundup.ts;
           }
           // The charts follow in the roundup's thread, in their own action:
           // drawing them needs Node, and a failure there costs only the
@@ -1872,11 +1230,30 @@ export const runDaily = internalAction({
           }
         }
 
+        if (waiting.length > 0) {
+          const retryAfters = waiting.flatMap((part) =>
+            part.retryAfterMs === undefined ? [] : [part.retryAfterMs],
+          );
+          await ctx.runMutation(internal.eodCheckin.scheduleRetry, {
+            checkinId,
+            error: waiting.map((part) => part.error).join("; "),
+            ...(retryAfters.length > 0
+              ? { retryAfterMs: Math.max(...retryAfters) }
+              : {}),
+            ...(roundupTs === undefined ? {} : { landedTs: roundupTs }),
+          });
+          return false;
+        }
+
+        if (!buildsTs && !roundupPosted) {
+          return await cancel(
+            "Nothing posted: none of the day's builds could still be shown",
+          );
+        }
+        const threadTs = buildsTs ?? roundupTs;
         await ctx.runMutation(internal.eodCheckin.finalizeCheckin, {
           checkinId,
-          threadTs,
-          teacherId: channelGroups[0].teacherId,
-          channelId: checkin.channelId,
+          ...(threadTs === undefined ? {} : { threadTs }),
         });
         return true;
       } catch (error: unknown) {
@@ -1887,14 +1264,14 @@ export const runDaily = internalAction({
         );
         await ctx.runMutation(internal.eodCheckin.scheduleRetry, {
           checkinId,
-          error: `Check-in processing failed: ${message}`,
+          error: `End-of-day post failed: ${message}`,
         });
         return false;
       }
     };
 
     // This path is deliberately independent of today's date key: a 429 or an
-    // ambiguous response from Monday must still reconcile Monday's check-in.
+    // ambiguous response from Monday must still reconcile Monday's posts.
     const dueRetries = await ctx.runMutation(
       internal.eodCheckin.claimDueRetries,
       {},
@@ -1904,13 +1281,11 @@ export const runDaily = internalAction({
     );
     const groupById = new Map(groups.map((group) => [String(group._id), group]));
     for (const checkin of dueRetries) {
-      const channelGroups = checkin.groupIds
-        .map((groupId) => groupById.get(String(groupId)))
-        .filter(
-          (group): group is (typeof groups)[number] =>
-            group !== undefined && group.slackChannelId === checkin.channelId,
-        );
-      if (channelGroups.length === 0) {
+      const stillLinked = checkin.groupIds.some((groupId) => {
+        const group = groupById.get(String(groupId));
+        return group !== undefined && group.slackChannelId === checkin.channelId;
+      });
+      if (!stillLinked) {
         await ctx.runMutation(internal.eodCheckin.cancelCheckin, {
           checkinId: checkin._id,
           reason: "The original channel is no longer linked to an active group",
@@ -1919,10 +1294,9 @@ export const runDaily = internalAction({
         continue;
       }
       if (
-        await processCheckin(checkin._id, channelGroups, {
+        await processCheckin(checkin._id, {
           dayStartMs: checkin.dayStartMs,
           dateLabel: checkin.dateLabel,
-          institutionId: checkin.institutionId,
         })
       ) {
         postedChannels += 1;
@@ -1940,8 +1314,8 @@ export const runDaily = internalAction({
       try {
         const groupIds = channelGroups.map((group) => group._id);
         // Attribute the channel to a single institution when all its groups
-        // agree; that institution drives BOTH the day window/label timezone and
-        // the note's school identity. Mixed/absent → the primary (Honolulu).
+        // agree; that institution's timezone sets the day window and label.
+        // Mixed/absent → the primary (Honolulu).
         const institutionIds = new Set(
           channelGroups.map((group) => group.institutionId),
         );
@@ -1957,6 +1331,13 @@ export const runDaily = internalAction({
         const dateLabel = checkinDateLabel(now, timeZone);
         const dayStartMs = checkinDayStartMs(now, timeZone);
         if (retriedChannelDates.has(`${channelId}:${dateKey}`)) {
+          continue;
+        }
+        // A day with nothing to show posts nothing and leaves no row. A day
+        // whose builds could not be read is claimed, so it can try again.
+        const content = await collectDayContent(groupIds, dayStartMs);
+        if (!hasContent(content) && !buildsNeedReread(content)) {
+          skippedChannels += 1;
           continue;
         }
         const claim = await ctx.runMutation(
@@ -1975,16 +1356,11 @@ export const runDaily = internalAction({
           skippedChannels += 1;
           continue;
         }
-        const collected = await ctx.runQuery(
-          internal.eodCheckin.collectChannelDay,
-          { groupIds, dayStartMs, nowMs: now },
-        );
         if (
-          await processCheckin(claim.checkinId, channelGroups, {
-            input: { ...collected, dateLabel },
+          await processCheckin(claim.checkinId, {
+            content,
             dayStartMs,
             dateLabel,
-            institutionId,
           })
         ) {
           postedChannels += 1;
@@ -2001,7 +1377,7 @@ export const runDaily = internalAction({
       }
     }
 
-    // The day's wonders ride on this run, after the check-ins so they land
+    // The day's wonders ride on this run, after the day's posts so they land
     // below them, in their own action so neither can hold up the other.
     await ctx.scheduler.runAfter(0, internal.dayWonders.postForDay, {});
 

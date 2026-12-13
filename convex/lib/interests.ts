@@ -1,4 +1,5 @@
 import type { Id } from "../_generated/dataModel";
+import { ROLES, isTeacherRole, type Role } from "./roles";
 
 export type InterestHow = "said" | "picked" | "menu" | "teacher";
 
@@ -140,16 +141,62 @@ function formatDate(timestamp: number): string {
 export const INTERESTS_LEGEND =
   'Interests (how we know: "said" = in their own words; "picked" = they chose the topic themselves; "menu" = chosen from options inside an assigned activity — engagement, not ownership; "teacher" = a teacher added it):';
 
+/**
+ * What a parent may see: interests a TEACHER added, active ones, label only.
+ *
+ * School is a safe space. What a child says or chooses in a session ("said" /
+ * "picked" / "menu") stays at school unless a teacher decides to pass it on by
+ * adding it themselves, and the child's own sentence (`words`) never leaves
+ * school on any row, including a teacher-added one (mergeInterests can copy a
+ * child's words onto a teacher row). Andy, 2026-11-30.
+ */
+export function parentVisibleInterests(
+  interests: Interest[] | undefined,
+): { label: string }[] {
+  return (interests ?? [])
+    .filter((interest) => interest.state === "active" && interest.how === "teacher")
+    .map((interest) => ({ label: interest.label }));
+}
+
 export const PARENT_INTERESTS_LEGEND =
-  "What the child has told us or chosen themselves (not what they were assigned):";
+  "Interests the child's teacher has chosen to share with the family. What a child tells us at school stays at school unless a teacher passes it on, so this list is short on purpose and is not everything the child is into:";
+
+/** A scholar reading their own interests: what they told us or chose. */
+export const SELF_INTERESTS_LEGEND =
+  "What this scholar has told us or chosen themselves (not what they were assigned):";
+
+export type InterestAudience = "teacher" | "parent" | "self" | "tutor";
+
+/**
+ * Which interests view a caller's role reads. Teacher/admin: everything. A
+ * scholar or lifelong learner (only ever reading their own): "self". A parent
+ * and any other role: "parent", the narrowest view, so an unexpected role
+ * fails closed. One mapping for the aide tool and the connector.
+ */
+export function interestAudienceForRole(
+  role: Role | string | null | undefined,
+): "teacher" | "parent" | "self" {
+  if (isTeacherRole(role as Role | undefined)) return "teacher";
+  if (role === ROLES.SCHOLAR || role === ROLES.LIFELONG_LEARNER) return "self";
+  return "parent";
+}
 
 export function renderInterestsForPrompt(
   interests: Interest[] | undefined,
-  audience: "teacher" | "parent" | "tutor",
+  audience: InterestAudience,
 ): string {
   if (!interests?.length) return "";
 
   if (audience === "parent") {
+    const rows = parentVisibleInterests(interests);
+    if (rows.length === 0) return "";
+    return [
+      PARENT_INTERESTS_LEGEND,
+      ...rows.map((interest) => `- ${interest.label}`),
+    ].join("\n");
+  }
+
+  if (audience === "self") {
     const rows = interests.filter(
       (interest) =>
         interest.state === "active" &&
@@ -159,7 +206,7 @@ export function renderInterestsForPrompt(
     );
     if (rows.length === 0) return "";
     return [
-      PARENT_INTERESTS_LEGEND,
+      SELF_INTERESTS_LEGEND,
       ...rows.map((interest) => {
         if (interest.how === "said") {
           return `- ${interest.label} — in their own words${interest.words ? `: "${interest.words}"` : ""}`;

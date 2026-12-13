@@ -2,7 +2,7 @@ import { convexTest } from "convex-test";
 import { ConvexError } from "convex/values";
 import { describe, expect, test } from "vitest";
 import schema from "../schema";
-import { api, internal } from "../_generated/api";
+import { api } from "../_generated/api";
 import type { Id } from "../_generated/dataModel";
 import {
   isRetractedQuestSession,
@@ -228,78 +228,6 @@ describe("quests.offer", () => {
     await expect(
       asTeacher.mutation(api.quests.offer, { scholarId: scholar, unitId }),
     ).resolves.toBeTruthy();
-  });
-});
-
-describe("quests.aideOfferScholarQuest", () => {
-  test("re-checks teacher role and scholar access", async () => {
-    const t = convexTest(schema, modules);
-    const homeInstitutionId = await seedTestInstitution(t, {
-      slug: "quest-offer-home",
-    });
-    const otherInstitutionId = await seedTestInstitution(t, {
-      slug: "quest-offer-other",
-    });
-    const teacher = await seedStaffWithMembership(t, {
-      institutionId: homeInstitutionId,
-      username: "offer-home-teacher",
-    });
-    const outOfScopeTeacher = await seedStaffWithMembership(t, {
-      institutionId: otherInstitutionId,
-      username: "offer-other-teacher",
-    });
-    const scholar = await seedScholarInInstitution(t, {
-      institutionId: homeInstitutionId,
-      username: "offer-aide-scholar",
-    });
-    const unitId = await seedScholarQuestUnit(t, scholar);
-
-    await expect(
-      t.mutation(internal.quests.aideOfferScholarQuest, {
-        callerUserId: scholar,
-        scholarId: scholar,
-        unitId,
-      }),
-    ).rejects.toThrow(/teacher\/admin only/i);
-    await expect(
-      t.mutation(internal.quests.aideOfferScholarQuest, {
-        callerUserId: outOfScopeTeacher,
-        scholarId: scholar,
-        unitId,
-      }),
-    ).rejects.toThrow(/current context/i);
-
-    await expect(
-      t.mutation(internal.quests.aideOfferScholarQuest, {
-        callerUserId: teacher,
-        scholarId: scholar,
-        unitId,
-      }),
-    ).resolves.toMatchObject({ existed: false, state: "offered" });
-  });
-
-  test("is idempotent and returns the existing invitation star", async () => {
-    const t = convexTest(schema, modules);
-    const teacher = await seedUser(t, "teacher");
-    const scholar = await seedUser(t, "scholar", { username: "off-aide" });
-    const unitId = await seedScholarQuestUnit(t, scholar);
-
-    const first = await t.mutation(internal.quests.aideOfferScholarQuest, {
-      callerUserId: teacher,
-      scholarId: scholar,
-      unitId,
-    });
-    const second = await t.mutation(internal.quests.aideOfferScholarQuest, {
-      callerUserId: teacher,
-      scholarId: scholar,
-      unitId,
-    });
-
-    expect(first).toMatchObject({ existed: false, state: "offered" });
-    expect(second).toMatchObject({ existed: true, state: "offered" });
-    expect(second.seedId).toBe(first.seedId);
-    const seeds = await t.run((ctx) => ctx.db.query("seeds").collect());
-    expect(seeds).toHaveLength(1);
   });
 });
 

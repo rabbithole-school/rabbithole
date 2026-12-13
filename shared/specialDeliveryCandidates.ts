@@ -126,7 +126,7 @@ export type LetterCandidate = {
  * A scored key moment. CONTRACTION (candidates-v2): there is no longer a
  * `kind` classification here. Nothing upstream produced the old taxonomy
  * (claim/rule/analogy/coinedTerm/distinction/…) — the observer emits signal
- * types, and `momentInterestingness` emits misconception/breakthrough/mastery/
+ * types, and `momentKind` emits misconception/breakthrough/mastery/
  * signal/insight — so demanding it silently excluded signal-borne verbatims
  * (often the best quotes) and made the rank-1 "question" clue path unreachable.
  * The idea-shape judgment ("is this a standing idea, a preference, or a bare
@@ -164,7 +164,8 @@ export type ScoredKeyMoment = {
    * decides whether it earns print.
    */
   looksLikeQuestion: boolean;
-  /** Scored strength; higher wins ties within a rank. */
+  /** Higher wins ties within a rank. For a key moment, its position in the
+   *  key-moment read (newest first); the first one is highest. */
   score: number;
   dayKey?: string;
 };

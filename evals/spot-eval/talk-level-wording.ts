@@ -28,11 +28,10 @@
  *   - questions  — mean "?" per reply
  *   - yourTurn   — share of replies carrying a <your-turn> line (beginner)
  *
- * Run (from a worktree), bundled like beginner-your-turn.ts:
- *   node_modules/.bin/esbuild evals/spot-eval/talk-level-wording.ts --bundle \
- *     --format=esm --platform=node --packages=external \
- *     --outfile=evals/spot-eval/out/tlw-run.mjs
- *   node --env-file=$HOME/code/.env.local evals/spot-eval/out/tlw-run.mjs --samples 2
+ * Run (from a worktree; `pnpm eval:tsx` adds the import condition plain tsx
+ * lacks for convex/sessionHelpers):
+ *   set -a; source ~/code/.env.local; set +a
+ *   pnpm eval:tsx evals/spot-eval/talk-level-wording.ts --samples 2
  *
  * Output: evals/spot-eval/out/talk-level-wording/runs.json (gitignored) and a
  * summary table on stdout.

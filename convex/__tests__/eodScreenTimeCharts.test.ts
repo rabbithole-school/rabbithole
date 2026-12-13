@@ -224,7 +224,7 @@ describe("the roundup's charts", () => {
     }
   });
 
-  test("only a Friday check-in has a chart week", async () => {
+  test("only a Friday has a chart week", async () => {
     const t = convexTest(schema, modules);
     const { checkinId } = await setUp(t, THURSDAY_START);
     expect(

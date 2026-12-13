@@ -428,7 +428,8 @@ async function seedScholarWithLearningData(
   await t.run(async (ctx) => {
     await ctx.db.patch(scholarId, {
       readingLevel: "5",
-      readingLevelSuggestion: "6",
+      readLevel: "beginner",
+      writeMode: "voice",
     });
     await ctx.db.insert("scholarDossiers", {
       scholarId,
@@ -439,14 +440,17 @@ async function seedScholarWithLearningData(
 }
 
 describe("operations staff — reading level redacted on direct reads", () => {
-  test("getProfile nulls readingLevel/suggestion for operations staff", async () => {
+  test("getProfile nulls readingLevel for operations staff", async () => {
     const t = convexTest(schema, modules);
     const reg = await seedUser(t, "operations_staff", "reg");
     const kai = await seedScholarWithLearningData(t, "kai");
     const asReg = await withUser(t, reg);
     const profile = await asReg.query(api.scholars.getProfile, { scholarId: kai });
     expect(profile.scholar.readingLevel).toBeNull();
-    expect(profile.scholar.readingLevelSuggestion).toBeNull();
+    // The read and write levels carry the same sensitivity, so the same
+    // redaction.
+    expect(profile.scholar.readLevel).toBeNull();
+    expect(profile.scholar.writeMode).toBeNull();
   });
 
   test("getProfile still returns readingLevel for a teacher", async () => {
@@ -456,6 +460,8 @@ describe("operations staff — reading level redacted on direct reads", () => {
     const asTeacher = await withUser(t, teacher);
     const profile = await asTeacher.query(api.scholars.getProfile, { scholarId: kai });
     expect(profile.scholar.readingLevel).toBe("5");
+    expect(profile.scholar.readLevel).toBe("beginner");
+    expect(profile.scholar.writeMode).toBe("voice");
   });
 });
 

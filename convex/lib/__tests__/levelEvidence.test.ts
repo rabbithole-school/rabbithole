@@ -97,7 +97,7 @@ describe("honoluluWeekStart", () => {
 
 describe("validTalkJudgment", () => {
   it("keeps a canonical grade drawn from 100+ scholar words, and nothing else", () => {
-    expect(validTalkJudgment("Grade 4.0", 150)).toEqual({ talkLevel: "4", talkWords: 150 });
+    expect(validTalkJudgment("Grade 4.0", 150)).toEqual({ talkLevel: "4" });
     expect(validTalkJudgment("4", 99)).toBeNull();
     expect(validTalkJudgment("advanced", 500)).toBeNull();
     expect(validTalkJudgment(undefined, 500)).toBeNull();

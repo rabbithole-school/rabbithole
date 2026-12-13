@@ -23,6 +23,7 @@ import { internal } from "../_generated/api";
 import type { Id } from "../_generated/dataModel";
 import type { MathPortrait } from "../mathPortrait";
 import { ROLES, isTeacherRole, type Role } from "./roles";
+import { interestAudienceForRole } from "./interests";
 import { gradeLabelFromRank } from "../../shared/gradeRange";
 import { gradeEquivalentFromRank, gradeRelativeBand, levelDelta } from "../../shared/gradeEquivalent";
 import { allowedScholarReadTools } from "./scholarReadPolicy";
@@ -34,6 +35,9 @@ import {
 import { withBase, scholarPath, sessionPath } from "./channels";
 import { matchByName, type ScholarNameMatch } from "./nameMatch";
 import { homeworkPlanWeek } from "../../shared/homeworkPlanWeeks";
+import { openUntilDayKey, splitOpenFromClass } from "../../shared/openUntil";
+import { dayKeyForTimezone } from "../../shared/institutionDay";
+import { isThinArea, parentLevelText, showOverallLevel } from "../../shared/parentMathThin";
 
 // The role → tool-names policy lives in lib/scholarReadPolicy.ts — ONE
 // table shared with the OAuth MCP connector (app/api/mcp/route.ts +
@@ -100,6 +104,35 @@ export function matchScholarByName<S extends { name: string }>(
   return matchByName(query, scholars);
 }
 
+/**
+ * Resolve a scholar by name inside the caller's lens, and refuse to guess: an
+ * ambiguous name returns its candidates and a miss returns none. For writes
+ * that put something on one child's own list (a Quest offer, a Code it
+ * mission), where `resolveScholarByName`'s first partial match could pick the
+ * wrong child. Program guests resolve too, since naming them is the opt-in.
+ */
+export async function resolveScholarByNameStrict(
+  ctx: ActionCtx,
+  scholarName: string,
+  allowedScholarIds?: Set<Id<"users">>,
+) {
+  const { scholars } = await ctx.runQuery(
+    internal.curriculumAssistant.listScholarsInternal,
+    {
+      includeProgramGuests: true,
+      ...(allowedScholarIds
+        ? { allowedScholarIds: [...allowedScholarIds] }
+        : {}),
+    },
+  );
+  const visible = allowedScholarIds
+    ? scholars.filter((scholar) =>
+        allowedScholarIds.has(scholar.id as Id<"users">),
+      )
+    : scholars;
+  return matchScholarByName(scholarName, visible);
+}
+
 // Standard input schema shared by the six name-keyed lookup tools.
 const scholarNameSchema = {
   type: "object" as const,
@@ -129,29 +162,108 @@ const PARENT_FLUENT_SKILLS_GUIDANCE =
  * "N skills fluent" and the skills it counts (TRA-322), so the aide can answer
  * a parent who asks which skills those are.
  */
+/**
+ * What a parent's `get_scholar_practice` adds when no math practice is
+ * recorded at all. Nothing in Rabbithole marks a child as not expected to do
+ * math practice, so the tool can't say which it is; it says so, with the
+ * child's homeroom class, which the prompt's PART OF THE PICTURE section
+ * compares with the youngest class (lib/parentAidePrompt.ts).
+ */
+export function parentNoMathPractice(homeroomClass: string | null) {
+  return {
+    note: "No math practice is recorded in Rabbithole for this child. Rabbithole sees only practice on the BunnyPad and can't tell from this whether that practice is part of the child's day yet; a lot of math happens on paper and with hands-on materials in class. It says nothing about how the child is doing, and the teachers have the whole picture.",
+    homeroomClass,
+  };
+}
+
+/** What a parent's portrait says in place of a thin area's level, as the
+ *  Math page does. */
+export const PARENT_THIN_AREA_LABEL = "just getting started";
+
 function parentMathPortrait(
   portrait: MathPortrait,
   withFluentSkills: boolean,
 ) {
+  // The guardian-scoped parent aide reads the portrait with the overall level
+  // and standards, as the Math page does; other parent callers get neither.
+  const overall = parentMathOverall(portrait);
+  const standards = portrait.overall?.standards;
+  const beyond = portrait.overall?.beyondStandards;
   return {
-    domains: portrait.domains.map((d) => ({
-      domain: d.domain,
-      label: d.label,
-      gradeLabel: d.gradeLabel,
-      highestGradeLabel: d.highestGradeLabel,
-      skillsFromDailyWork: d.fluentSkills,
-      skillsFromPlacementCheckIn: d.placementSkills,
-      ...(withFluentSkills
-        ? {
-            fluentSkills: d.fluentSkills,
-            fluentSkillLabels: d.fluentSkillLabels ?? [],
-          }
-        : {}),
-      growth: d.growth
-        ? { fromLabel: d.growth.fromLabel, toLabel: d.growth.toLabel }
-        : null,
-    })),
+    // Skills shown that no Common Core standard covers, per area: the page's
+    // "Beyond Common Core" list.
+    ...(beyond
+      ? {
+          skillsBeyondCommonCore: beyond.map((a) => ({
+            domain: a.domain,
+            skills: a.skills.map((sk) => ({ label: sk.label, shownBy: sk.shownBy, example: sk.example })),
+          })),
+        }
+      : {}),
+    ...(overall ? { overall } : {}),
+    // All of math's standards by grade, as the page's "Common Core standards
+    // met" tab shows them.
+    ...(standards
+      ? {
+          commonCoreStandards: standards.map((g) => ({
+            grade: g.grade,
+            shown: g.shown,
+            shownInDailyWork: g.shownInDailyWork,
+            total: g.total,
+            standards: g.standards.map((st) => ({
+              code: st.code,
+              ...(st.name ? { name: st.name } : {}),
+              shown: st.shown,
+              ...(st.shownBy ? { shownBy: st.shownBy } : {}),
+            })),
+          })),
+        }
+      : {}),
+    domains: portrait.domains.map((d) => {
+      // The parent Math page prints no level for a THIN area, one resting on
+      // a handful of skills (shared/parentMathThin.ts), so the aide gets none
+      // either: no level, no "highest" grade and no growth labels, only the
+      // words the page shows in their place.
+      const thin = isThinArea({ fluentSkills: d.fluentSkills, placementSkills: d.placementSkills });
+      return {
+        domain: d.domain,
+        label: d.label,
+        gradeLabel: thin ? PARENT_THIN_AREA_LABEL : d.gradeLabel,
+        highestGradeLabel: thin ? null : d.highestGradeLabel,
+        skillsFromDailyWork: d.fluentSkills,
+        skillsFromPlacementCheckIn: d.placementSkills,
+        ...(withFluentSkills
+          ? {
+              fluentSkills: d.fluentSkills,
+              fluentSkillLabels: d.fluentSkillLabels ?? [],
+            }
+          : {}),
+        growth: d.growth && !thin
+          ? { fromLabel: d.growth.fromLabel, toLabel: d.growth.toLabel }
+          : null,
+      };
+    }),
     monthsCovered: portrait.monthsCovered,
+  };
+}
+
+/**
+ * The parent Math page's overall level for the aide, under the page's own
+ * rule: only when two or more areas print a level (`showOverallLevel`). Null
+ * when the portrait was read without the overall level (any parent caller but
+ * the in-app aide) or the page shows none. No pace: parents see none
+ * (decision board, 2026-12-10), since a month-to-month rate is noisy and the
+ * teachers are the filter when they write reports.
+ */
+export function parentMathOverall(portrait: Pick<MathPortrait, "domains" | "overall">) {
+  const overall = portrait.overall;
+  if (!overall) return null;
+  const listed = portrait.domains.filter((d) => d.fluentSkills + d.placementSkills > 0);
+  const level = showOverallLevel(listed) ? overall.level : null;
+  if (!level) return null;
+  return {
+    gradeLevel: parentLevelText(level.value, "tile"),
+    enrolledGrade: overall.enrolledGradeRank === null ? null : gradeLabelFromRank(overall.enrolledGradeRank),
   };
 }
 
@@ -200,9 +312,19 @@ export function staffMathLevel(
   };
 }
 
+/** Appended to the in-app parent aide's `get_scholar_practice` description,
+ *  which carries the Math page's overall level, pace and standards. */
+const PARENT_PAGE_MATH_GUIDANCE =
+  " `mathPortrait.overall`, when present, is the Math page's overall level: `gradeLevel` (the overall grade level across areas) with the grade the child is `enrolledGrade` in. It is absent when the page doesn't show one; then say nothing about it. `mathPortrait.commonCoreStandards`, when present, lists all of math's Common Core standards that Rabbithole practises, by grade, from kindergarten up to the grade the child is working in or enrolled in: `shown` of `total`, and each standard's `code`, plain `name` when known, and `shownBy` (`daily_work`, or `check_in` when it rests on placement credit). A standard counts as shown when every Rabbithole skill tagged with it is credited. `mathPortrait.skillsBeyondCommonCore`, when present, lists skills the child has shown that no Common Core standard covers (Rabbithole's math goes past the standards). Say \"shown in Rabbithole\", never \"mastered\" or \"met\", and never list standards or skills unless the parent asks which ones.";
+
+/** Appended to the in-app parent aide's `get_scholar_reading_writing`
+ *  description: the tab's reading and writing levels. */
+const PARENT_READING_LEVELS_GUIDANCE =
+  " `competencies` is the tab's table of reading and writing levels: `areas` (Writing, Critical thinking, Reading fluency, Oral communication and the like), each with a `status`. With `level`, `level` is a grade level in half grades (4.5 reads \"grade 4½\") read against `enrolledGradeRank`, `strengths` and `workingOn` are what the child does well and is working on, and `pieces` are the titles and dates of the work it rests on; Writing and Critical thinking list their parts under `traits` the same way. `not_enough` means too little work yet for a level: say so, and give none. `rated` means a teacher rated the area, with each rated part's `rating` under `parts`. `dictates` means the child dictates, so speech-to-text wrote the words down. Give a level only when the parent asks about reading or writing levels, quote it as the tab does, and never make one up.";
+
 /** Appended to the staff `get_scholar_practice` description. */
 const STAFF_MATH_LEVEL_GUIDANCE =
-  " For teacher/admin it also carries `mathLevel` (absent when nothing is credited yet). `overallLevel` adds up, from kindergarten, the share of each grade's skills the scholar is credited with, so all of K-4 reads 5.0; `gradeEquivalent` is `enrolledGrade` plus the school month in tenths (3.4 for a third grader in November), and `position` is how far `overallLevel` sits from it, in the teacher skills matrix's bands: behind (more than 0.5 below), onPace (within 0.5), ahead (up to 1.5 above), farAhead (beyond 1.5); and `skillsCreditedFromPlacement` (from the check-in) is kept apart from `skillsShownInDailyWork`. `paceThisTerm` counts only skills that were new to the scholar this term (missed on the way to fluent, twice if it sits in a grade they already have solid), as months of curriculum (`monthsOfNewLearning`) against `monthsOfSchool` since `measuredFrom` (the term's start, or the day the scholar joined if that was later), where a `timesStandardPace` of 1.0 is the standard pace; a low pace with few `skillsLearned` usually means little practice.";
+  " For teacher/admin it also carries `mathLevel` (absent when nothing is credited yet). `overallLevel` adds up, from kindergarten, the share of each grade's skills the scholar is credited with, so all of K-4 reads 5.0; `gradeEquivalent` is `enrolledGrade` plus the school month in tenths (3.4 for a third grader in November), and `position` is how far `overallLevel` sits from it, in the teacher skills matrix's bands: behind (more than 0.5 below), onPace (within 0.5), ahead (up to 1.5 above), farAhead (beyond 1.5); and `skillsCreditedFromPlacement` (from the check-in) is kept apart from `skillsShownInDailyWork`. `paceThisTerm` counts only skills that were new to the scholar this term (missed on the way to fluent, twice if it sits in a grade they already have solid), as months of curriculum (`monthsOfNewLearning`) against `monthsOfSchool` (class days, so a school closure drops out) since `measuredFrom` (the term's start, or the day the scholar joined if that was later), where a `timesStandardPace` of 1.0 is the standard pace; a low pace with few `skillsLearned` usually means little practice.";
 
 /**
  * Build the seven scholar-detail read tools, closed over the calling
@@ -244,6 +366,9 @@ export async function makeScholarReadTools(
   // `allowedScholarIds` to the parent's guardianships. A role string alone is
   // not enough, since the quest baker and designer tools pass an account's
   // primary role ("parent") alongside a staff roster.
+  // It also adds `get_scholar_recent_days` and the Math page's overall level,
+  // pace and Common Core standards to `get_scholar_practice`. It never
+  // changes whose data a tool reads.
   opts: { guardianScopedParentAide?: boolean } = {},
 ) {
   const { betaTool } = await import(
@@ -278,10 +403,9 @@ export async function makeScholarReadTools(
   // Teacher/admin (the same tier redactScholarPractice gives everything) also
   // get the overall math level and learned pace. Never parents or scholars.
   const isStaffReader = isTeacherRole(role);
-  const interestAudience =
-    role && (role === ROLES.PARENT || role === ROLES.SCHOLAR || role === ROLES.LIFELONG_LEARNER)
-      ? ("parent" as const)
-      : ("teacher" as const);
+  // Parents see only interests a teacher added (label only); a scholar reads
+  // their own (lib/interests.ts parentVisibleInterests).
+  const interestAudience = interestAudienceForRole(role);
 
   // Identity-scoped roles (parent/scholar) never receive this tool — the role
   // policy (lib/scholarReadPolicy.ts) withholds enumerations from them — so
@@ -327,6 +451,7 @@ export async function makeScholarReadTools(
             sessionCount: s.sessionCount,
             url: withBase(linkBase, scholarPath(s.username)),
             ...(s.extendedEducation ? { extendedEducation: true as const } : {}),
+            ...(s.visitor ? { visitor: true as const } : {}),
           }))
         : scholars.map((s) => ({
             ...s,
@@ -397,8 +522,9 @@ export async function makeScholarReadTools(
 
   const getScholarInterestsTool = betaTool({
     name: "get_scholar_interests",
-    description:
-      "What the scholar is INTO, with how we know it: 'said' = in their own words; 'picked' = they chose the topic themselves; 'menu' = chosen from options inside an assigned activity (engagement, not ownership); 'teacher' = a teacher added it. Use this — never seeds, never mastery — to answer what a scholar is interested in or curious about. Seeds are suggestions we made TO them.",
+    description: isParent
+      ? "Interests the child's teacher has chosen to share with the family (labels only). What a child says at school stays at school unless a teacher passes it on, so this is not everything the child is into. If it is empty, never say the child has no interests: say their teacher is the best person to ask what has lit them up at school, and ask the parent what they see at home. Use this, never seeds and never mastery, for what the child is interested in."
+      : "What the scholar is INTO, with how we know it: 'said' = in their own words; 'picked' = they chose the topic themselves; 'menu' = chosen from options inside an assigned activity (engagement, not ownership); 'teacher' = a teacher added it. Use this — never seeds, never mastery — to answer what a scholar is interested in or curious about. Seeds are suggestions we made TO them.",
     inputSchema: scholarNameSchema,
     run: async (input) => {
       const scholar = await resolveScholar(input.scholarName);
@@ -555,6 +681,43 @@ export async function makeScholarReadTools(
     },
   });
 
+  // The last few school days, for a family conversation
+  // (convex/scholarRecentDays.ts): parent-safe summaries only, one shape for
+  // every audience. Parents get it only from the in-app aide.
+  const getScholarRecentDaysTool = betaTool({
+    name: "get_scholar_recent_days",
+    description:
+      "Get what a child worked on in their last few school days, newest day first (default today and the school day before; up to 5). Each day lists `sessions`: their Rabbithole work with its `unit`, `lesson`, `activity` and `subject` titles, and `whatTheyDid`, one or two sentences on what the child did or showed, when there is any; an empty `whatTheyDid` means say only what the titles say, never guess at what happened. `offBunnyPad` lists paper or hands-on activities: `inClass` means it was on the class schedule that day, `markedDone` that a teacher marked it done. `sharedWork` is portfolio work from that day the family can already see, and `otherEvidence` is other things the child showed that day. A day with nothing listed means Rabbithole saw nothing that day, never that the child did nothing: most of a school day happens away from the BunnyPad. There are no transcripts here and no quotes of the child; never invent one.",
+    inputSchema: {
+      type: "object" as const,
+      properties: {
+        scholarName: scholarNameSchema.properties.scholarName,
+        days: {
+          type: "number" as const,
+          description: "How many school days, newest first (default 2, at most 5).",
+        },
+      },
+      required: ["scholarName"] as const,
+    },
+    run: async (input) => {
+      const scholar = await resolveScholar(input.scholarName);
+      if (!scholar) return notFound(input.scholarName);
+      const scholarId = scholar.id as Id<"users">;
+      const days = typeof input.days === "number" ? input.days : undefined;
+      const result = isParent
+        ? await ctx.runQuery(internal.scholarRecentDays.forParentAide, { scholarId, days })
+        : await ctx.runQuery(internal.scholarRecentDays.forStaffAide, { scholarId, days });
+      emit({
+        toolComplete: {
+          name: "get_scholar_recent_days",
+          result: `Loaded ${scholar.name}'s recent school days`,
+        },
+      });
+      if (!result) return `Recent school days aren't available for ${scholar.name}.`;
+      return JSON.stringify({ scholar: scholar.name, ...result });
+    },
+  });
+
   const getScholarWebActivityTool = betaTool({
     name: "get_scholar_web_activity",
     description:
@@ -575,7 +738,7 @@ export async function makeScholarReadTools(
   const getScholarPracticeTool = betaTool({
     name: "get_scholar_practice",
     description: isParent
-      ? "Get a child's math progress. It starts with `mathPortrait`, the same Math Skills portrait the parent portal shows: for each math domain the child has practiced, `gradeLabel` is the grade level in that area, which adds up how much of each grade's skills in the area the child has covered (all of kindergarten through grade 4 reads 5.0). Skills credited by the placement check-in count toward it, and `skillsFromDailyWork` and `skillsFromPlacementCheckIn` report the two sources separately. `highestGradeLabel` is the hardest grade in which the child has shown a skill in daily work, so it can read above the level. `growth` is how far the level rose over the last `monthsCovered` months. A null `gradeLabel` means the child has begun the domain but no skill is credited yet; a null `growth` means there is not enough history yet to show a trend, never that the child stalled. When a parent asks what their child is learning or how they are doing in math, lead with each domain's grade level and growth, then say what comes next from `frontier` (skills they are ready to grow into, keyed to the portrait by `domain`, and the best fuel for at-home enrichment ideas). Everything after the portrait is supporting detail: `strandPlacement` counts skills per strand (`fluentCount` is retention- and speed-gated; `provisionalCount` is inferred placement, not fluency) and `recentlyCrossed` lists skills that just became fluent. Strands are listed in curriculum order, so foundational strands such as counting appear first even for a child working well past them. Never describe a child as starting, learning, or branching into a domain or topic below the grade level the portrait shows for that domain, and never recite the raw per-skill lists back to the parent." + (parentAideFluentSkills ? PARENT_FLUENT_SKILLS_GUIDANCE : "")
+      ? "Get a child's math progress. It starts with `mathPortrait`, the same Math Skills portrait the parent portal shows: for each math domain the child has practiced, `gradeLabel` is the grade level in that area, which adds up how much of each grade's skills in the area the child has covered (all of kindergarten through grade 4 reads 5.0). Skills credited by the placement check-in count toward it, and `skillsFromDailyWork` and `skillsFromPlacementCheckIn` report the two sources separately. `highestGradeLabel` is the hardest grade in which the child has shown a skill in daily work, so it can read above the level. `growth` is how far the level rose over the last `monthsCovered` months. A null `gradeLabel` means the child has begun the domain but no skill is credited yet; a `gradeLabel` of \"just getting started\" means the area rests on too few skills for the portal to show a level, so say the child is just getting started there and give no grade level for it; a null `growth` means there is not enough history yet to show a trend, never that the child stalled. When a parent asks what their child is learning or how they are doing in math, lead with each domain's grade level and growth, then say what comes next from `frontier` (skills they are ready to grow into, keyed to the portrait by `domain`, and the best fuel for at-home enrichment ideas). Everything after the portrait is supporting detail: `strandPlacement` counts skills per strand (`fluentCount` is retention- and speed-gated; `provisionalCount` is inferred placement, not fluency) and `recentlyCrossed` lists skills that just became fluent. Strands are listed in curriculum order, so foundational strands such as counting appear first even for a child working well past them. Never describe a child as starting, learning, or branching into a domain or topic below the grade level the portrait shows for that domain, and never recite the raw per-skill lists back to the parent. When no math practice is recorded at all, `noMathPractice` says what that does and doesn't mean and gives the child's `homeroomClass`; never describe it as the child not having started or being behind." + (parentAideFluentSkills ? PARENT_FLUENT_SKILLS_GUIDANCE + PARENT_PAGE_MATH_GUIDANCE : "")
       : "Get a scholar's homegrown procedural-practice state: today's Math Check-In glance (`checkIn` — how much of the domain map is drawn, plus today's probe counts), per-strand placement (how far they've progressed in each strand of a domain), the frontier (skills ready to practice next — all prerequisites met), skills due for spaced-rep review, skills recently crossed into fluency (last 14 days), and open observer-flagged misconceptions. In `strandPlacement`, `fluentCount` means the current green state and is retention- and speed-gated; `provisionalCount` is inferred placement, not fluency. This is Rabbithole's first-party practice engine — separate from web/external-practice activity. A check-in is a placement MAP, not a score: never read a partial check-in as mastery. Use this when asked how a scholar is doing with math practice, what they've mastered, what to assign next, or whether there are open misconceptions to address; for anything about the check-in itself — its questions, per-probe performance, or whether it is finished — call get_scholar_math_checkin instead." + (isStaffReader ? STAFF_MATH_LEVEL_GUIDANCE : ""),
     inputSchema: scholarNameSchema,
     run: async (input) => {
@@ -594,6 +757,7 @@ export async function makeScholarReadTools(
           ? ctx.runQuery(internal.mathPortrait.getScholarMathPortrait, {
               scholarId,
               withFluentSkillLabels: parentAideFluentSkills,
+              ...(parentAideFluentSkills ? { withOverall: true, withStandards: true } : {}),
             })
           : isStaffReader
             ? ctx.runQuery(internal.mathPortrait.getScholarMathPortrait, {
@@ -603,6 +767,16 @@ export async function makeScholarReadTools(
             : null,
       ]);
       const mathLevel = isStaffReader ? staffMathLevel(portrait) : null;
+      const noMathPractice =
+        isParent &&
+        practice.counts.totalPracticedSkills === 0 &&
+        (portrait?.domains.length ?? 0) === 0
+          ? parentNoMathPractice(
+              await ctx.runQuery(internal.parents.getChildHomeroomName, {
+                scholarId,
+              }),
+            )
+          : null;
       // REDACTION (centralized, role-tiered): parents get trend altitude (no
       // due backlog, no misconceptions); scholars keep due-for-review but not
       // misconceptions; teacher/admin get everything.
@@ -628,7 +802,37 @@ export async function makeScholarReadTools(
         scholar: scholar.name,
         ...redacted,
         ...(mathLevel ? { mathLevel } : {}),
+        ...(noMathPractice ? { noMathPractice } : {}),
       });
+    },
+  });
+
+  // The parent Reading & writing tab's evidence (convex/readingWriting.ts),
+  // shaped by audience: a parent gets exactly what the tab shows (words and
+  // dates, never the child's sentence); teacher/admin get recent words with
+  // the sentence each first appeared in. Scholars never receive this tool
+  // (lib/scholarReadPolicy.ts).
+  const getScholarReadingWritingTool = betaTool({
+    name: "get_scholar_reading_writing",
+    description: isParent
+      ? "Get what the portal's Reading & writing tab shows for a child. `newWords` is the uncommon words the child used in Rabbithole for the first time: `count` of them since `sinceDay`, up to three `featured` words with the day each was first used (`spoken` means it was dictated, and speech-to-text sometimes mishears a child), and up to six `more`. Name the words and the days; there is no sentence to quote, so never invent one. A null `newWords` means there is too little of the child's writing yet to pick out new words: say so, and point to the teachers. `phonicsPractice`, when present, is the child's phonics practice on the BunnyPad: the `level` they are on in the phonics app's own sequence and its `levelTitle`, `levelsCompleted` since the term began, and `practiceDays` out of the last 28. That level is a step in the app's sequence of sounds, so never describe it as a reading level or a grade. When `phonicsPracticeLight` is true the child is set up for phonics practice but has used it on only a few days lately: say practice has been light lately, and quote no level or progress. When neither is present, there is nothing about phonics practice to share." + (parentAideFluentSkills ? PARENT_READING_LEVELS_GUIDANCE : "")
+      : "Get a scholar's recent new words: the uncommon words they used in Rabbithole for the first time since the term began (or in the last 120 days with no open term), newest first, each with `firstUsedDay`, the `sentence` it first appeared in as the scholar wrote it, `tier` (uncommon or rare), and `spoken` (dictated, so speech-to-text may have misheard). Use it for questions about a scholar's vocabulary or writing. The sentences are the scholar's own words: quote them to staff, never to a family. Where the school links a phonics app, `mentava` is the stored daily summary: the current `level` in Mentava's sequence and its `levelTitle`, `levelsCompleted` this term, `practiceDays` and `activities` in the last 28 days, `lastPracticeDay`, and `regular` (practised on enough days to show progress to the family). A Mentava level is a position in its sequence, never a reading or grade level.",
+    inputSchema: scholarNameSchema,
+    run: async (input) => {
+      const scholar = await resolveScholar(input.scholarName);
+      if (!scholar) return notFound(input.scholarName);
+      const scholarId = scholar.id as Id<"users">;
+      const result = isParent
+        ? await ctx.runQuery(internal.readingWriting.forParentAide, { scholarId })
+        : await ctx.runQuery(internal.readingWriting.forStaffAide, { scholarId });
+      emit({
+        toolComplete: {
+          name: "get_scholar_reading_writing",
+          result: `Loaded ${scholar.name}'s reading and writing`,
+        },
+      });
+      if (!result) return `Reading and writing isn't available for ${scholar.name}.`;
+      return JSON.stringify({ scholar: scholar.name, ...result });
     },
   });
 
@@ -675,7 +879,7 @@ export async function makeScholarReadTools(
   const getSessionTranscriptTool = betaTool({
     name: "get_session_transcript",
     description:
-      "Read the actual back-and-forth TRANSCRIPT of one scholar session (their tutor conversation), plus the context to judge it: its ORIGIN (teacher-assigned vs self-initiated — a Quest, meaning independent study, the scholar chose), the activity's deliverable prompt + rubric criteria, whether the activity is complete, and any observer analysis summary. Use this whenever you're asked how a session/activity is GOING or PERFORMING, whether a scholar is getting VALUE out of it, what they're actually talking about, or to assess depth/engagement — get_scholar_sessions only gives you titles + a 120-char preview; this gives you the real conversation. Pass `scholarName` (required). Optionally pass `sessionId` (from get_scholar_sessions' `id`) to pick a specific session; omit it to read their MOST RECENT session. CRITICAL: check the `origin` first — a self-initiated Quest is NOT graded against an assignment bar; assess it on its own terms (is the scholar following genuine curiosity, going deep, getting real value?). Messages carry `inputModality` (`spoken` means speech-to-text dictation sent without editing) when known and `createdAt`. Also returns `documents` — the scholar's writing box(es) and any live app the tutor built, with their actual content — and `whatTheScholarSees`, the runtime facts about that session's screen (whether there is a code view, whether the tutor can build an app, what an app-builder session carries forward). Read those instead of guessing what the scholar could see or do. Teacher/admin only. Returns origin, context, and the chronological user/assistant messages (most recent " +
+      "Read the actual back-and-forth TRANSCRIPT of one scholar session (their tutor conversation), plus the context to judge it: its ORIGIN (teacher-assigned vs self-initiated — a Quest, meaning independent study, the scholar chose), the activity's deliverable prompt + rubric criteria, whether the activity is complete, and any observer analysis summary. Use this whenever you're asked how a session/activity is GOING or PERFORMING, whether a scholar is getting VALUE out of it, what they're actually talking about, or to assess depth/engagement — get_scholar_sessions only gives you titles + a 120-char preview; this gives you the real conversation. Pass `scholarName` (required). Optionally pass `sessionId` (from get_scholar_sessions' `id`) to pick a specific session; omit it to read their MOST RECENT session. CRITICAL: check the `origin` first — a self-initiated Quest is NOT graded against an assignment bar; assess it on its own terms (is the scholar following genuine curiosity, going deep, getting real value?). Messages carry `inputModality` (`spoken` means speech-to-text dictation sent without editing) when known and `createdAt`. Also returns `documents` — the scholar's writing box(es) and any live app the tutor built, with their actual content — and `whatTheScholarSees`, the runtime facts about that session's screen (whether there is a code view, whether the tutor can build an app, what an app-builder session carries forward). Read those instead of guessing what the scholar could see or do. Also returns `activityMission`, the activity's learning contract (`mission`, `mustBeTrue`, `scholarOwns`; null when the activity has none). When the session holds the scholar's own app, also returns `appTime`: building vs playing minutes for that app (last 7 days and total, over its free-play copies), with `meaning` saying how each is counted — use it to answer how long a scholar has spent building or playing an app. Teacher/admin only. Returns origin, context, and the chronological user/assistant messages (most recent " +
       "turns if very long).",
     inputSchema: {
       type: "object" as const,
@@ -708,6 +912,7 @@ export async function makeScholarReadTools(
             ? (input.sessionId as Id<"sessions">)
             : undefined,
           limit: typeof input.limit === "number" ? input.limit : undefined,
+          now: Date.now(),
         },
       );
       if (!transcript) {
@@ -760,7 +965,7 @@ export async function makeScholarReadTools(
   const getScholarWorkSamplesTool = betaTool({
     name: "get_scholar_work_samples",
     description:
-      "Get a scholar's scanned/uploaded WORK — the worksheets, drawings, and photos of physical builds a teacher scanned or uploaded (\"learning prints\"), newest first. Each item has its title, its teacher-assigned name (label — what the school calls it), the document's printed heading (documentHeading — what the page prints on itself, e.g. \"I. STRENGTHS AND INTERESTS\"), the AI caption describing the work, source, when it came in, whether it's tied to an assignment/activity, processing status, a short preview of the transcribed text, and — crucially — its `scanObservations`: AI observer evidence read straight off that physical page (each with concept, mastery level, evidence, and misconception fields when the observer flagged one). Pass `scholarName` (required). Optionally pass `query` to filter to work whose teacher-assigned label, printed heading, title, or caption contains that text (case-insensitive). When a query matches nothing this tool does NOT dead-end — it falls back to the scholar's most recent scanned work and sets `queryMatched: false` to say so; check that flag and tell the teacher plainly that nothing is filed under that name, here is what she does have. Optionally pass `limit` (default 20). Use this to answer what a scholar produced ON PAPER and what the observer saw in it — separate from their tutor sessions (get_scholar_sessions) and their uploaded source documents/assessments (get_scholar_documents). Teacher/admin only.",
+      "Get a scholar's scanned/uploaded WORK — the worksheets, drawings, and photos of physical builds a teacher scanned or uploaded (\"learning prints\"), newest first. Each item has its title, its teacher-assigned name (label — what the school calls it), the document's printed heading (documentHeading — what the page prints on itself, e.g. \"I. STRENGTHS AND INTERESTS\"), the AI caption describing the work, source, when it came in (createdAt), the day the work was done when that differs (workDate: the date written on the page or set by staff; null means it was done the day it came in — place the work and its observations on that day, not the scan day), whether it's tied to an assignment/activity, processing status, a short preview of the transcribed text, and — crucially — its `scanObservations`: AI observer evidence read straight off that physical page (each with concept, mastery level, evidence, and misconception fields when the observer flagged one). Pass `scholarName` (required). Optionally pass `query` to filter to work whose teacher-assigned label, printed heading, title, or caption contains that text (case-insensitive). When a query matches nothing this tool does NOT dead-end — it falls back to the scholar's most recent scanned work and sets `queryMatched: false` to say so; check that flag and tell the teacher plainly that nothing is filed under that name, here is what she does have. Optionally pass `limit` (default 20). Use this to answer what a scholar produced ON PAPER and what the observer saw in it — separate from their tutor sessions (get_scholar_sessions) and their uploaded source documents/assessments (get_scholar_documents). Teacher/admin only.",
     inputSchema: {
       type: "object" as const,
       properties: {
@@ -849,7 +1054,7 @@ export async function makeScholarReadTools(
     description: institutionId
       ? "Get the current school's upcoming no-school days — holidays, breaks, and staff-development days — plus its calendar-subscription address. Use it for any question about days off, holidays, breaks, when school is closed, whether there's school on a given date, or how to add the school calendar to a phone or calendar app. The caller's school is already resolved, so do not look up or supply a scholar. `kind: \"staffOnly\"` means no school for scholars but faculty are in-service. Only closures are on this calendar; it is not a class schedule or an assignment due-date list."
       : isParent
-        ? "Get the school's upcoming no-school days — holidays, breaks, and staff-development days — for the school a named child attends, the calendar-subscription address for that school, and the child's homework plan (`homeworkPlan`: every homework item the child's teachers have given that is due from last week on, or with no due date and given from last week on, finished or not, with its title, subject, teacher, due day, and whether it is done away from the BunnyPad). Use it for any question about days off, whether there's school on a given date, adding the school calendar to a phone, or what homework is coming up and when it is due. `kind: \"staffOnly\"` means no school for scholars but faculty are in-service. The plan carries no done or late status, so never say whether the child has done something."
+        ? "Get the school's upcoming no-school days — holidays, breaks, and staff-development days — for the school a named child attends, the calendar-subscription address for that school, the child's homework plan (`homeworkPlan`: every homework item the child's teachers have given that is due from last week on, or with no due date and given from last week on, finished or not, with its title, subject, teacher, due day, whether it is done away from the BunnyPad, and its `status`), and `openFromClass`: classwork a teacher gave in class and left open until a set day (`openUntil`) so the child can finish it. `openFromClass` is not homework and is never late. Use it for any question about days off, whether there's school on a given date, adding the school calendar to a phone, what homework is coming up and when it is due, and what is finished, left or overdue. `status` is \"finished\", \"not finished\", \"overdue\" (its due day has passed and it isn't finished), or \"not marked\": work done away from the BunnyPad that nobody has marked finished in Rabbithole, so Rabbithole can't tell whether it is done; never call that overdue. `kind: \"staffOnly\"` means no school for scholars but faculty are in-service."
         : "Get the school's upcoming no-school days — holidays, breaks, and staff-development days — for the school a named scholar attends, plus the calendar-subscription address for that school. Use it for any question about days off, holidays, breaks, when school is closed, whether there's school on a given date, or how to add the school calendar to a phone or calendar app. `kind: \"staffOnly\"` means no school for scholars but faculty are in-service. Only closures are on this calendar; it is not a class schedule or an assignment due-date list.",
     inputSchema: calendarInputSchema,
     run: async (input) => {
@@ -894,8 +1099,9 @@ export async function makeScholarReadTools(
       const siteBase = process.env.CONVEX_SITE_URL ?? "";
       // A parent's calendar also carries the child's homework plan: the same
       // list the portal's Homework tab shows (parents.homeworkPlanForScholar),
-      // plan only, with no done or late status. `scholar` is already confined
-      // to this parent's own children by resolveScholar.
+      // plus where each item stands (parents.homeworkItemStatus), so the aide
+      // can answer "what's overdue?". `scholar` is already confined to this
+      // parent's own children by resolveScholar.
       const homeworkPlan =
         isParent && scholar
           ? await ctx.runQuery(internal.parents.getChildHomeworkPlan, {
@@ -907,42 +1113,60 @@ export async function makeScholarReadTools(
       // model put Friday's work in "next week").
       const planNowMs = Date.now();
       const planTimeZone = homeworkPlan?.timeZone || calendar.timeZone;
+      const planDay = (at: number) =>
+        new Intl.DateTimeFormat("en-US", {
+          timeZone: planTimeZone,
+          weekday: "short",
+          month: "short",
+          day: "numeric",
+        }).format(new Date(at));
+      // Where each item stands, said the same way in both lists.
+      const describe = (item: NonNullable<typeof homeworkPlan>["items"][number]) => ({
+        title: item.title,
+        subject: item.subject,
+        teacher: item.teacherName,
+        awayFromBunnyPad: item.awayFromBunnyPad,
+        status: item.status,
+        ...(item.status === "not marked"
+          ? {
+              statusNote:
+                "Done away from the BunnyPad and not marked finished in Rabbithole, so Rabbithole can't tell whether it's done. The teacher knows.",
+            }
+          : {}),
+      });
+      // TRA-724's split, the one the portal's Homework tab draws: open-until
+      // work is classwork left open for a few days, so it goes in its own
+      // list and never reads as homework. Nov 23: a parent texted "Homework
+      // for <child>" and got three science lessons done in class, because the
+      // tool still handed them over in the homework list. Like the portal,
+      // only windows still open today are listed.
+      const split = homeworkPlan ? splitOpenFromClass(homeworkPlan.items) : null;
+      const planToday = dayKeyForTimezone(planNowMs, planTimeZone);
       return JSON.stringify({
         scholar: scholar?.name,
         school: calendar.schoolName,
         today: calendar.today,
         timeZone: calendar.timeZone,
         upcomingClosures: calendar.upcoming,
-        ...(homeworkPlan
+        ...(split
           ? {
-              homeworkPlan: homeworkPlan.items.map((item) => ({
-                title: item.title,
-                subject: item.subject,
-                teacher: item.teacherName,
-                due: item.dueAt
-                  ? new Intl.DateTimeFormat("en-US", {
-                      timeZone: homeworkPlan.timeZone || calendar.timeZone,
-                      weekday: "short",
-                      month: "short",
-                      day: "numeric",
-                    }).format(new Date(item.dueAt))
-                  : null,
-                // Open until that day, then gone from the child's list (never late).
-                ...(item.openUntil
-                  ? {
-                      openUntil: new Intl.DateTimeFormat("en-US", {
-                        timeZone: homeworkPlan.timeZone || calendar.timeZone,
-                        weekday: "short",
-                        month: "short",
-                        day: "numeric",
-                      }).format(new Date(item.openUntil - 1)),
-                    }
-                  : {}),
+              homeworkPlan: split.due.map((item) => ({
+                ...describe(item),
+                due: item.dueAt ? planDay(item.dueAt) : null,
                 // "this week", "next week", …; undated work has none, and
                 // JSON.stringify leaves an undefined key out.
                 week: homeworkPlanWeek(item, planNowMs, planTimeZone) ?? undefined,
-                awayFromBunnyPad: item.awayFromBunnyPad,
               })),
+              openFromClass: split.openFromClass
+                .filter(
+                  (item) => openUntilDayKey(item.openUntil!, planTimeZone) >= planToday,
+                )
+                .map((item) => ({
+                  ...describe(item),
+                  // Open until the end of that day, then gone from the
+                  // child's list, finished or not. Never late.
+                  openUntil: planDay(item.openUntil! - 1),
+                })),
             }
           : {}),
         // Per-school by construction — never hand out the bare /calendar.ics.
@@ -965,9 +1189,11 @@ export async function makeScholarReadTools(
     getScholarSeedsTool,
     getScholarObservationsTool,
     getScholarSessionsTool,
+    getScholarRecentDaysTool,
     getSessionTranscriptTool,
     getScholarWebActivityTool,
     getScholarPracticeTool,
+    getScholarReadingWritingTool,
     getScholarMathCheckInTool,
     getScholarDocumentsTool,
     getScholarWorkSamplesTool,
@@ -975,7 +1201,10 @@ export async function makeScholarReadTools(
   ];
 
   const allowSet = new Set<string>(
-    allowedScholarReadTools(role, { hasSchoolOperationsAccess }),
+    allowedScholarReadTools(role, {
+      hasSchoolOperationsAccess,
+      guardianScopedParentAide: parentAideFluentSkills,
+    }),
   );
   return all.filter((t) => allowSet.has(t.name));
 }

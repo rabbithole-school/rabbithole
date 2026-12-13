@@ -48,9 +48,9 @@ import {
   ScrollView,
   StyleSheet,
   Text,
-  TextInput,
   View,
 } from "react-native";
+import type { ScrollViewInstance, TextInputInstance } from "react-native";
 import { Stack, useRouter } from "expo-router";
 import {
   TileSessionMenu,
@@ -129,6 +129,12 @@ import {
   type AppTutorUpdateBatch,
 } from "../../../vendor/shared/appTutorRequest";
 import { isQuietAppUpdatePlaceholder } from "../../../vendor/shared/streamRetry";
+import {
+  SEND_APP_CONFIRM,
+  SEND_APP_FAILED,
+  SEND_APP_LABEL,
+  SEND_APP_SENT,
+} from "../../../vendor/shared/finishAndSend";
 import {
   THREAD_LOAD_EARLIER_DISTANCE,
   earlierThreadPin,
@@ -310,10 +316,16 @@ export function VibecodeScreen({
   const [drawerTab, setDrawerTab] = useState<DrawerTabId>("chat");
   // The provocation last seen in the Flair tab; a new one dots the tab.
   const [seenProvocation, setSeenProvocation] = useState<string | null>(null);
-  // The Send to teacher sheet (top bar pill).
-  const [sendSheetOpen, setSendSheetOpen] = useState(false);
-  // When this screen last sent the app to the teacher (a quiet chat line).
-  const [sentToTeacherAt, setSentToTeacherAt] = useState<number | null>(null);
+  // The Send to teacher sheet (top bar pill): "ask" before a send, then the
+  // receipt once it lands. "justSent" lives only between the send resolving
+  // and the sheet's own close, which turns it into "sent" so the receipt
+  // shows in the same pop-up instead of the pop-up vanishing.
+  const [sendSheet, setSendSheet] = useState<"ask" | "justSent" | "sent" | null>(null);
+  // The app's code as this screen last sent it. While the app on screen is
+  // still that copy, the pill reads "Sent" and the chat carries a quiet line;
+  // a new build means the teacher's copy is older, so both go back to
+  // offering Send to teacher.
+  const [sentAppContent, setSentAppContent] = useState<string | null>(null);
   // The floating chat panel: the voice key or ⌘/ with the chat drawer closed
   // (src/lib/voiceKey.ts). It shows the turns after `afterId`, so the card
   // holds only this exchange; `via` is the key that opened it, so cancelling
@@ -325,7 +337,7 @@ export function VibecodeScreen({
   const [floatingFocusRequest, setFloatingFocusRequest] = useState(0);
   // The mode the person ASKED for (null = never touched the control, so the
   // derived default applies). The live `mode` below clamps it against the
-  // server's verdict, so a locked or hidden Edit can never be the live mode —
+  // server's verdict, so a hidden Edit can never be the live mode —
   // including when the verdict flips mid-session (a completion lands and the
   // scholar's Edit unlocks, or a teacher's access is withdrawn).
   const [modeRequest, setModeRequest] = useState<WorkshopMode | null>(null);
@@ -373,7 +385,7 @@ export function VibecodeScreen({
   // scheduled — keeps the live card up through the orphan-window wait / relaunch
   // so the settled state only appears once the build has truly stopped.
   const [buildLaunching, setBuildLaunching] = useState(false);
-  const scrollRef = useRef<ScrollView>(null);
+  const scrollRef = useRef<ScrollViewInstance>(null);
   // The chat follows new content only while the scholar is reading its end.
   // Scrolled up, or with a finger on the list, it stays where they put it: a
   // reply streaming in used to yank it back down mid-drag, which made the
@@ -392,8 +404,8 @@ export function VibecodeScreen({
     // read as "scrolled away from the end" and stop the follow.
     scrollRef.current?.scrollToEnd({ animated: false });
   };
-  const composerRef = useRef<TextInput>(null);
-  const floatingComposerRef = useRef<TextInput>(null);
+  const composerRef = useRef<TextInputInstance>(null);
+  const floatingComposerRef = useRef<TextInputInstance>(null);
   const authToken = useAuthToken();
   // Aborts the in-flight tutor stream on Stop / steer. The turn-seq guard keeps
   // an aborted turn's cleanup from clobbering the turn that replaced it.
@@ -708,6 +720,9 @@ export function VibecodeScreen({
     isSessionOwner &&
     !isFreePlay &&
     questSession === null;
+  // The teacher has the app exactly as it is on screen.
+  const appSentAsShown =
+    sentAppContent !== null && sentAppContent === htmlArtifact?.content;
 
   const waitForRenderedArtifact = useCallback(
     async (
@@ -1672,7 +1687,9 @@ export function VibecodeScreen({
       artifactId: htmlArtifact._id,
       intent: "send",
     });
-    setSentToTeacherAt(Date.now());
+    setSentAppContent(htmlArtifactRef.current?.content ?? htmlArtifact.content);
+    setSendSheet("justSent");
+    Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
   };
 
   // App → tutor updates (asks and character/judge events) wait in one queue
@@ -2243,12 +2260,15 @@ export function VibecodeScreen({
                 </Text>
               ) : null}
               {canSendToTeacher && htmlArtifact ? (
+                // Once sent, the pill shows it (like homework's "Done"); a
+                // tap still sends a newer copy.
                 <HeaderPillButton
-                  icon={TEACHER_HANDOFF_ICON}
-                  label="Send to teacher"
+                  icon={appSentAsShown ? "checkmark.circle.fill" : TEACHER_HANDOFF_ICON}
+                  label={appSentAsShown ? SEND_APP_SENT.pill : SEND_APP_LABEL}
+                  accessibilityLabel={appSentAsShown ? SEND_APP_SENT.title : SEND_APP_LABEL}
                   onPress={() => {
                     Haptics.selectionAsync();
-                    setSendSheetOpen(true);
+                    setSendSheet("ask");
                   }}
                   disabled={streaming || hostError !== null}
                 />
@@ -2363,6 +2383,7 @@ export function VibecodeScreen({
       openYourWork,
       startPresenting,
       canSendToTeacher,
+      appSentAsShown,
       questPill,
       streaming,
       hostError,
@@ -3075,9 +3096,9 @@ export function VibecodeScreen({
               shownMessages.map(renderMessage)
             )}
             <RuleChips events={trailingRuleEvents} onOpen={openRuleCard} />
-            {sentToTeacherAt ? (
+            {appSentAsShown ? (
               <Text style={[styles.sentLine, { color: colors.fgMuted }]}>
-                Sent to your teacher
+                {SEND_APP_SENT.title}
               </Text>
             ) : null}
             {streamingRow}
@@ -3097,15 +3118,27 @@ export function VibecodeScreen({
       </Drawer>
 
       {/* Send to teacher hands the teacher a snapshot of the app. It never
-          ends play. */}
+          ends play. Once the send lands, the same pop-up says so. */}
       <TeacherHandoffSheet
-        open={sendSheetOpen && !presentingApp}
-        onClose={() => setSendSheetOpen(false)}
-        title="Send to your teacher"
-        body="Your teacher gets a copy of your app as it is right now. You can keep building after."
-        secondary={{ label: "Cancel" }}
-        primary={{ label: "Send", busyLabel: "Sending…", onPress: handleSendToTeacher }}
-        failedText="Couldn’t send. Try again."
+        open={sendSheet !== null && !presentingApp}
+        onClose={() => setSendSheet((s) => (s === "justSent" ? "sent" : null))}
+        {...(sendSheet === "justSent" || sendSheet === "sent"
+          ? {
+              title: SEND_APP_SENT.title,
+              body: SEND_APP_SENT.body,
+              primary: { label: SEND_APP_SENT.close },
+            }
+          : {
+              title: SEND_APP_CONFIRM.title,
+              body: SEND_APP_CONFIRM.body,
+              secondary: { label: SEND_APP_CONFIRM.cancel },
+              primary: {
+                label: SEND_APP_CONFIRM.confirm,
+                busyLabel: "Sending…",
+                onPress: handleSendToTeacher,
+              },
+            })}
+        failedText={SEND_APP_FAILED}
       />
 
       <FloatingChatPanel

@@ -701,7 +701,6 @@ describe("nextPractice — frontierAllowedStrands (focus mode)", () => {
     const q = nextPractice(keys, [], stateOfFrom(states), NOW, 12, {
       strandOf: strandOfFrom(strands),
       frontierAllowedStrands: [],
-      remediationSkillKey: "a_new",
       maxActiveStrands: 5,
     });
     expect(keysOf(q)).toEqual(["a_due", "b_due"]);

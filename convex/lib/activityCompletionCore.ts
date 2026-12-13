@@ -12,7 +12,7 @@
  * process-state fast-forward, so a schema or dedupe change can't desync the
  * three paths.
  */
-import type { MutationCtx } from "../_generated/server";
+import type { MutationCtx, QueryCtx } from "../_generated/server";
 import type { Doc, Id } from "../_generated/dataModel";
 import type { ScheduleEntry } from "./pushes";
 import {
@@ -20,6 +20,7 @@ import {
   maybeMarkCompletedSeedsForSession,
 } from "./seeds";
 import { maybeAwardUnitBadge } from "./badgeAward";
+import { flushObserverRun } from "../analysisHelpers";
 
 /** "A scholar did this" — the one provenance vocabulary (T12). */
 export type ScholarMarkSource = NonNullable<Doc<"activityCompletions">["source"]>;
@@ -44,8 +45,7 @@ export function isScholarHomeworkMark(
  * does records a completion for it — lesson-less web work is refused by
  * `markComplete` and `webActivitySessions.finalize` alike. Nothing downstream
  * needs the lesson: the completion core leaves lessonId/unitId unset and the
- * unit badge / seed reconcilers no-op. The end-of-day check-in reads this too,
- * so it never asks a teacher a question the write can't act on.
+ * unit badge / seed reconcilers no-op.
  */
 export function teacherCanMarkCompleteForGroup(
   assignment: Doc<"assignments">,
@@ -75,6 +75,28 @@ export function scholarCanSelfMarkHomeworkKind(
   activity: Pick<Doc<"activities">, "kind">,
 ): boolean {
   return activity.kind === "offline" || activity.kind === "web";
+}
+
+/**
+ * Has this scholar finished this activity under this assignment? The one
+ * read of "finished": an assignment-scoped `activityCompletions` row. The
+ * scholar's Now tab (`completedByMe`, via assignments.ts
+ * `enrichScheduleEntryForScholar`), the teacher's homework outcomes and the
+ * parent aide's homework status all ask it this way.
+ */
+export async function findAssignmentCompletion(
+  ctx: QueryCtx | MutationCtx,
+  scholarId: Id<"users">,
+  assignmentId: Id<"assignments">,
+  activityId: Id<"activities">,
+): Promise<Doc<"activityCompletions"> | null> {
+  return await ctx.db
+    .query("activityCompletions")
+    .withIndex("by_scholar_assignment", (q) =>
+      q.eq("scholarId", scholarId).eq("assignmentId", assignmentId),
+    )
+    .filter((q) => q.eq(q.field("activityId"), activityId))
+    .first();
 }
 
 /**
@@ -242,6 +264,9 @@ export async function fastForwardSessionCompletion(
       activityCompletedAt: Date.now(),
       activityCompletionMessageId: undefined,
     });
+    // The scholar's ending: read now rather than after the quiet stretch, so
+    // the completion card's recap and any last alert arrive while they're here.
+    await flushObserverRun(ctx, sessionId);
   }
   await maybeMarkCompletedSeedsForSession(ctx, sessionId);
   const state = await ctx.db

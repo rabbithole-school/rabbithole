@@ -3,8 +3,8 @@
 // After a cohort has done an activity, this rolls up the most interesting
 // real moments — mastery breakthroughs, flagged misconceptions, strong
 // learning signals, cross-domain insights — from the observer's output
-// across that activity's real sessions, scores each (lib/momentInterest),
-// and serves a deck the teacher triages (keep / dismiss). Kept moments are
+// across that activity's real sessions, orders them by kind then newest
+// (lib/momentKind.ts), and serves a deck the teacher triages (keep / dismiss). Kept moments are
 // where the teacher acts (log an observation, add a directive — reusing the
 // existing mutations). Pairs with `activityReflections` (the curriculum
 // self-reflection). See the TODO + review/curriculum-rehearse-and-maturity.md.
@@ -28,13 +28,10 @@ import type { QueryCtx } from "./_generated/server";
 import type { Doc, Id } from "./_generated/dataModel";
 import { sessionSignalMeta } from "../shared/learningSignals";
 import {
-  scoreMastery,
-  scoreSignal,
-  scoreConnection,
+  byKindThenNewest,
+  masteryMomentKind,
   type MomentKind,
-} from "./lib/momentInterestingness";
-import { requireTeacherOrSelf } from "./lib/auth";
-import { requireActiveScholarAccess } from "./lib/access";
+} from "./lib/momentKind";
 import { timeZoneForScholar } from "./lib/institutionTime";
 import { dayStartForDayKey, shiftDayKey } from "../shared/institutionDay";
 
@@ -106,7 +103,7 @@ type Moment = {
   source: "mastery" | "signal" | "connection";
   sourceId: string;
   kind: MomentKind;
-  score: number;
+  at: number; // when the observer recorded it; the tiebreak within a kind
   scholarId: Id<"users">;
   scholarName: string;
   // The session (transcript) the moment came from — teacher-only. Null for a
@@ -121,8 +118,8 @@ type Moment = {
 };
 
 /**
- * The Key Moments deck for one activity: `pending` (untriaged, sorted by
- * interestingness) + `kept` (saved for action). Dismissed moments are
+ * The Key Moments deck for one activity: `pending` (untriaged, by kind then
+ * newest) + `kept` (saved for action). Dismissed moments are
  * hidden. Scoped to the calling teacher's triage state.
  */
 export const forActivity = authedQuery({
@@ -180,12 +177,11 @@ export const forActivity = authedQuery({
         .collect();
       for (const o of mastery) {
         if (o.isSuperseded) continue;
-        const { score, kind } = scoreMastery(o);
         moments.push({
           source: "mastery",
           sourceId: o._id,
-          kind,
-          score,
+          kind: masteryMomentKind(o),
+          at: o.observedAt,
           scholarId: o.scholarId,
           scholarName: await nameOf(o.scholarId),
           sessionId: sessionLink(s._id),
@@ -204,12 +200,11 @@ export const forActivity = authedQuery({
         .withIndex("by_session", (q) => q.eq("sessionId", s._id))
         .collect();
       for (const sig of signals) {
-        const { score, kind } = scoreSignal(sig);
         moments.push({
           source: "signal",
           sourceId: sig._id,
-          kind,
-          score,
+          kind: "signal",
+          at: sig._creationTime,
           scholarId: sig.scholarId,
           scholarName: await nameOf(sig.scholarId),
           sessionId: sessionLink(s._id),
@@ -224,12 +219,11 @@ export const forActivity = authedQuery({
         .withIndex("by_session", (q) => q.eq("sessionId", s._id))
         .collect();
       for (const c of conns) {
-        const { score, kind } = scoreConnection(c);
         moments.push({
           source: "connection",
           sourceId: c._id,
-          kind,
-          score,
+          kind: "insight",
+          at: c._creationTime,
           scholarId: c.scholarId,
           scholarName: await nameOf(c.scholarId),
           sessionId: sessionLink(s._id),
@@ -244,13 +238,13 @@ export const forActivity = authedQuery({
     const limit = args.limit ?? 40;
     const verdict = (m: Moment) =>
       verdictByKey.get(`${m.source}:${m.sourceId}`) ?? null;
-    const byScore = (a: Moment, b: Moment) => b.score - a.score;
-
     const pending = moments
       .filter((m) => verdict(m) === null)
-      .sort(byScore)
+      .sort(byKindThenNewest)
       .slice(0, limit);
-    const kept = moments.filter((m) => verdict(m) === "kept").sort(byScore);
+    const kept = moments
+      .filter((m) => verdict(m) === "kept")
+      .sort(byKindThenNewest);
 
     return {
       pending,
@@ -278,19 +272,17 @@ export const forActivity = authedQuery({
  *     returned only so a teacher-facing caller / the grounded letter generator
  *     can reason over it; the print layer must read `scholarVerbatim` only.
  *
- * `collectScholarDayMoments` (below) always returns the rich, `observerAnalysis`-
- * bearing row — it has no identity to gate on. The boundary is enforced one
- * layer up, in `forScholarDay`: a scholar reading their OWN day gets the field
- * stripped from every row entirely (never nulled/emptied — a client must never
- * see even an empty `observerAnalysis` key on a self read). Teacher reads (via
- * `forScholarDay`) and the no-identity cron read (`forScholarDayInternal`) keep
- * the full row.
+ * `collectScholarDayMoments` (below) returns the rich, `observerAnalysis`-
+ * bearing row and has no identity to gate on. Its one caller is the no-identity
+ * cron read (`forScholarDayInternal`), so the row never reaches a client; any
+ * future client-facing read must strip `observerAnalysis` for a scholar reading
+ * their own day (remove the key entirely, never null it).
  */
 type ScholarDayMoment = {
   source: "mastery" | "signal" | "connection";
   sourceId: string;
   kind: MomentKind;
-  score: number;
+  at: number; // when the observer recorded it; the tiebreak within a kind
   scholarId: Id<"users">;
   sessionId: Id<"sessions"> | null;
   label: string; // the headline (concept / signal name / domains)
@@ -300,25 +292,19 @@ type ScholarDayMoment = {
 };
 
 /**
- * The most interesting Key Moments for ONE scholar on ONE institution-local
- * day — the by-scholar-and-day counterpart of `forActivity` (which is by
- * activity, across a cohort). Same sources (mastery / signals / connections),
- * same scorer, same exclusions (superseded mastery rows, test-drive sessions).
- * A row belongs to `dayKey` when its own timestamp — mastery `observedAt`,
- * signal/connection `_creationTime` — falls in that local day for the SCHOLAR's
- * institution timezone (never UTC). Sorted by interestingness, capped by limit.
- */
-/**
- * The gather → day-filter → score → sort core of the by-scholar-and-day Key
- * Moments read, with NO auth. It has two real consumers with different identity
- * shapes: `forScholarDay` (an `authedQuery`, teacher-/self-facing) gates on the
- * caller and then calls this; the Special Delivery generator runs from a cron
- * as an internal action with no user identity and reaches it via the
- * `forScholarDayInternal` wrapper. Callers MUST enforce access before calling.
+ * Every Key Moment for ONE scholar on ONE institution-local day, newest first —
+ * the by-scholar-and-day counterpart of `forActivity` (which is by activity,
+ * across a cohort). Same sources (mastery / signals / connections) and
+ * exclusions (superseded mastery rows, test-drive sessions). A row belongs to
+ * `dayKey` when its own timestamp — mastery `observedAt`, signal/connection
+ * `_creationTime` — falls in that local day for the SCHOLAR's institution
+ * timezone (never UTC). No cut and no kind order: the Special Delivery
+ * generator picks from the whole day. NO auth; the only caller is the cron
+ * read `forScholarDayInternal`.
  */
 export async function collectScholarDayMoments(
   ctx: QueryCtx,
-  args: { scholarId: Id<"users">; dayKey: string; limit?: number },
+  args: { scholarId: Id<"users">; dayKey: string },
 ): Promise<ScholarDayMoment[]> {
   const timeZone = await timeZoneForScholar(ctx, args.scholarId);
   // The institution-local day's [start, end) epoch bounds, used to range on
@@ -359,12 +345,11 @@ export async function collectScholarDayMoments(
   for (const o of mastery) {
     if (o.isSuperseded) continue;
     if (await isTestDriveSession(o.sessionId)) continue;
-    const { score, kind } = scoreMastery(o);
     moments.push({
       source: "mastery",
       sourceId: o._id,
-      kind,
-      score,
+      kind: masteryMomentKind(o),
+      at: o.observedAt,
       scholarId: o.scholarId,
       sessionId: o.sessionId ?? null,
       label: o.conceptLabel,
@@ -388,12 +373,11 @@ export async function collectScholarDayMoments(
     .collect();
   for (const sig of signals) {
     if (await isTestDriveSession(sig.sessionId)) continue;
-    const { score, kind } = scoreSignal(sig);
     moments.push({
       source: "signal",
       sourceId: sig._id,
-      kind,
-      score,
+      kind: "signal",
+      at: sig._creationTime,
       scholarId: sig.scholarId,
       sessionId: sig.sessionId,
       label: sessionSignalMeta(sig.signalType)?.teacherLabel ?? sig.signalType,
@@ -414,12 +398,11 @@ export async function collectScholarDayMoments(
     .collect();
   for (const c of conns) {
     if (await isTestDriveSession(c.sessionId)) continue;
-    const { score, kind } = scoreConnection(c);
     moments.push({
       source: "connection",
       sourceId: c._id,
-      kind,
-      score,
+      kind: "insight",
+      at: c._creationTime,
       scholarId: c.scholarId,
       sessionId: c.sessionId,
       label: c.conceptLabels.join(" ↔ "),
@@ -429,55 +412,21 @@ export async function collectScholarDayMoments(
     });
   }
 
-  const limit = args.limit ?? 12;
-  return moments.sort((a, b) => b.score - a.score).slice(0, limit);
+  return moments.sort((a, b) => b.at - a.at);
 }
 
-export const forScholarDay = authedQuery({
-  args: {
-    scholarId: v.id("users"),
-    dayKey: v.string(),
-    limit: v.optional(v.number()),
-  },
-  handler: async (ctx, args) => {
-    // Same access vocabulary as the sibling *ForScholar reads
-    // (masteryObservations.listForScholar, sessionSignals.signalProfile):
-    // self may read their own; a teacher only within their active
-    // institution context. A role check alone would be a cross-tenant leak.
-    const isTeacher = requireTeacherOrSelf(ctx.user, args.scholarId);
-    if (isTeacher) {
-      await requireActiveScholarAccess(ctx, ctx.user, args.scholarId);
-    }
-
-    const moments = await collectScholarDayMoments(ctx, args);
-
-    // ⚠️ REDACTION BOUNDARY (continued from the type comment above): a
-    // scholar reading their OWN day must never receive `observerAnalysis` —
-    // it is teacher-facing analysis of the scholar, not something to hand
-    // back to them. Strip the field entirely (never null it out) rather than
-    // leaving it present-but-empty, so a client can't accidentally surface a
-    // falsy-but-present field. Teacher and internal (cron) callers keep the
-    // full, rich row.
-    if (!isTeacher) {
-      return moments.map(({ observerAnalysis: _observerAnalysis, ...safe }) => safe);
-    }
-    return moments;
-  },
-});
-
 /**
- * No-identity counterpart of `forScholarDay` for the Special Delivery
- * generator, which runs from a cron as an internal action with no user to gate
- * on. Same gather/day-filter/score/sort core; the redaction boundary
- * (`scholarVerbatim` vs. `observerAnalysis`) is preserved by the shared return
- * shape. Only reachable from trusted server code — internal functions are not
- * exposed to clients.
+ * The scholar's whole day, newest first, for the Special Delivery generator,
+ * which runs from a cron as an internal action with no user to gate on. No
+ * cut: the letter's candidate selection and its writer choose which moments to
+ * use. The redaction boundary (`scholarVerbatim` vs. `observerAnalysis`) is
+ * kept by the return shape. Only reachable from trusted server code — internal
+ * functions are not exposed to clients.
  */
 export const forScholarDayInternal = internalQuery({
   args: {
     scholarId: v.id("users"),
     dayKey: v.string(),
-    limit: v.optional(v.number()),
   },
   handler: async (ctx, args) => await collectScholarDayMoments(ctx, args),
 });

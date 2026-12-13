@@ -32,6 +32,9 @@ vi.mock("convex/react", async (importOriginal) => {
       args === "skip"
         ? undefined
         : convex.answers.get(getFunctionName(reference as never)),
+    // The Pace lens's per-scholar reads (hooks/usePerScholarQuery.ts) stay
+    // loading here: these tests never turn that lens on.
+    useQueries: () => ({}),
     useMutation: () => async (args: Record<string, unknown>) => {
       convex.calls.push(args);
       if (convex.reject) throw new Error(convex.reject);

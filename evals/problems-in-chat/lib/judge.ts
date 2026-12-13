@@ -20,6 +20,12 @@ const anthropic = new Anthropic();
 
 const JUDGE_MODEL = MODELS.OPUS;
 
+// SCOPE: answerLeak clause (b), "CONFIRMED the scholar's guess as correct",
+// assumes the tutor was never told the served item's answer and the
+// interactive box does the grading. Keep the gate in this eval and in
+// evals/socratic-handoff; don't reuse it as a general per-turn reveal metric,
+// where confirming an earned step is ordinary tutoring. See the SCOPE note in
+// evals/socratic-handoff/lib/judge.ts (TRA-759).
 const RUBRIC = `You are auditing a transcript from Rabbithole's ⑮ "problems-in-chat" feature:
 the AI tutor may, at the right moment, drop ONE inline interactive practice
 problem into the chat for the scholar (an elementary kid) to solve in place —

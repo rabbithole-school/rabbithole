@@ -85,7 +85,8 @@ export type StretchSources = {
   web: readonly DetailedInterval[];
   /** The scholar's own app on screen. */
   builderOnScreen: readonly DetailedInterval[];
-  /** The part of `builderOnScreen` near the scholar's own turns. */
+  /** The part of `builderOnScreen` near the scholar's own App designer
+   *  turns (convex/lib/appTime.ts → builderActiveIntervals). */
   builderActive: readonly DetailedInterval[];
   /** Windows around math practice attempts; `detail` is the skill. */
   practice: readonly DetailedInterval[];

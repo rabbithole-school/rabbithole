@@ -1,5 +1,6 @@
 import { v } from "convex/values";
 import { internalMutation, internalQuery, type MutationCtx } from "./_generated/server";
+import { paginationOptsValidator } from "convex/server";
 import { api, internal } from "./_generated/api";
 import { Id, type Doc } from "./_generated/dataModel";
 import { authedAction, authedQuery, teacherMutation } from "./lib/customFunctions";
@@ -15,13 +16,30 @@ import { conceptLabelsNearDuplicate, AUTO_MERGE_THRESHOLD } from "./lib/conceptL
 import { requireActiveScholarAccess } from "./lib/access";
 import { normalizeLabel } from "./lib/nodeDepthHelpers";
 import { WHOLE_NUMBER_ARITHMETIC_DOMAIN } from "./seed/wholeNumberArithmeticGraph";
-import { pcmDimensionValidator } from "./lib/pcm";
 import {
   loadKnowledgeNodes,
   matchObservationToDeclaredTargets,
   matchObservationToKnowledgeNode,
   resolveObservationNodeKey,
 } from "./lib/knowledgeNodeResolver";
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * Whether note `a` is newer evidence than note `b`, for the near-duplicate
+ * floor below. More than a day apart, the later `observedAt` wins: a scanned
+ * page dated by what it says is older than last week's session note, however
+ * late it was scanned. Within a day the later write wins, as it always has,
+ * since an observer revision can quote a turn a little earlier than the note
+ * it revises.
+ */
+function isNewerEvidence(
+  a: Pick<Doc<"masteryObservations">, "observedAt" | "_creationTime">,
+  b: Pick<Doc<"masteryObservations">, "observedAt" | "_creationTime">,
+): boolean {
+  if (Math.abs(a.observedAt - b.observedAt) > DAY_MS) return a.observedAt > b.observedAt;
+  return a._creationTime > b._creationTime;
+}
 
 // Write-path dedup BACKSTOP for the observer's mastery record. Supersession is
 // otherwise 100% model-directed, and at scale the model under-consolidates —
@@ -30,8 +48,17 @@ import {
 // same-scholar, same-domain observation whose label is a lexical near-duplicate
 // the model didn't already collapse, keeping the new (freshest, now better-
 // calibrated) row. The prompt's consolidation rules remain the primary, semantic
-// mechanism; this only guarantees a structural floor. Misconceptions are exempt
-// (their own open/addressed lifecycle). See evals/observer/FINDINGS-rigor.md.
+// mechanism; this only guarantees a structural floor. See
+// evals/observer/FINDINGS-rigor.md.
+//
+// A misconception only ever merges with another misconception, and a
+// demonstration never with a misconception: the evidence class is part of what
+// the row says. Within the class the newest row stays current, which is the
+// lifecycle the schema describes (a re-observed misconception is a fresh open
+// row that supersedes the old one, addressed or not). Misconceptions used to be
+// exempt altogether, so the observer re-filing one wrong idea on every run left
+// identical open copies (one scholar had the same wrong belief four times), and
+// a teacher marking one copy addressed left the rest open.
 //
 // Mode via OBSERVER_DEDUP_MODE env (default "enforce"): "enforce" supersedes,
 // "shadow" only logs what it WOULD do, "off" disables. Flippable in the Convex
@@ -48,25 +75,90 @@ export async function autoConsolidateDuplicates(
 ): Promise<void> {
   const mode = process.env.OBSERVER_DEDUP_MODE ?? "enforce";
   if (mode === "off") return;
-  // Misconceptions carry their own lifecycle — never auto-merge them.
-  if (args.evidenceType === "misconception_signal") return;
+  const isMisconception = args.evidenceType === "misconception_signal";
 
   const sameBand = await ctx.db
     .query("masteryObservations")
     .withIndex("by_scholar_domain", (q) => q.eq("scholarId", args.scholarId).eq("domain", args.domain))
     .collect();
 
-  for (const old of sameBand) {
-    if (old._id === args.newId) continue;
-    if (old.isSuperseded) continue;
-    if (old.evidenceType === "misconception_signal") continue;
-    if (!conceptLabelsNearDuplicate(old.conceptLabel, args.conceptLabel, AUTO_MERGE_THRESHOLD)) continue;
+  const peers = sameBand.filter(
+    (old) =>
+      old._id !== args.newId &&
+      !old.isSuperseded &&
+      (old.evidenceType === "misconception_signal") === isMisconception &&
+      conceptLabelsNearDuplicate(old.conceptLabel, args.conceptLabel, AUTO_MERGE_THRESHOLD),
+  );
+  // A back-dated note (a scanned page dated by what it says) can be older
+  // than a current note on the same concept. The newer one stays current and
+  // the new row is kept, superseded, as history.
+  const fresh = await ctx.db.get(args.newId);
+  if (fresh && peers.some((old) => isNewerEvidence(old, fresh))) {
+    if (mode === "shadow") {
+      console.log(`[dedup:shadow] would supersede back-dated "${args.conceptLabel}" under a newer near-duplicate`);
+      return;
+    }
+    await ctx.db.patch(args.newId, { isSuperseded: true, autoSuperseded: true });
+    return;
+  }
+
+  const carried = new Set<Id<"standards">>();
+  for (const old of peers) {
     if (mode === "shadow") {
       console.log(`[dedup:shadow] would supersede "${old.conceptLabel}" (${old.masteryLevel}) ← "${args.conceptLabel}"`);
       continue;
     }
     await ctx.db.patch(old._id, { isSuperseded: true, autoSuperseded: true });
+    for (const id of old.rejectedStandardIds ?? []) carried.add(id);
     console.log(`[dedup] auto-superseded near-duplicate "${old.conceptLabel}" (${old.masteryLevel}) ← "${args.conceptLabel}"`);
+  }
+  // A science tag a teacher took off the old note stays off the one that
+  // replaces it (scienceStandards.setTagRejected).
+  if (carried.size > 0) {
+    for (const id of fresh?.rejectedStandardIds ?? []) carried.add(id);
+    await ctx.db.patch(args.newId, { rejectedStandardIds: [...carried] });
+  }
+}
+
+/**
+ * Re-run that floor for a note whose `observedAt` moved (a scan re-dated in
+ * the upload queue): of the note and its near-duplicates, the newest is
+ * current and the rest are superseded. Only rows this floor superseded
+ * (`autoSuperseded`) come back; a note the observer itself replaced stays
+ * replaced.
+ */
+export async function reconsolidateMovedNote(
+  ctx: MutationCtx,
+  noteId: Id<"masteryObservations">,
+): Promise<void> {
+  if ((process.env.OBSERVER_DEDUP_MODE ?? "enforce") !== "enforce") return;
+  const note = await ctx.db.get(noteId);
+  if (!note) return;
+  const isMisconception = note.evidenceType === "misconception_signal";
+  if (note.isSuperseded && !note.autoSuperseded) return;
+  const sameBand = await ctx.db
+    .query("masteryObservations")
+    .withIndex("by_scholar_domain", (q) => q.eq("scholarId", note.scholarId).eq("domain", note.domain))
+    .collect();
+  const cluster = [
+    note,
+    ...sameBand.filter(
+      (row) =>
+        row._id !== note._id &&
+        (row.evidenceType === "misconception_signal") === isMisconception &&
+        (!row.isSuperseded || row.autoSuperseded === true) &&
+        conceptLabelsNearDuplicate(row.conceptLabel, note.conceptLabel, AUTO_MERGE_THRESHOLD),
+    ),
+  ];
+  const newest = cluster.reduce((a, b) => (isNewerEvidence(b, a) ? b : a));
+  for (const row of cluster) {
+    if (row._id === newest._id) {
+      if (row.isSuperseded) {
+        await ctx.db.patch(row._id, { isSuperseded: false, autoSuperseded: undefined });
+      }
+    } else if (!row.isSuperseded) {
+      await ctx.db.patch(row._id, { isSuperseded: true, autoSuperseded: true });
+    }
   }
 }
 
@@ -95,7 +187,6 @@ export const record = internalMutation({
     evidenceType: v.string(),
     attemptContext: v.string(),
     studentInitiated: v.boolean(),
-    standardNotations: v.optional(v.array(v.string())),
     supersedesObservationId: v.optional(v.string()),
     // Optional automaticity reading — set ONLY when the exchange genuinely
     // showed speed/ease. Stamped source "tutor-observed" + timestamped.
@@ -107,9 +198,6 @@ export const record = internalMutation({
     // days-old evidence as new on each pass. Defaults to now() when the caller
     // cannot date the evidence.
     observedAt: v.optional(v.number()),
-    // Optional PCM dimension tag (assessment-and-goals §4), set by the observer
-    // only where clear-cut.
-    pcmDimension: v.optional(pcmDimensionValidator),
   },
   handler: async (ctx, args) => {
     let nodeKey = await resolveObservationNodeKey(ctx, {
@@ -139,26 +227,6 @@ export const record = internalMutation({
       }
     }
 
-    // Resolve standard notations to IDs (if standards table is populated)
-    let standardIds: Id<"standards">[] | undefined = undefined;
-    if (args.standardNotations && args.standardNotations.length > 0) {
-      const resolved = [];
-      for (const notation of args.standardNotations) {
-        let std = await ctx.db
-          .query("standards")
-          .withIndex("by_notation", (q) => q.eq("notation", notation))
-          .first();
-        if (!std) {
-          std = await ctx.db
-            .query("standards")
-            .withIndex("by_asnId", (q) => q.eq("asnId", notation))
-            .first();
-        }
-        if (std) resolved.push(std._id);
-      }
-      if (resolved.length > 0) standardIds = resolved;
-    }
-
     // Handle observer-directed supersession. The id comes from the model, so
     // it can be malformed, from another table, or another scholar's row. Keep
     // it only when it names one of THIS scholar's observations; otherwise drop
@@ -166,11 +234,15 @@ export const record = internalMutation({
     // the insert below and fail the `supersedesId` validator, which aborted
     // the observer's whole write loop for the session.
     let supersedesId: Id<"masteryObservations"> | undefined;
+    let carriedRejections: Id<"standards">[] = [];
     if (args.supersedesObservationId) {
       const obsId = ctx.db.normalizeId("masteryObservations", args.supersedesObservationId);
       const existing = obsId ? await ctx.db.get(obsId) : null;
       if (obsId && existing && existing.scholarId === args.scholarId) {
         supersedesId = obsId;
+        // A science tag a teacher took off the old note stays off the new
+        // one, so the next re-tag can't bring it back.
+        carriedRejections = existing.rejectedStandardIds ?? [];
         if (!existing.isSuperseded) {
           await ctx.db.patch(obsId, { isSuperseded: true });
         }
@@ -196,10 +268,9 @@ export const record = internalMutation({
       evidenceType: args.evidenceType,
       attemptContext: args.attemptContext,
       studentInitiated: args.studentInitiated,
-      standardIds,
       supersedesId,
       isSuperseded: false,
-      pcmDimension: args.pcmDimension,
+      ...(carriedRejections.length > 0 ? { rejectedStandardIds: carriedRejections } : {}),
       // Automaticity, only when the observer actually saw speed/ease (most
       // observations omit it — a normal chat is a weak fluency sensor).
       ...(args.fluencyLevel
@@ -493,36 +564,40 @@ export const withStandardsByScholar = authedQuery({
 });
 
 /**
- * Get all current observations that have no standardIds linked (for backfill).
+ * One page of the whole table for the standards backfill and re-tag
+ * (standardsMapper.backfillAll / rebackfillAll): current notes only, slimmed to
+ * the id, the scholar and whether the tagger has read it. The tagger writes an
+ * empty list for a note it read and found nothing in, so only a missing field
+ * means "not read yet".
+ *
+ * Paged because the table no longer fits in one read: on 2026-12-03 a full
+ * read was 15.1 MB of Convex's 16 MB per-function limit.
  */
-export const unmappedObservations = internalQuery({
-  args: {},
-  handler: async (ctx) => {
-    const all = await ctx.db.query("masteryObservations").collect();
-    return all.filter(
-      (o) => !o.isSuperseded && (!o.standardIds || o.standardIds.length === 0)
-    );
+export const notesPageForTagging = internalQuery({
+  args: { paginationOpts: paginationOptsValidator },
+  handler: async (ctx, args) => {
+    const result = await ctx.db.query("masteryObservations").paginate(args.paginationOpts);
+    return {
+      isDone: result.isDone,
+      continueCursor: result.continueCursor,
+      page: result.page
+        .filter((o) => !o.isSuperseded)
+        .map((o) => ({ _id: o._id, scholarId: o.scholarId, read: o.standardIds !== undefined })),
+    };
   },
 });
 
 /**
- * Get all current (non-superseded) observations regardless of standardIds (for re-backfill).
- */
-export const allCurrentObservations = internalQuery({
-  args: {},
-  handler: async (ctx) => {
-    const all = await ctx.db.query("masteryObservations").collect();
-    return all.filter((o) => !o.isSuperseded);
-  },
-});
-
-/**
- * Clear standardIds on an observation (for re-backfill).
+ * Clear standardIds on observations, so the tagger reads them again (for
+ * re-backfill). Takes a page at a time, so a re-tag of the whole table is a
+ * few mutations, not one per note.
  */
 export const clearStandardIds = internalMutation({
-  args: { observationId: v.id("masteryObservations") },
+  args: { observationIds: v.array(v.id("masteryObservations")) },
   handler: async (ctx, args) => {
-    await ctx.db.patch(args.observationId, { standardIds: undefined });
+    for (const observationId of args.observationIds) {
+      await ctx.db.patch(observationId, { standardIds: undefined });
+    }
   },
 });
 
@@ -545,9 +620,26 @@ export const patchStandardIds = internalMutation({
     standardIds: v.array(v.id("standards")),
   },
   handler: async (ctx, args) => {
-    await ctx.db.patch(args.observationId, {
-      standardIds: args.standardIds,
-    });
+    const obs = await ctx.db.get(args.observationId);
+    if (!obs) return;
+    // A tag a teacher took off stays off, a re-tag included. Matched by code,
+    // because a re-import can leave two standards rows for one code and the
+    // tagger may name a different row than the one the teacher took off.
+    const rejectedIds = obs.rejectedStandardIds ?? [];
+    let standardIds = args.standardIds;
+    if (rejectedIds.length > 0) {
+      const codeOf = async (id: Id<"standards">) => (await ctx.db.get(id))?.notation ?? null;
+      const rejectedCodes = new Set((await Promise.all(rejectedIds.map(codeOf))).filter((c) => c !== null));
+      const rejected = new Set<string>(rejectedIds);
+      standardIds = [];
+      for (const id of args.standardIds) {
+        if (rejected.has(id)) continue;
+        const code = await codeOf(id);
+        if (code !== null && rejectedCodes.has(code)) continue;
+        standardIds.push(id);
+      }
+    }
+    await ctx.db.patch(args.observationId, { standardIds });
   },
 });
 
@@ -670,7 +762,7 @@ export const flagMisconception = teacherMutation({
       throw new Error("Scholar has no session yet to anchor this observation to");
     }
 
-    return await ctx.db.insert("masteryObservations", {
+    const observationId = await ctx.db.insert("masteryObservations", {
       scholarId: args.scholarId,
       conceptLabel,
       domain,
@@ -687,6 +779,13 @@ export const flagMisconception = teacherMutation({
       isSuperseded: false,
       misconceptionStatus: "open",
     });
+    // Link it to science expectations like any other note, so a flagged wrong
+    // idea shows on Skills › Science.
+    await ctx.scheduler.runAfter(0, internal.standardsMapper.mapToStandards, {
+      scholarId: args.scholarId,
+      observationIds: [observationId],
+    });
+    return observationId;
   },
 });
 
@@ -873,8 +972,11 @@ export const requestRecap = authedAction({
     if (!claimed) return true;
 
     try {
+      // Forced: the scholar asked for a recap with no growth lines yet, so
+      // re-read even if the last quiet-stretch pass covered every turn.
       await ctx.runAction(internal.observer.analyzeSession, {
         sessionId: args.sessionId,
+        force: true,
       });
     } catch (error) {
       // The ending belongs to the scholar. A model/provider failure may reduce

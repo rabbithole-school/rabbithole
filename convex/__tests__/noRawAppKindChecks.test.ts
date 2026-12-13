@@ -57,10 +57,6 @@ const ALLOWED: Record<string, { max: number; why: string }> = {
     max: 1,
     why: "listSessionStatesForScholar stays builder-primary in PR2 (follow-up)",
   },
-  "convex/appOffTrackAlert.ts": {
-    max: 1,
-    why: "builder-primary until PR3/B3 generalizes the alert",
-  },
   // ── L2 (prompts, tools, stance, stream) converts these ──
   "convex/http.ts": { max: 4, why: "L2: stream gates → builderFeatures/Stance" },
   "convex/sessionHelpers.ts": { max: 7, why: "L2: prompt assembly → appContext" },

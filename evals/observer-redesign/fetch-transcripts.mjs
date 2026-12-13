@@ -30,19 +30,6 @@ const MAX_FETCH = 16;    // cap prod getWithMessages calls
 
 const c = new ConvexHttpClient(URL);
 
-// Deep-walk listActiveByUnit's nested result; grab every project entry with the
-// nearest unitTitle ancestor, so we don't depend on the exact return shape.
-function collect(node, unitTitle, out) {
-  if (Array.isArray(node)) { for (const x of node) collect(x, unitTitle, out); return; }
-  if (node && typeof node === "object") {
-    const ut = typeof node.unitTitle === "string" ? node.unitTitle : unitTitle;
-    if (node.projectId && node.projectTitle) {
-      out.push({ projectId: node.projectId, name: node.name ?? null, projectTitle: node.projectTitle, unitTitle: ut ?? null });
-    }
-    for (const k of Object.keys(node)) collect(node[k], ut, out);
-  }
-}
-
 // Round-robin across units for subject diversity.
 function diversify(candidates) {
   const byUnit = new Map();
@@ -71,37 +58,49 @@ async function main() {
   c.setAuth(tokens.token);
   console.error("[fetch] signed in as service account");
 
-  const active = await c.query("projects:listActiveByUnit", {});
-  const candidates = [];
-  collect(active, null, candidates);
-  // dedupe by projectId
-  const seen = new Set();
-  const unique = candidates.filter((x) => (seen.has(x.projectId) ? false : (seen.add(x.projectId), true)));
-  console.error(`[fetch] ${unique.length} candidate projects across ${new Set(unique.map((u) => u.unitTitle)).size} units`);
+  // The caller's own school only: the roster, then each scholar's live
+  // sessions. Both reads are tenant-checked server-side.
+  const roster = await c.query("users:listScholars", {});
+  const unique = [];
+  for (const scholar of roster) {
+    if (!scholar.sessionCount) continue;
+    let sessions;
+    try {
+      sessions = await c.query("sessions:list", { userId: scholar.id });
+    } catch (e) {
+      // e.g. a roster scholar with no school membership: skip, don't abort.
+      console.error(`  skip scholar ${String(scholar.id).slice(0, 8)}: ${e instanceof Error ? e.message : e}`);
+      continue;
+    }
+    for (const s of sessions) {
+      unique.push({ sessionId: s.id, name: scholar.name ?? null, sessionTitle: s.title, unitTitle: s.unitTitle ?? null });
+    }
+  }
+  console.error(`[fetch] ${unique.length} candidate sessions across ${new Set(unique.map((u) => u.unitTitle)).size} units`);
 
   const ordered = diversify(unique).slice(0, MAX_FETCH);
   const out = [];
   for (const cand of ordered) {
     if (out.length >= TARGET) break;
     try {
-      const data = await c.query("projects:getWithMessages", { id: cand.projectId });
+      const data = await c.query("sessions:getWithMessages", { id: cand.sessionId });
       const transcript = (data.messages ?? [])
         .filter((m) => (m.role === "user" || m.role === "assistant") && typeof m.content === "string" && m.content.trim())
         .map((m) => ({ role: m.role, content: m.content }));
       if (transcript.length < MIN_MESSAGES) {
-        console.error(`  skip ${cand.projectId.slice(0, 8)} (${transcript.length} msgs)`);
+        console.error(`  skip ${cand.sessionId.slice(0, 8)} (${transcript.length} msgs)`);
         continue;
       }
       out.push({
-        projectId: cand.projectId,
-        title: data.project?.title ?? cand.projectTitle,
+        sessionId: cand.sessionId,
+        title: data.session?.title ?? cand.sessionTitle,
         scholarName: cand.name,
         unitTitle: cand.unitTitle,
         transcript,
       });
-      console.error(`  keep ${cand.projectId.slice(0, 8)} "${cand.projectTitle}" — ${transcript.length} msgs (${cand.unitTitle ?? "no unit"})`);
+      console.error(`  keep ${cand.sessionId.slice(0, 8)} "${cand.sessionTitle}" — ${transcript.length} msgs (${cand.unitTitle ?? "no unit"})`);
     } catch (e) {
-      console.error(`  err  ${cand.projectId.slice(0, 8)}: ${e instanceof Error ? e.message : e}`);
+      console.error(`  err  ${cand.sessionId.slice(0, 8)}: ${e instanceof Error ? e.message : e}`);
     }
   }
 

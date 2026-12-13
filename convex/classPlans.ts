@@ -38,7 +38,7 @@ import { requireUnitAccessForUser } from "./lib/unitAccess";
 import { loadClassLinkData } from "./lib/classLink";
 import { meetingHolding } from "./lib/gridGives";
 import { classSubjectKey } from "./lib/classResolver";
-import { isOpenUntilKind, isScheduleRow, pushLane } from "./lib/pushes";
+import { isScheduleRow, pushOpenUntil } from "./lib/pushes";
 import {
   finishIsHomework,
   giveFinishValidator,
@@ -61,7 +61,7 @@ import {
   type PlanMeeting,
 } from "./lib/classPlan";
 import { dayKeyForTimezone, shiftDayKey } from "../shared/institutionDay";
-import { openUntilClosesAt, openUntilDayKey } from "../shared/openUntil";
+import { openUntilDayKey } from "../shared/openUntil";
 
 type ReadCtx = Pick<QueryCtx, "db">;
 const DAY_KEY = /^\d{4}-\d{2}-\d{2}$/;
@@ -818,10 +818,7 @@ async function storedLink(
       r.target.activityId === activityId,
   );
   if (!row) return null;
-  const closesAt = openUntilClosesAt(
-    { ...row, mode: pushLane(row), openUntilKind: isOpenUntilKind(row) },
-    timeZone,
-  );
+  const closesAt = pushOpenUntil(row);
   return {
     classId: row.classId ?? null,
     dayKey: row.dayKey ?? null,

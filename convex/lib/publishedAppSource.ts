@@ -9,9 +9,9 @@
 
 import type { Doc, Id } from "../_generated/dataModel";
 import type { QueryCtx } from "../_generated/server";
-import { freePlayLineage } from "../sessions";
+import { freePlayLineage } from "./freePlayLineage";
 import { codeAppsNewestFirst } from "./focusApp";
-export { freePlayRoot as lineageRoot } from "../sessions";
+export { freePlayRoot as lineageRoot } from "./freePlayLineage";
 
 type Db = { db: QueryCtx["db"] };
 

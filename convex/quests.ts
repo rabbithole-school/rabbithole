@@ -505,18 +505,6 @@ export const listForScholar = teacherQuery({
 
 // ── Internal aide/MCP entry points (verified callerUserId, re-checked cores) ─
 
-export const aideOfferScholarQuest = internalMutation({
-  args: {
-    callerUserId: v.id("users"),
-    scholarId: v.id("users"),
-    unitId: v.id("units"),
-    topic: v.optional(v.string()),
-    rationale: v.optional(v.string()),
-  },
-  handler: (ctx, { callerUserId, ...args }) =>
-    offerScholarQuestCore(ctx, callerUserId, args),
-});
-
 /**
  * Optional `expectedScholarId` guard: the aide tool resolves the scholar by
  * name for the confirm wording, so we verify the target unit actually belongs

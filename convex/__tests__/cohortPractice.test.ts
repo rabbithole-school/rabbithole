@@ -3,7 +3,7 @@
 // independence, and the "still mapping" placement state (spec §3.4) adopted
 // from the retired strandProgressForScholar. The practiced-today
 // institution-local day boundary that used to live here now rides
-// scholars.rosterPulse (see rosterPulsePracticedToday.test.ts).
+// scholars.practicedToday (see practicedToday.test.ts).
 import { convexTest } from "convex-test";
 import type { TestConvex } from "convex-test";
 import { afterEach, describe, expect, test, vi } from "vitest";

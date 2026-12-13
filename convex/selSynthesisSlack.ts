@@ -4,8 +4,8 @@
  * The write-ups used to sit behind a Rounds board link nobody opened (no
  * Rounds meeting was ever created on prod), while teachers DO read and act on
  * their class channel. So once an institution's weekly batch completes, each
- * linked group's channel gets a short summary message (who has strengths, who
- * has something to watch, who had a quiet week) with each scholar's write-up in
+ * linked group's channel gets a short summary message (how many write-ups, who
+ * had a quiet week) with each scholar's write-up in
  * full as its own threaded reply — the text itself, not a pointer to it. A
  * single message carrying every write-up was too long to read and overflowed
  * Slack's message length.
@@ -103,9 +103,9 @@ function selSummaryCounts(written: number, quiet: number): string {
 }
 
 /**
- * The top-level post: a few lines a teacher can scan — who showed strengths,
- * who has something to watch, who had a quiet week — pointing at the thread
- * where each write-up lives (`selSynthesisSlackReplies`).
+ * The top-level post: the title, how many scholars have write-ups, who had a
+ * quiet week, and a pointer to the thread where each write-up lives
+ * (`selSynthesisSlackReplies`).
  */
 export function selSynthesisSlackSummary(args: {
   groupNames: string[];
@@ -115,15 +115,14 @@ export function selSynthesisSlackSummary(args: {
   const written = args.scholars.filter(hasWriteUp);
   const quiet = args.scholars.filter((scholar) => !hasWriteUp(scholar));
   const names = (scholars: SelSlackScholar[]) => scholars.map(scholarLink).join(", ");
-  const withStrengths = written.filter((s) => s.synthesis.strengths.length > 0);
-  const withWatch = written.filter((s) => s.synthesis.watch.length > 0);
 
+  // No "Strengths:" / "Watch:" name lists: nearly every write-up has both, so
+  // they repeated the roster (T2/T3). The thread replies carry that detail.
   const lines = [
     `:seedling: *SEL write-ups — ${escapeSlackText(args.groupNames.join(" & "))} · week ending ${args.weekEndingLabel}*`,
     selSummaryCounts(written.length, quiet.length),
   ];
-  if (withStrengths.length > 0) lines.push(`*Strengths:* ${names(withStrengths)}`);
-  if (withWatch.length > 0) lines.push(`*Watch:* ${names(withWatch)}`);
+  // Quiet scholars get no thread reply, so the root is the only place they're named.
   if (quiet.length > 0) lines.push(`*Quiet week:* ${names(quiet)}`);
   const parts: SlackPart[] = [lines.join("\n")];
   // Where the write-ups are is an aside, so it sits in the grey context line.

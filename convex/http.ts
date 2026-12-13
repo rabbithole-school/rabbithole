@@ -30,6 +30,7 @@ import {
   buildTutorSystemPrompt,
   buildTutorSystemPromptParts,
   layoutTutorRequest,
+  TUTOR_TAIL_CACHE_BODY,
   injectPendingWhisper,
   rubricCheckInstruction,
   kickoffInstructionForContext,
@@ -64,6 +65,11 @@ import {
   HANDOFF_EMPTY_FALLBACK,
   HANDOFF_PROMPT_VERSION,
   MANIPULATIVE_HANDOFF_PROMPT_VERSION,
+  MANIPULATIVE_PERSISTENT_HANDOFF_PROMPT_VERSION,
+  PERSISTENT_CLOSING_LINE,
+  PERSISTENT_HANDOFF_PROMPT_VERSION,
+  PERSISTENT_LAST_TURN_MAX_TOKENS,
+  persistentLastTurnReply,
   type HandoffEntryMode,
   type ScholarCoachContext,
 } from "./lib/practice/handoff";
@@ -132,7 +138,7 @@ import {
   verifyMetaSignature,
   verifyTwilioSignature,
 } from "./lib/parentMessageChannels";
-import { geminiGenerateImage, type GeminiPart } from "./lib/gemini";
+import { openaiPaintImage, type OpenAIPaintReference } from "./lib/openaiImage";
 import {
   assembleCurriculumTools,
   staffHoldsCurriculumGrant,
@@ -171,9 +177,15 @@ import {
 import {
   formattingGuidance,
   linkBaseFor,
+  scholarPath,
   schoolTimeLabel,
+  siteUrl as appSiteUrl,
   wallClockUtcIdentity,
+  withBase,
 } from "./lib/channels";
+import { INGESTIBLE_MIMES, isIngestibleMime } from "./lib/ingestMimes";
+import { sha256Hex } from "./lib/oauthCrypto";
+import { MCP_UPLOAD_MAX_BYTES, MCP_UPLOAD_ROUTE_PREFIX } from "./lib/mcpUploadLinks";
 import {
   STAFF_SCHOLAR_RECORDS_SECTION,
   GROUNDED_CLAIMS_DOCTRINE,
@@ -200,7 +212,7 @@ import {
   aideMessageHasFiles,
   buildAideUserContent,
 } from "./lib/aideAttachments";
-import { recordAnthropicUsage, recordImageUsage, recordUnitUsage, recordUsage } from "./usage";
+import { recordAnthropicUsage, recordUnitUsage, recordUsage } from "./usage";
 import { createCacheDiagnosticsTracker } from "./lib/cacheDiagnostics";
 import { emptyUsage, addStartUsage, addDeltaOutput } from "./lib/usage";
 import {
@@ -610,10 +622,9 @@ const sessionStreamHandler = corsStreamAction("session-stream", "sse", withStrea
     }
     // ── App designer: the EFFECTIVE mode (TRA-301) ────────────────────
     // The body's `mode` is a request. The server derives the mode this turn
-    // actually runs in from the activity's scholar edit policy, the caller's
-    // role, and the scholar's completion (lib/workshopPolicy.ts) — so a scholar
-    // forging `mode: "edit"` under `never` / a locked `afterCompletion` gets a
-    // Play turn: no code tools, Play prompt, no version, tutor thread. The
+    // actually runs in from the activity's scholar edit policy and the
+    // caller's role (lib/workshopPolicy.ts) — so a scholar forging
+    // `mode: "edit"` under `never` gets a Play turn: no code tools, Play prompt, no version, tutor thread. The
     // assistant turn is stamped with the thread it actually ran in; the client
     // is told when its request was clamped so the UI snaps to Play.
     // The mutation that opened the turn stamped its thread from the same
@@ -1162,6 +1173,14 @@ const sessionStreamHandler = corsStreamAction("session-stream", "sse", withStrea
           // AFTER every apiMessages.push above so the marker lands on the last
           // model-visible user message (an app update placed it before its
           // instruction, above).
+          // A session with an app, outside Play (where the code is read-only
+          // and so never changes): its code moves after the history, and each
+          // request caches its tail, so an edit re-writes only the code and
+          // the tool loop's later requests read it (layoutTutorRequest,
+          // TUTOR_TAIL_CACHE_BODY).
+          const appEditCaching =
+            session.appContext.builderFeatures && workshopMode !== "play";
+          const tutorTailCacheBody = appEditCaching ? TUTOR_TAIL_CACHE_BODY : {};
           const tutorRequest = layoutTutorRequest({
             stable:
               stableExtraSections.length > 0
@@ -1178,6 +1197,7 @@ const sessionStreamHandler = corsStreamAction("session-stream", "sse", withStrea
             conversationBreakpointPlaced: breakpointPlaced,
             midConversationSystem:
               supportsMidConversationSystem(selectedTutorModel),
+            documentsAfterHistory: appEditCaching,
           });
           const systemPromptForRun = tutorRequest.system;
           // The trailing role:"system" message postdates the pinned SDK's
@@ -1659,6 +1679,7 @@ const sessionStreamHandler = corsStreamAction("session-stream", "sse", withStrea
                 : {}),
               ...tutorFallbackBody,
               ...tutorCacheDiagnostics.requestBody,
+              ...tutorTailCacheBody,
             }, tutorFallbackOptions);
 
             // Nested iteration: outer = turns, inner = streaming events.
@@ -1874,6 +1895,7 @@ const sessionStreamHandler = corsStreamAction("session-stream", "sse", withStrea
                 : {}),
               ...tutorFallbackBody,
               ...tutorCacheDiagnostics.requestBody,
+              ...tutorTailCacheBody,
             }, tutorFallbackOptions);
 
             activeMessageStream = anthropicStream;
@@ -2331,11 +2353,18 @@ http.route({
     const scholarId =
       typeof body.scholarId === "string" ? body.scholarId : "";
     // The game path's mode is a server-known fact, not a client claim.
-    const entryMode = gameSessionId
+    const entryMode: HandoffEntryMode | undefined = gameSessionId
       ? ("game" as const)
       : body.entryMode === "stuck" ||
           body.entryMode === "spiral" ||
-          body.entryMode === "ladder"
+          body.entryMode === "ladder" ||
+          // The persistent-skill opener (practiceSession.opener). The tutor
+          // is told one fact about the earlier sitting: that this problem was
+          // tricky for the scholar there (and not to say so to the scholar).
+          // Nothing else from it reaches the tutor: no earlier answers (tries
+          // and board state are dropped below), no flag, no error label, no
+          // teacher analysis.
+          body.entryMode === "persistent"
         ? body.entryMode
         : undefined;
     // Optional scratchpad: a storage id for a PNG the scholar drew of their own
@@ -2348,9 +2377,12 @@ http.route({
     // whose empty default deliberately gates the coach-context attach.
     const imageOwnerScholarId: Id<"users"> =
       scholarId !== "" ? (scholarId as Id<"users">) : callerUserId;
-    const wrongAnswers = Array.isArray(body.wrongAnswers)
-      ? body.wrongAnswers.filter((a): a is string => typeof a === "string")
-      : [];
+    // The persistent framing says the scholar has not tried this problem yet
+    // in this sitting, so any tries or board state a client sends are ignored.
+    const wrongAnswers =
+      entryMode !== "persistent" && Array.isArray(body.wrongAnswers)
+        ? body.wrongAnswers.filter((a): a is string => typeof a === "string")
+        : [];
     const messages = (Array.isArray(body.messages) ? body.messages : [])
       .filter(
         (m): m is { role: "user" | "assistant"; content: string } =>
@@ -2393,6 +2425,59 @@ http.route({
     if (!game && !item && !manip) {
       return json({ error: "This one can't be talked through — try another." }, 400);
     }
+    // Welfare check (TRA-744): judge the scholar's new messages off the reply
+    // path, in every entry mode, before the turn cap or the LLM lease can turn
+    // the request away (the check has its own rate limit). Subject = the
+    // authenticated caller, never a body scholarId: the words are the
+    // caller's. Only the tail of the chat is passed, each message clipped, so
+    // the scheduled job stays small. Scheduling failure is non-fatal.
+    if (messages.length > 0 && messages[messages.length - 1].role === "user") {
+      try {
+        await ctx.scheduler.runAfter(0, internal.practiceSafety.checkPracticeMessage, {
+          scholarId: callerUserId,
+          skillKey: game ? "game" : manip ? manip.skillKey : item!.skillKey,
+          ...(game
+            ? { topic: game.gameTitle }
+            : manip
+              ? { topic: manip.concept }
+              : {}),
+          messages: messages
+            .slice(-16)
+            .map((m) => ({ role: m.role, content: m.content.slice(0, 8_000) })),
+        });
+      } catch (e) {
+        console.error("practice safety check schedule failed (non-fatal):", e);
+      }
+    }
+    // After the welfare check, so a disclosure sent to an opener that just
+    // ended still reaches staff.
+    // The persistent framing (no tries, "tricky in an earlier sitting") is
+    // honoured only for the trigger item of that scholar's opener under way;
+    // any other request falls back to the default framing. One indexed read.
+    // A pending opener has no lifecycle yet: its client sends coach_escalated
+    // (which writes it) before opening the chat. Keyed on the CALLER, never a
+    // body-supplied scholar: an opener exists only for a scholar's own
+    // practice, and this read must not answer for anyone else's rows.
+    if (entryMode === "persistent") {
+      let allowed: boolean;
+      try {
+        allowed = await ctx.runQuery(internal.practiceSkills.persistentHandoffAllowed, {
+          scholarId: callerUserId as Id<"users">,
+          itemId,
+        });
+      } catch (e) {
+        // The check itself failed (a transient blip), which says nothing about
+        // the opener: the usual tutor error, so the chat stays open on its
+        // error line and the scholar can resend. Never ends the chat, never
+        // falls back to another prompt.
+        console.error("practice-handoff persistent check failed:", e);
+        return json({ error: "Something hiccuped — give it another go →" }, 503);
+      }
+      // A client still on an opener whose run is over (its stop landed after
+      // a fast leave and return) gets the opener's end, not a reply under
+      // another prompt: the chat ends with the closing line.
+      if (!allowed) return json({ reply: PERSISTENT_CLOSING_LINE, ended: true });
+    }
     const handoffScholarId =
       game || !scholarId ? callerUserId : (scholarId as Id<"users">);
     const handoffInstitutionId = await ctx.runQuery(
@@ -2428,7 +2513,13 @@ http.route({
     // cap, wrap up without another model call.
     const assistantTurns = messages.filter((m) => m.role === "assistant").length;
     if (assistantTurns >= HANDOFF_MAX_ASSISTANT_TURNS) {
-      return json({ reply: "Nice thinking that through — give it another go →", ended: true });
+      return json({
+        reply:
+          entryMode === "persistent"
+            ? PERSISTENT_CLOSING_LINE
+            : "Nice thinking that through — give it another go →",
+        ended: true,
+      });
     }
     if (messages.length === 0 || messages[messages.length - 1].role !== "user") {
       return json({ error: "Tell me what you're thinking and we'll dig in." }, 400);
@@ -2520,7 +2611,14 @@ http.route({
       const anthropic = new Anthropic({ apiKey: requireAnthropicApiKey() });
       const resp = await anthropic.messages.create({
         model: MODELS.SONNET,
-        max_tokens: 400,
+        // An opener's last turn is a one-word classification (its only call).
+        max_tokens:
+          entryMode === "persistent" && isFinalTurn ? PERSISTENT_LAST_TURN_MAX_TOKENS : 400,
+        // That label budget holds no thinking: with thinking on by default, it
+        // spent all eight tokens and returned no text (always NONE).
+        ...(entryMode === "persistent" && isFinalTurn
+          ? { thinking: { type: "disabled" as const } }
+          : {}),
         system: systemPrompt,
         messages: modelMessages,
       });
@@ -2540,15 +2638,36 @@ http.route({
       );
     } catch (e) {
       console.error("handoff model error:", e);
-      return json({ error: "Something hiccuped — give it another go →", ended: true });
+      // An opener's last turn has its composer closed, so an error line
+      // there would be the chat's final word. Fall through to the closing
+      // line instead (an empty label reads as NONE).
+      if (!(entryMode === "persistent" && isFinalTurn)) {
+        return json({ error: "Something hiccuped — give it another go →", ended: true });
+      }
+      reply = "";
     } finally {
       await handoffLease.release();
     }
 
     // No answer-leak redaction (companion direction): a confirmation the kid
     // earned is intended, and it's a mastery no-op anyway. Only guard a
-    // degenerate empty reply with a neutral nudge.
-    if (!reply) {
+    // degenerate empty reply with a neutral nudge — except on an opener's last
+    // turn, where the composer is closed: there the model's reply is only a
+    // one-word label, and the scholar sees that label's fixed sentence plus
+    // the closing line (persistentLastTurnReply; never the fallback, which
+    // asks a question). The transcript below stores what the scholar saw; the
+    // raw label is logged.
+    if (entryMode === "persistent" && isFinalTurn) {
+      // No model text is shown on an opener's last turn: the model's label
+      // picks a fixed sentence (see persistentLastTurnReply).
+      const last = persistentLastTurnReply(reply);
+      console.log(
+        `practice-handoff: persistent last turn ${last.label} (raw ${JSON.stringify(reply.slice(0, 24))}, ${
+          manip ? MANIPULATIVE_PERSISTENT_HANDOFF_PROMPT_VERSION : PERSISTENT_HANDOFF_PROMPT_VERSION
+        })`,
+      );
+      reply = last.text;
+    } else if (!reply) {
       reply = HANDOFF_EMPTY_FALLBACK;
     }
 
@@ -2582,8 +2701,12 @@ http.route({
         promptVersion: game
           ? GAME_HANDOFF_PROMPT_VERSION
           : manip
-            ? MANIPULATIVE_HANDOFF_PROMPT_VERSION
-            : HANDOFF_PROMPT_VERSION,
+            ? entryMode === "persistent"
+              ? MANIPULATIVE_PERSISTENT_HANDOFF_PROMPT_VERSION
+              : MANIPULATIVE_HANDOFF_PROMPT_VERSION
+            : entryMode === "persistent"
+              ? PERSISTENT_HANDOFF_PROMPT_VERSION
+              : HANDOFF_PROMPT_VERSION,
         transcript: [...messages, { role: "assistant" as const, content: reply }],
       });
     } catch (e) {
@@ -3226,7 +3349,7 @@ When designing units, include: title, description, system prompt (instructions f
 
 To author from scratch in one go: \`create_unit\` → \`create_scholar_lesson\` (give it the unitId you just got) → \`create_scholar_activity\` (give it the lessonId). When you finish, LINK each thing you made using the \`url\` each tool returns — especially the activity, which is what the teacher will actually open and run.
 
-**Which unit tool — \`create_unit\` is the default.** Classroom work, a cohort's arc, a pod/group's unit, "build me a unit on X" — all of that is GENERAL curriculum, so it starts with \`create_unit\`. Swap in \`create_scholar_quest\` at the top of the chain ONLY when the teacher explicitly asks for a Quest (independent study) belonging to ONE named scholar. That tool hands the unit to the scholar as personal property — it is hidden from every other scholar's unit picker, shows up on their Home and on the teacher Quests board as theirs, and mints them a completion badge — so it is the wrong container for anything more than one scholar will do. Neither "I'm looking at this scholar's page" nor "this is for the Seals" is a request for it; a cohort is many scholars, so a per-scholar unit is never the right container for one. Despite the names, \`create_scholar_lesson\` and \`create_scholar_activity\` are NOT scholar-scoped — they fill in whichever unitId you hand them, so the same two steps finish either kind of unit. If you realize you created the wrong kind, say so and fix it with \`delete_empty_unit\` before building on top of it; don't leave the stray unit sitting on a child's Quests board.
+**Units are \`create_unit\`; a Quest is \`offer_scholar_quest\`.** Classroom work, a cohort's arc, a pod/group's unit, "build me a unit on X" — all of that is GENERAL curriculum, so it starts with \`create_unit\`. So is work for ONE scholar: a tutor session for them is \`give\` with a new activity, and a set of lessons for them is \`create_unit\`, then \`give\` with their name. Giving publishes the unit, so other scholars can start it too: name it for what it teaches, never after the scholar. A Quest is different: it is ONE thing a scholar makes (an app, a presentation or a Python program), and \`offer_scholar_quest\` makes the whole Quest, with no unit, lessons or activities for you to build. It shows on their Quests tab as picked for them by the teacher who asked. Nothing goes on their Sky when it is offered: the Sky holds no invitations, only things the scholar did. Offer one only when the teacher asks for a Quest for one named scholar, or agrees when you suggest one; having a scholar's page open is not a request for one. Confirm the kind, title and mission first, since the scholar reads the title and mission. Despite the names, \`create_scholar_lesson\` and \`create_scholar_activity\` are NOT scholar-scoped — they fill in whichever unitId you hand them. If you realize you created a unit by mistake, say so and fix it with \`delete_empty_unit\` before building on top of it.
 
 **A new unit is unpublished.** What \`create_unit\` makes is visible to teachers only: scholars do not see it in Start a Quest and cannot start it. Giving it (\`give\`, or placing it on a schedule) publishes it automatically. If the teacher wants scholars to find it on their own without an assignment, call \`publish_unit\`; tell the teacher which state the unit is in when you hand it back.
 
@@ -3563,7 +3686,7 @@ http.route({
           "## Your role here: curriculum design only",
           "You are working with a CURRICULUM DESIGNER, not a teacher. You have NO access to scholar records — no roster, profiles, mastery, signals, seeds, observations, or documents, and no tools to look any of that up. Disregard every instruction above about looking up scholars or grounding work in student data.",
           "Do not offer to pull up a scholar and do not claim you can. If asked about a specific scholar, say that scholar data lives in the teacher tools and isn't available in the design assistant.",
-          `Your curriculum tools find units (list_units, get_unit_details), create a new general unit (create_unit), and fill it with lessons and activities (create_scholar_lesson, move_lesson, create_scholar_activity and the dedicated activity-kind tools) — always by unitId or lessonId, never by scholar name. Help with general curriculum design — units, lessons, activities, building blocks, Bloom's levels, rubrics, and ${aideProfile.shortName} pedagogy. Quests (a scholar's own independent study) are teacher-only.`,
+          `Your curriculum tools find units (list_units, get_unit_details), create a new general unit (create_unit), and fill it with lessons and activities (create_scholar_lesson, move_lesson, create_scholar_activity and the dedicated activity-kind tools) — always by unitId or lessonId, never by scholar name. Help with general curriculum design — units, lessons, activities, building blocks, Bloom's levels, rubrics, and ${aideProfile.shortName} pedagogy. Quests (one scholar's own project) are teacher-only.`,
         ].join("\n"),
       );
     }
@@ -3723,7 +3846,7 @@ http.route({
         lines.push("");
       }
       lines.push(
-        `When suggesting new directives or seeds for this scholar, use the tools (upsert_teacher_directive, create_scholar_seed) and default scholarName to "${sc.scholarName}". This focus does NOT make curriculum requests scholar-owned: a unit still starts with \`create_unit\` unless the teacher explicitly asks for a Quest (independent study) that belongs to ${sc.scholarName} alone.`
+        `When suggesting new directives or seeds for this scholar, use the tools (upsert_teacher_directive, create_scholar_seed) and default scholarName to "${sc.scholarName}". This focus does NOT make curriculum requests scholar-owned: a unit still starts with \`create_unit\`, and a Quest for ${sc.scholarName} (\`offer_scholar_quest\`) only when the teacher asks for one.`
       );
       systemPromptSections.push(lines.join("\n"));
     }
@@ -3816,7 +3939,7 @@ http.route({
           lines.push("");
         }
         lines.push(
-          `When suggesting new directives or seeds for this scholar, use the tools (upsert_teacher_directive, create_scholar_seed) and default scholarName to "${focus.scholarName}". Merely having this scholar on screen does NOT make a curriculum request scholar-owned: a unit still starts with \`create_unit\` unless the teacher explicitly asks for a Quest (independent study) that belongs to ${focus.scholarName} alone.`
+          `When suggesting new directives or seeds for this scholar, use the tools (upsert_teacher_directive, create_scholar_seed) and default scholarName to "${focus.scholarName}". Merely having this scholar on screen does NOT make a curriculum request scholar-owned: a unit still starts with \`create_unit\`, and a Quest for ${focus.scholarName} (\`offer_scholar_quest\`) only when the teacher asks for one.`
         );
         systemPromptSections.push(lines.join("\n"));
       }
@@ -4455,6 +4578,8 @@ http.route({
       "Access-Control-Allow-Origin": "*",
     };
     const body = await request.json();
+    // A tab loaded before the family preview launched may still send
+    // `preview`; it is ignored.
     const { assistantMsgId, selectedChildId } = body as {
       assistantMsgId: string;
       selectedChildId?: string;
@@ -5209,6 +5334,101 @@ http.route({
   }),
 });
 
+
+// ── MCP one-time upload links (convex/mcpUploads.ts) ─────────────────────
+// A connector client POSTs a file to rabbithole.school/api/mcp/upload/<token>
+// and next.config.js rewrites it here. The one-time token is the only
+// authority. Authorization is ignored on purpose: Claude Tag's network gate
+// adds the channel's Staff credential to every request under /api/mcp, and
+// the person who asked is the ticket's caller, checked again when it's spent.
+// Order: cheap header checks; a read-only look at the ticket so a stranger's
+// token costs nothing; read and check the body; store it; then one
+// transaction spends the ticket and files the document. Every refusal before
+// that transaction leaves the link usable, and the stored file is deleted on
+// any refusal or error.
+http.route({
+  pathPrefix: MCP_UPLOAD_ROUTE_PREFIX,
+  method: "POST",
+  handler: httpAction(async (ctx, request) => {
+    const reply = (body: Record<string, unknown>, status: number) =>
+      new Response(JSON.stringify(body), {
+        status,
+        headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
+      });
+    const token = new URL(request.url).pathname
+      .slice(MCP_UPLOAD_ROUTE_PREFIX.length)
+      .split("/")[0];
+    if (!token) return reply({ ok: false, error: "This upload link isn't valid." }, 404);
+
+    const contentType = (request.headers.get("content-type") ?? "")
+      .split(";")[0]
+      .trim()
+      .toLowerCase();
+    if (!isIngestibleMime(contentType)) {
+      return reply(
+        {
+          ok: false,
+          error: `Send the file with a Content-Type of ${[...INGESTIBLE_MIMES].join(", ")}. The link is still unused.`,
+        },
+        415,
+      );
+    }
+    const maxMb = MCP_UPLOAD_MAX_BYTES / (1024 * 1024);
+    const tooBig = { ok: false, error: `The file is over ${maxMb} MB. The link is still unused.` };
+    const declaredBytes = Number(request.headers.get("content-length") ?? "");
+    if (Number.isFinite(declaredBytes) && declaredBytes > MCP_UPLOAD_MAX_BYTES) {
+      return reply(tooBig, 413);
+    }
+
+    const tokenHash = await sha256Hex(token);
+    const ticket = await ctx.runQuery(internal.mcpUploads.peekDocumentUploadTicket, {
+      tokenHash,
+      now: Date.now(),
+    });
+    if (!ticket.ok) return reply({ ok: false, error: ticket.message }, ticket.status);
+
+    // Read once and store as-is (no copy into a second buffer).
+    const body = await request.blob();
+    if (body.size === 0) {
+      // curl sends an empty POST when it can't read the file path it was given.
+      return reply(
+        {
+          ok: false,
+          error: "The upload was empty, so check the file path. The link is still unused.",
+        },
+        400,
+      );
+    }
+    if (body.size > MCP_UPLOAD_MAX_BYTES) return reply(tooBig, 413);
+    const storageId = await ctx.storage.store(
+      body.type === contentType ? body : body.slice(0, body.size, contentType),
+    );
+
+    const filed = await ctx
+      .runMutation(internal.mcpUploads.fileDocumentUpload, {
+        tokenHash,
+        storageId,
+        fileMimeType: contentType,
+        fileSizeBytes: body.size,
+      })
+      .catch(async (error: unknown) => {
+        await ctx.storage.delete(storageId);
+        throw error;
+      });
+    if (!filed.ok) {
+      await ctx.storage.delete(storageId);
+      return reply({ ok: false, error: filed.message }, filed.status);
+    }
+    const documentsUrl = withBase(appSiteUrl(), scholarPath(filed.scholarId, "documents"));
+    return reply(
+      {
+        ok: true,
+        message: `Filed "${filed.title}" for ${filed.scholarName} as ${filed.kind}. Processing has started; the summary and key findings will appear on the Documents tab: ${documentsUrl}`,
+      },
+      200,
+    );
+  }),
+});
 
 // ── /f REMOVED (2026-08-02) ───────────────────────────────────────────────
 

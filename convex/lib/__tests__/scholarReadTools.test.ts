@@ -46,6 +46,7 @@ describe("makeScholarReadTools role gating", () => {
         "get_scholar_signals",
         "get_scholar_seeds",
         "get_scholar_practice",
+        "get_scholar_reading_writing",
         "get_school_calendar",
       ].sort(),
     );

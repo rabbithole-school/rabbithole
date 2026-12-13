@@ -26,7 +26,14 @@ export const tutorModel = process.env.TUTOR_MODEL || TUTOR_DEFAULT_MODEL;
 const runtime = tutorRuntime(tutorModel as ModelId);
 export const tutorEffort: AideEffort | undefined =
   (process.env.TUTOR_EFFORT as AideEffort | undefined) || runtime.effort;
-export const tutorTokens = { input: 0, output: 0 };
+export const tutorTokens = { input: 0, output: 0, cacheWrite: 0, cacheRead: 0 };
+
+/**
+ * Every tutor turn whose raw text held tool-call text (the harness binds no
+ * tools), raw beside sanitized. run.ts writes these out so a sanitizer gap
+ * shows up as data instead of as a kid reacting to a leaked note.
+ */
+export const toolTextEvents: Array<{ raw: string; sanitized: string }> = [];
 
 /** Assemble the production tutor system prompt for this scholar × activity. */
 export function assembleTutorPrompt(
@@ -110,10 +117,18 @@ export async function generateTutorTurn(
     system,
     messages,
     ...(tutorEffort ? { output_config: { effort: tutorEffort } } : {}),
+    // Same caching as the product sim (convex/curriculumSim.ts runSession):
+    // the later-turn system prompt (~11K tokens) is identical every turn and
+    // the transcript only grows, so automatic caching turns each turn's prefix
+    // into a read of the last one. Output is unchanged. The opener has a
+    // different (first-turn) prompt and a one-off tail, so it stays unmarked.
+    ...(isFirstTurn ? {} : { cache_control: { type: "ephemeral" as const } }),
   });
   const usage = res.usage as unknown as Record<string, number | undefined>;
   tutorTokens.input += usage.input_tokens ?? 0;
   tutorTokens.output += usage.output_tokens ?? 0;
+  tutorTokens.cacheWrite += usage.cache_creation_input_tokens ?? 0;
+  tutorTokens.cacheRead += usage.cache_read_input_tokens ?? 0;
   const raw = res.content
     .filter((b) => b.type === "text")
     .map((b) => (b.type === "text" ? b.text : ""))
@@ -122,7 +137,11 @@ export async function generateTutorTurn(
   // text. Normalize it to a neutral "[the tutor showed an image]" marker so it
   // doesn't pollute the next turn's context or read as broken output to the
   // judge. See lib/toolText.ts.
-  return sanitizeToolText(raw);
+  const sanitized = sanitizeToolText(raw);
+  if (sanitized !== raw.trim()) toolTextEvents.push({ raw, sanitized });
+  // A turn that was nothing but tool input sanitizes to "", which the API
+  // rejects as message content on the next request.
+  return sanitized || "…";
 }
 
 /** Deterministic stand-in so the wiring + report render without an API key. */
